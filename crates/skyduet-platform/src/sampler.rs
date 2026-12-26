@@ -95,9 +95,11 @@ where
 
 /// One-click high-fidelity Auto-Sampler with live per-key progress callback and sustain options:
 /// 1. Step 1 (Probing):
-///    - When `options.known_supports_sustain == Some(known)`: probes Key 0 once to measure base
-///      pitch/octave and directly applies `known` as `detected_supports_sustain` without risking
-///      false sustain overrides on slow-decay pianos.
+///    - When `options.known_supports_sustain == Some(known)`: skips the separate Step 1 probe press
+///      completely, directly applies `known` as `detected_supports_sustain` without risking false
+///      sustain overrides on slow-decay pianos, and detects base pitch/octave directly from Key 0's
+///      high-fidelity Step 2 capture (avoiding double-playing Key 0 and probe reverb bleed into
+///      `key_00.wav`).
 ///    - When `options.known_supports_sustain == None` and `key_count == 15`: performs a short-press
 ///      (60ms hold, 1200ms capture) vs. long-press (1100ms hold, 1450ms capture) A/B comparison on
 ///      Key 0 and classifies via `detect_sustain_capability_ab` (falling back conservatively to
@@ -135,38 +137,11 @@ where
 
     let pre_delay_ms = if fast_test_mode { 0 } else { 60 };
 
-    // Step 1: Probe base octave (and sustain capability via A/B when unknown for 15-key custom instruments)
-    let (pitch, supports_sustain, probe_sr) = match options.known_supports_sustain {
-        Some(known) => {
-            on_progress(SamplerProgressEvent {
-                instrument_id: instrument_id.to_string(),
-                current_key: 0,
-                total_keys: key_count,
-                phase: "probing".to_string(),
-                message: "正在探测基准八度...".to_string(),
-            });
-
-            let hold_ms = if known { 500 } else { 55 };
-            let (probe_pcm, sr) = capture_key_with_hold(
-                first_key,
-                800,
-                hold_ms,
-                driver,
-                audio,
-                device_id,
-                pre_delay_ms,
-                fast_test_mode,
-            )?;
-
-            if !fast_test_mode {
-                thread::sleep(Duration::from_millis(250));
-            }
-
-            let pitch = detect_pitch_yin_robust(&probe_pcm, sr)
-                .ok()
-                .or_else(|| detect_pitch_yin(&probe_pcm, sr));
-            (pitch, known, sr)
-        }
+    // Step 1: Probe base octave (and sustain capability via A/B when unknown for 15-key custom instruments).
+    // When `known_supports_sustain` is already known, skip Step 1 completely so Key 0 is only pressed once;
+    // base pitch/octave is computed from Key 0's raw PCM during Step 2.
+    let (mut pitch, supports_sustain, probe_sr) = match options.known_supports_sustain {
+        Some(known) => (None, known, 0),
         None if key_count == 15 => {
             on_progress(SamplerProgressEvent {
                 instrument_id: instrument_id.to_string(),
@@ -290,6 +265,12 @@ where
             fast_test_mode,
         )?;
         recorded_sr = sr;
+
+        if idx == 0 && options.known_supports_sustain.is_some() {
+            pitch = detect_pitch_yin_robust(&raw_pcm, sr)
+                .ok()
+                .or_else(|| detect_pitch_yin(&raw_pcm, sr));
+        }
 
         let processed = trim_and_normalize_sample_native(&raw_pcm, sr);
         let filename = format!("key_{:02}.wav", idx);
@@ -654,15 +635,15 @@ mod tests {
         );
         assert_eq!(res.detected_key_name.as_deref(), Some("C"));
         assert_eq!(res.detected_octave, Some(4));
-        // Only 1 probe capture (800ms) + 15 non-sustain key captures (1500ms each)
+        // No separate Step 1 probe capture: only the 15 non-sustain key captures (1500ms each),
+        // with base pitch/octave detected directly from Key 0's high-fidelity capture.
         let durations = piano_audio.durations();
-        assert_eq!(durations.len(), 16);
-        assert_eq!(durations[0], 800);
-        assert!(durations[1..].iter().all(|&d| d == 1_500));
+        assert_eq!(durations.len(), 15);
+        assert!(durations.iter().all(|&d| d == 1_500));
         assert_eq!(
             events.iter().filter(|e| e.phase == "probing").count(),
-            1,
-            "known sustain path must skip A/B double probing"
+            0,
+            "known sustain path must skip redundant Step 1 probing"
         );
 
         // Conversely, known_supports_sustain=Some(true) must stay true and use 1450ms capture
@@ -685,9 +666,11 @@ mod tests {
         )
         .expect("known sustain auto sampler succeeds");
         assert!(res_sustain.detected_supports_sustain);
-        assert!(violin_override_audio.durations()[1..]
-            .iter()
-            .all(|&d| d == 1_450));
+        assert_eq!(res_sustain.detected_key_name.as_deref(), Some("A"));
+        assert_eq!(res_sustain.detected_octave, Some(4));
+        let sustain_durations = violin_override_audio.durations();
+        assert_eq!(sustain_durations.len(), 15);
+        assert!(sustain_durations.iter().all(|&d| d == 1_450));
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
@@ -765,6 +748,235 @@ mod tests {
         assert_eq!(violin_durs[0], 1_200);
         assert_eq!(violin_durs[1], 1_450);
         assert!(violin_durs[2..].iter().all(|&d| d == 1_450));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[derive(Clone, Default)]
+    struct CountingKeyDriver {
+        press_counts: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+        release_counts: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+        press_order: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl CountingKeyDriver {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn press_count(&self, key: &str) -> usize {
+            self.press_counts
+                .lock()
+                .unwrap()
+                .get(key)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn release_count(&self, key: &str) -> usize {
+            self.release_counts
+                .lock()
+                .unwrap()
+                .get(key)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn total_presses(&self) -> usize {
+            self.press_counts.lock().unwrap().values().sum()
+        }
+
+        fn total_releases(&self) -> usize {
+            self.release_counts.lock().unwrap().values().sum()
+        }
+
+        fn press_order(&self) -> Vec<String> {
+            self.press_order.lock().unwrap().clone()
+        }
+    }
+
+    impl KeyOutputDriver for CountingKeyDriver {
+        fn key_down(&self, key_label: &str) -> Result<(), PlatformError> {
+            *self
+                .press_counts
+                .lock()
+                .unwrap()
+                .entry(key_label.to_string())
+                .or_insert(0) += 1;
+            self.press_order.lock().unwrap().push(key_label.to_string());
+            Ok(())
+        }
+
+        fn key_up(&self, key_label: &str) -> Result<(), PlatformError> {
+            *self
+                .release_counts
+                .lock()
+                .unwrap()
+                .entry(key_label.to_string())
+                .or_insert(0) += 1;
+            Ok(())
+        }
+
+        fn release_all(&self) {}
+
+        fn is_target_focused(&self, _process_name: &str) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn test_auto_sampler_known_sustain_presses_first_key_only_once() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "skyduet_single_press_key0_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let keys_15 = crate::config::preset_standard_right_hand();
+        let keys_8 = preset_8key_default();
+
+        let cases = [
+            (
+                "piano_duets_grand",
+                keys_15.as_slice(),
+                false,
+                MockInstrumentBehavior::SlowDecayPiano { tau_sec: 1.8 },
+                261.63,
+                "C",
+                4,
+                1_500u64,
+            ),
+            (
+                "violin_triumph",
+                keys_15.as_slice(),
+                true,
+                MockInstrumentBehavior::GatedViolin,
+                440.0,
+                "A",
+                4,
+                1_450u64,
+            ),
+            (
+                "drum_standard",
+                keys_8.as_slice(),
+                false,
+                MockInstrumentBehavior::SlowDecayPiano { tau_sec: 0.3 },
+                293.66,
+                "D",
+                4,
+                1_500u64,
+            ),
+        ];
+
+        for (
+            inst_id,
+            keys,
+            known_sustain,
+            behavior,
+            freq_hz,
+            expected_key_name,
+            expected_octave,
+            expected_capture_ms,
+        ) in cases
+        {
+            let driver = CountingKeyDriver::new();
+            let audio = AbProbeMockAudio::new(behavior, freq_hz);
+            let mut events = Vec::new();
+            let res = {
+                let guard = SafeKeyGuard::new(driver.clone());
+                run_auto_sampler_with_options(
+                    inst_id,
+                    keys,
+                    &guard,
+                    &audio,
+                    None,
+                    &tmp_dir,
+                    true,
+                    AutoSamplerOptions {
+                        known_supports_sustain: Some(known_sustain),
+                    },
+                    |ev| events.push(ev),
+                )
+                .expect("known sustain auto sampler succeeds")
+            };
+
+            assert_eq!(
+                driver.press_count(&keys[0]),
+                1,
+                "{}: Key 0 ({}) must be pressed strictly once, not twice",
+                inst_id,
+                keys[0]
+            );
+            assert_eq!(
+                driver.total_presses(),
+                keys.len(),
+                "{}: total key press count must equal key_labels.len()",
+                inst_id
+            );
+            assert_eq!(
+                driver.total_releases(),
+                keys.len(),
+                "{}: total key release count must equal key_labels.len()",
+                inst_id
+            );
+            assert_eq!(
+                driver.press_order(),
+                keys,
+                "{}: keys must be pressed in exact 0..len order with no duplicate Key 0",
+                inst_id
+            );
+            for label in keys {
+                assert_eq!(
+                    driver.press_count(label),
+                    1,
+                    "{}: key '{}' must be pressed strictly once",
+                    inst_id,
+                    label
+                );
+                assert_eq!(
+                    driver.release_count(label),
+                    1,
+                    "{}: key '{}' must be released strictly once",
+                    inst_id,
+                    label
+                );
+            }
+
+            let durations = audio.durations();
+            assert_eq!(durations.len(), keys.len());
+            assert!(durations.iter().all(|&d| d == expected_capture_ms));
+
+            assert_eq!(res.key_count, keys.len() as u8);
+            assert_eq!(res.detected_key_name.as_deref(), Some(expected_key_name));
+            assert_eq!(res.detected_octave, Some(expected_octave));
+            assert_eq!(res.detected_supports_sustain, known_sustain);
+            assert_eq!(res.sample_rate, 48_000);
+            assert!(res.total_bytes > 0);
+            let expected_files: Vec<String> = (0..keys.len())
+                .map(|i| format!("key_{:02}.wav", i))
+                .collect();
+            assert_eq!(res.sample_files, expected_files);
+            for filename in &expected_files {
+                assert!(
+                    tmp_dir.join(inst_id).join(filename).exists(),
+                    "{}: missing sample file {}",
+                    inst_id,
+                    filename
+                );
+            }
+            assert!(
+                events.iter().all(|e| e.phase != "probing"),
+                "{}: known sustain path must not emit a probing phase",
+                inst_id
+            );
+            assert_eq!(events.len(), keys.len() + 1);
+            assert_eq!(events.last().unwrap().phase, "done");
+        }
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
