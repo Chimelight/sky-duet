@@ -346,6 +346,8 @@ export interface AppSettings {
   };
   targetProcessName: string;
   enforceFocusGuard: boolean;
+  autoCheckUpdates?: boolean;
+  includePrereleases?: boolean;
 }
 
 export interface AudioDeviceInfo {
@@ -585,4 +587,46 @@ export interface DiagnosticDraft {
 export interface SubmittedIssueResult {
   number: number;
   htmlUrl: string;
+}
+
+export type UpdateAssetKind = "installer" | "portable";
+
+export interface UpdateAssetInfo {
+  name: string;
+  downloadUrl: string;
+  sizeBytes: number;
+  kind: UpdateAssetKind;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  isPrerelease: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  publishedAt: string;
+  installerAsset: UpdateAssetInfo | null;
+  portableAsset: UpdateAssetInfo | null;
+  sha256sumsUrl: string | null;
+  checkedAt: string;
+}
+
+export type UpdateProgressStage =
+  | "fetching_checksums"
+  | "downloading"
+  | "verifying"
+  | "launching"
+  | "completed"
+  | "cancelled"
+  | "failed";
+
+export interface UpdateProgressEvent {
+  stage: UpdateProgressStage;
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  message: string;
+  savedPath: string | null;
 }

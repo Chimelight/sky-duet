@@ -5,6 +5,7 @@ pub mod sampler;
 pub mod scheduler;
 pub mod storage;
 pub mod transcriber;
+pub mod updater;
 
 #[cfg(test)]
 mod tests {

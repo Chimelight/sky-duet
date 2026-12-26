@@ -22,6 +22,8 @@ import type {
   SkyDuetProject,
   SubmittedIssueResult,
   TrackMappingReport,
+  UpdateCheckResult,
+  UpdateProgressEvent,
 } from "../types";
 
 export function isTauriRuntime(): boolean {
@@ -338,6 +340,70 @@ export async function onAiProgress(
     return await listen<AiProgressEvent>("skyduet://ai-progress", (event) => {
       handler(event.payload);
     });
+  } catch {
+    return () => {};
+  }
+}
+
+export async function getAppVersion(): Promise<string> {
+  if (!isTauriRuntime()) {
+    return "0.1.0-preview";
+  }
+  return invoke("get_app_version");
+}
+
+export async function checkForUpdates(
+  includePrereleases?: boolean
+): Promise<UpdateCheckResult> {
+  if (!isTauriRuntime()) {
+    return {
+      currentVersion: "0.1.0-preview",
+      latestVersion: "0.1.0-preview",
+      hasUpdate: false,
+      isPrerelease: false,
+      releaseName: "v0.1.0-preview",
+      releaseNotes: "",
+      releaseUrl: "https://github.com/Chimelight/sky-duet/releases",
+      publishedAt: "",
+      installerAsset: null,
+      portableAsset: null,
+      sha256sumsUrl: null,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+  return invoke("check_for_updates", {
+    includePrereleases: includePrereleases ?? true,
+  });
+}
+
+export async function downloadAndInstallUpdate(payload: {
+  assetName: string;
+  downloadUrl: string;
+  sha256sumsUrl: string;
+  autoLaunch: boolean;
+}): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri desktop runtime required");
+  }
+  return invoke("download_and_install_update", payload);
+}
+
+export async function cancelUpdateDownload(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke("cancel_update_download");
+}
+
+export async function onUpdateProgress(
+  handler: (event: UpdateProgressEvent) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    return await listen<UpdateProgressEvent>(
+      "skyduet://update-progress",
+      (event) => {
+        handler(event.payload);
+      }
+    );
   } catch {
     return () => {};
   }

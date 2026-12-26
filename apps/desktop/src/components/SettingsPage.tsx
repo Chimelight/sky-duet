@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowUpCircle,
   AudioLines,
   Bug,
   CheckCircle2,
@@ -8,11 +9,13 @@ import {
   ChevronUp,
   CircleDashed,
   Download,
+  ExternalLink,
   FolderOpen,
   KeyRound,
   Keyboard,
   Loader2,
   Mic,
+  Package,
   Play,
   RefreshCw,
   ShieldCheck,
@@ -34,6 +37,9 @@ import {
   type GithubTokenStatus,
   type LocaleMode,
   type ThemeMode,
+  type UpdateCheckResult,
+  type UpdateProgressEvent,
+  type UpdateProgressStage,
 } from "../types";
 import {
   getDataDirPath,
@@ -63,6 +69,64 @@ interface SettingsPageProps {
   githubTokenStatus: GithubTokenStatus;
   onSaveGithubToken: (token: string) => Promise<boolean>;
   onOpenFeedback: () => void;
+  appVersion: string;
+  updateInfo: UpdateCheckResult | null;
+  updateChecking: boolean;
+  updateError: string | null;
+  updateProgress: UpdateProgressEvent | null;
+  focusUpdatesToken?: number;
+  onCheckUpdates: (includePrereleases?: boolean) => Promise<void>;
+  onDownloadUpdate: (payload: {
+    assetName: string;
+    downloadUrl: string;
+    sha256sumsUrl: string;
+    autoLaunch: boolean;
+  }) => Promise<void>;
+  onCancelUpdate: () => Promise<void>;
+  onOpenExternalUrl: (url: string) => Promise<void>;
+}
+
+const RELEASES_FALLBACK_URL =
+  "https://github.com/Chimelight/sky-duet/releases";
+
+const UPDATE_STAGE_KEYS: Record<UpdateProgressStage, TranslationKey> = {
+  fetching_checksums: "settings.updates.stage.fetching_checksums",
+  downloading: "settings.updates.stage.downloading",
+  verifying: "settings.updates.stage.verifying",
+  launching: "settings.updates.stage.launching",
+  completed: "settings.updates.stage.completed",
+  cancelled: "settings.updates.stage.cancelled",
+  failed: "settings.updates.stage.failed",
+};
+
+function cleanVersion(version: string): string {
+  return version.trim().replace(/^v/i, "");
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${Math.round(bytes / 1024)} KB`;
+  }
+  return `${bytes} B`;
+}
+
+function formatReleaseDate(iso: string, lang: string): string {
+  if (!iso) return "";
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  try {
+    return new Intl.DateTimeFormat(lang, {
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+    }).format(parsed);
+  } catch {
+    return iso.slice(0, 10);
+  }
 }
 
 const PRESETS_15: Record<string, { labelKey: TranslationKey; keys: string[] }> =
@@ -148,8 +212,20 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   githubTokenStatus,
   onSaveGithubToken,
   onOpenFeedback,
+  appVersion,
+  updateInfo,
+  updateChecking,
+  updateError,
+  updateProgress,
+  focusUpdatesToken,
+  onCheckUpdates,
+  onDownloadUpdate,
+  onCancelUpdate,
+  onOpenExternalUrl,
 }) => {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+  const updatesSectionRef = useRef<HTMLElement | null>(null);
+  const [cancellingUpdate, setCancellingUpdate] = useState(false);
   const [rebinding, setRebinding] = useState<{
     grid: "15" | "8";
     idx: number;
@@ -201,6 +277,32 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       .then(setDataDirPath)
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (focusUpdatesToken && focusUpdatesToken > 0) {
+      updatesSectionRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "center",
+      });
+    }
+  }, [focusUpdatesToken]);
+
+  const isUpdateActive = Boolean(
+    updateProgress &&
+      (updateProgress.stage === "fetching_checksums" ||
+        updateProgress.stage === "downloading" ||
+        updateProgress.stage === "verifying" ||
+        updateProgress.stage === "launching")
+  );
+  const canCancelUpdate = Boolean(
+    updateProgress &&
+      (updateProgress.stage === "fetching_checksums" ||
+        updateProgress.stage === "downloading" ||
+        updateProgress.stage === "verifying")
+  );
+  const updatePercent = updateProgress
+    ? Math.max(0, Math.min(100, Math.round(updateProgress.percent || 0)))
+    : 0;
 
   const patchSettings = (fn: (draft: AppSettings) => void) => {
     const draft: AppSettings = JSON.parse(JSON.stringify(settings));
@@ -981,7 +1083,303 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         </div>
       </section>
 
-      {/* Section 6: Diagnostics Logs & Data Directory */}
+      {/* Section 6: Software Updates */}
+      <section
+        ref={updatesSectionRef}
+        className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-2 text-sm font-medium">
+              <ArrowUpCircle className="w-4 h-4 text-[var(--accent-primary)]" />
+              {t("settings.updates.title")}
+            </div>
+            <span className="inline-flex items-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-[11px] font-mono-num text-[var(--text-muted)]">
+              {t("settings.updates.versionBadge", {
+                version: cleanVersion(appVersion),
+              })}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            disabled={updateChecking || isUpdateActive}
+            onClick={() => void onCheckUpdates(settings.includePrereleases ?? true)}
+            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${updateChecking ? "animate-spin" : ""}`}
+            />
+            {updateChecking
+              ? t("settings.updates.checkingBtn")
+              : t("settings.updates.checkBtn")}
+          </button>
+        </div>
+
+        {/* Update Preference Switches */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+          <label className="flex items-center gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={settings.autoCheckUpdates !== false}
+              onChange={(e) =>
+                patchSettings((d) => {
+                  d.autoCheckUpdates = e.target.checked;
+                })
+              }
+            />
+            <span>{t("settings.updates.autoCheckLabel")}</span>
+          </label>
+
+          <label className="flex items-center gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={settings.includePrereleases !== false}
+              onChange={(e) =>
+                patchSettings((d) => {
+                  d.includePrereleases = e.target.checked;
+                })
+              }
+            />
+            <span>{t("settings.updates.includePrereleasesLabel")}</span>
+          </label>
+        </div>
+
+        {/* Check Error Feedback */}
+        {updateError && !updateChecking && (
+          <div className="rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-start gap-2 min-w-0 flex-1">
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <span className="text-amber-700 dark:text-amber-300 break-words">
+                {t("settings.updates.checkError", { error: updateError })}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void onOpenExternalUrl(RELEASES_FALLBACK_URL)}
+              className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-[var(--bg-card)] px-2.5 py-1 font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 transition cursor-pointer shrink-0"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              {t("settings.updates.openReleasesFallback")}
+            </button>
+          </div>
+        )}
+
+        {/* Up-to-date Status */}
+        {updateInfo && !updateInfo.hasUpdate && !updateChecking && !updateError && (
+          <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs flex items-center gap-2 text-emerald-700 dark:text-emerald-400">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>
+              {t("settings.updates.upToDate", {
+                version: cleanVersion(updateInfo.currentVersion || appVersion),
+              })}
+            </span>
+          </div>
+        )}
+
+        {/* New Version Available Card */}
+        {updateInfo && updateInfo.hasUpdate && (
+          <div className="rounded-lg border border-[var(--accent-primary)]/35 bg-[var(--accent-primary)]/5 p-3.5 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-[var(--text-primary)]">
+                  {t("settings.updates.newVersionFound", {
+                    version: cleanVersion(updateInfo.latestVersion),
+                  })}
+                </span>
+                {updateInfo.isPrerelease && (
+                  <span className="inline-flex items-center rounded-full border border-amber-500/35 bg-amber-500/12 text-amber-600 dark:text-amber-400 px-2 py-0.5 text-[10px] font-medium">
+                    {t("settings.updates.prereleaseBadge")}
+                  </span>
+                )}
+              </div>
+              {updateInfo.publishedAt && (
+                <span className="text-[11px] text-[var(--text-muted)] font-mono-num">
+                  {t("settings.updates.publishedAt", {
+                    date: formatReleaseDate(updateInfo.publishedAt, lang),
+                  })}
+                </span>
+              )}
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                {t("settings.updates.releaseNotesLabel")}
+              </div>
+              <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 max-h-48 overflow-y-auto whitespace-pre-wrap break-words font-mono-num text-[11px] leading-relaxed text-[var(--text-primary)]/90">
+                {updateInfo.releaseNotes.trim() ||
+                  t("settings.updates.noReleaseNotes")}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {updateInfo.installerAsset && updateInfo.sha256sumsUrl && (
+                <button
+                  type="button"
+                  disabled={isUpdateActive}
+                  onClick={() => {
+                    if (!updateInfo.installerAsset || !updateInfo.sha256sumsUrl) {
+                      return;
+                    }
+                    void onDownloadUpdate({
+                      assetName: updateInfo.installerAsset.name,
+                      downloadUrl: updateInfo.installerAsset.downloadUrl,
+                      sha256sumsUrl: updateInfo.sha256sumsUrl,
+                      autoLaunch: true,
+                    });
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3.5 py-1.5 font-medium hover:opacity-90 transition cursor-pointer disabled:opacity-50"
+                >
+                  {isUpdateActive ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  {t("settings.updates.downloadInstallBtn", {
+                    size: formatBytes(updateInfo.installerAsset.sizeBytes),
+                  })}
+                </button>
+              )}
+
+              {updateInfo.portableAsset && updateInfo.sha256sumsUrl && (
+                <button
+                  type="button"
+                  disabled={isUpdateActive}
+                  onClick={() => {
+                    if (!updateInfo.portableAsset || !updateInfo.sha256sumsUrl) {
+                      return;
+                    }
+                    void onDownloadUpdate({
+                      assetName: updateInfo.portableAsset.name,
+                      downloadUrl: updateInfo.portableAsset.downloadUrl,
+                      sha256sumsUrl: updateInfo.sha256sumsUrl,
+                      autoLaunch: false,
+                    });
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
+                >
+                  <Package className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                  {t("settings.updates.downloadPortableBtn", {
+                    size: formatBytes(updateInfo.portableAsset.sizeBytes),
+                  })}
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() =>
+                  void onOpenExternalUrl(
+                    updateInfo.releaseUrl || RELEASES_FALLBACK_URL
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-muted)] transition cursor-pointer"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                {t("settings.updates.openReleasePageBtn")}
+              </button>
+            </div>
+
+            <div className="flex items-start gap-1.5 text-[11px] text-[var(--text-muted)]">
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0 mt-0.5" />
+              <span>{t("settings.updates.integrityNote")}</span>
+            </div>
+          </div>
+        )}
+
+        {/* Streaming Download & Verification Progress */}
+        {updateProgress && (
+          <div
+            className={`rounded-md border p-3 space-y-2 text-xs ${
+              updateProgress.stage === "failed"
+                ? "border-red-500/35 bg-red-500/10"
+                : updateProgress.stage === "completed"
+                  ? "border-emerald-500/35 bg-emerald-500/10"
+                  : updateProgress.stage === "cancelled"
+                    ? "border-amber-500/35 bg-amber-500/10"
+                    : "border-[var(--accent-primary)]/35 bg-[var(--accent-primary)]/5"
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                {isUpdateActive && (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-primary)]" />
+                )}
+                {updateProgress.stage === "completed" && (
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                )}
+                {updateProgress.stage === "failed" && (
+                  <AlertTriangle className="w-3.5 h-3.5 text-red-500" />
+                )}
+                <span>{t(UPDATE_STAGE_KEYS[updateProgress.stage])}</span>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="font-mono-num font-semibold text-[var(--text-primary)]">
+                  {updateProgress.totalBytes > 0
+                    ? t("settings.updates.progressBytes", {
+                        downloaded: formatBytes(updateProgress.downloadedBytes),
+                        total: formatBytes(updateProgress.totalBytes),
+                        percent: updatePercent,
+                      })
+                    : `${updatePercent}%`}
+                </span>
+
+                {canCancelUpdate && (
+                  <button
+                    type="button"
+                    disabled={cancellingUpdate}
+                    onClick={async () => {
+                      setCancellingUpdate(true);
+                      try {
+                        await onCancelUpdate();
+                      } finally {
+                        setCancellingUpdate(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-red-500/40 bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-red-500 hover:bg-red-500/10 transition cursor-pointer disabled:opacity-50"
+                  >
+                    <X className="w-3 h-3" />
+                    {cancellingUpdate
+                      ? t("common.cancelling")
+                      : t("settings.updates.cancelBtn")}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="h-2 w-full rounded-full bg-[var(--bg-muted)] overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-200 ${
+                  updateProgress.stage === "failed"
+                    ? "bg-red-500"
+                    : updateProgress.stage === "completed"
+                      ? "bg-emerald-500"
+                      : updateProgress.stage === "cancelled"
+                        ? "bg-amber-500"
+                        : "bg-[var(--accent-primary)]"
+                }`}
+                style={{ width: `${updatePercent}%` }}
+              />
+            </div>
+
+            {updateProgress.message && (
+              <div className="text-[11px] text-[var(--text-muted)] break-words">
+                {updateProgress.message}
+              </div>
+            )}
+
+            {updateProgress.savedPath && (
+              <div className="text-[11px] font-mono-num text-[var(--text-muted)] break-all">
+                {t("settings.updates.savedPath", {
+                  path: updateProgress.savedPath,
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Section 7: Diagnostics Logs & Data Directory */}
       <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-medium">

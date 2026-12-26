@@ -816,13 +816,13 @@ mod tests {
 
     #[test]
     fn test_redact_macos_and_linux_home_paths_without_corrupting_urls() {
-        let input = "mac=/Users/chimelight/Library/Logs/skyduet.log linux=/home/dev_user/.local/share/skyduet url=https://api.github.com/users/chimelight homeurl=https://example.com/home/index";
+        let input = "mac=/Users/alice/Library/Logs/skyduet.log linux=/home/dev_user/.local/share/skyduet url=https://api.github.com/users/alice homeurl=https://example.com/home/index";
         let out = redact_sensitive_text(input);
         assert_eq!(
             out,
-            "mac=$HOME/Library/Logs/skyduet.log linux=$HOME/.local/share/skyduet url=https://api.github.com/users/chimelight homeurl=https://example.com/home/index"
+            "mac=$HOME/Library/Logs/skyduet.log linux=$HOME/.local/share/skyduet url=https://api.github.com/users/alice homeurl=https://example.com/home/index"
         );
-        assert!(!out.contains("/Users/chimelight"));
+        assert!(!out.contains("/Users/alice"));
         assert!(!out.contains("/home/dev_user"));
     }
 

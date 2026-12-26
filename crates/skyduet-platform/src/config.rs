@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -15,6 +19,10 @@ pub struct AppSettings {
     pub hotkeys: HotkeyConfig,
     pub target_process_name: String,
     pub enforce_focus_guard: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default = "default_true")]
+    pub include_prereleases: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -109,6 +117,8 @@ impl Default for AppSettings {
             },
             target_process_name: "Sky.exe".to_string(),
             enforce_focus_guard: true,
+            auto_check_updates: true,
+            include_prereleases: true,
         }
     }
 }
@@ -190,5 +200,43 @@ mod tests {
         assert!(en_json.contains("\"locale\":\"en-US\""));
         let en_roundtrip: AppSettings = serde_json::from_str(&en_json).unwrap();
         assert_eq!(en_roundtrip.locale, LocaleMode::EnUs);
+    }
+
+    #[test]
+    fn test_app_settings_updater_flags_backward_compat_and_serde() {
+        let defaults = AppSettings::default();
+        assert!(defaults.auto_check_updates);
+        assert!(defaults.include_prereleases);
+
+        // Verify camelCase wire field names
+        let defaults_json = serde_json::to_string(&defaults).expect("serialize defaults");
+        assert!(defaults_json.contains("\"autoCheckUpdates\":true"));
+        assert!(defaults_json.contains("\"includePrereleases\":true"));
+
+        // Simulate a legacy settings.json missing both updater fields
+        let mut legacy_val = serde_json::to_value(&defaults).expect("to_value");
+        let obj = legacy_val.as_object_mut().expect("settings JSON object");
+        obj.remove("autoCheckUpdates");
+        obj.remove("includePrereleases");
+        let legacy_json = serde_json::to_string(&legacy_val).expect("stringify legacy json");
+
+        let parsed_legacy: AppSettings =
+            serde_json::from_str(&legacy_json).expect("deserialize legacy settings");
+        assert!(parsed_legacy.auto_check_updates);
+        assert!(parsed_legacy.include_prereleases);
+
+        // Explicit false values must survive roundtrip
+        let disabled = AppSettings {
+            auto_check_updates: false,
+            include_prereleases: false,
+            ..Default::default()
+        };
+        let disabled_json = serde_json::to_string(&disabled).expect("serialize disabled");
+        assert!(disabled_json.contains("\"autoCheckUpdates\":false"));
+        assert!(disabled_json.contains("\"includePrereleases\":false"));
+        let parsed_disabled: AppSettings =
+            serde_json::from_str(&disabled_json).expect("deserialize disabled");
+        assert!(!parsed_disabled.auto_check_updates);
+        assert!(!parsed_disabled.include_prereleases);
     }
 }

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowUpCircle,
   Compass,
   Layers,
   Library,
@@ -25,18 +26,25 @@ import {
   type SavedProjectMeta,
   type SkyDuetProject,
   type SubmittedIssueResult,
+  type UpdateCheckResult,
+  type UpdateProgressEvent,
+  type UpdateProgressStage,
 } from "./types";
 import {
   analyzeProject,
   calibrateSceneKey,
   cancelAiTask,
+  cancelUpdateDownload,
+  checkForUpdates,
   deleteSavedProject,
+  downloadAndInstallUpdate,
   duplicateTrack,
   emergencyStop,
   exportActiveProjectJson,
   getActiveAnalysis,
   getActiveProjectPath,
   getAiTranscriberStatus,
+  getAppVersion,
   getCustomRealmSpots,
   getDrumProfiles,
   getGithubTokenStatus,
@@ -57,6 +65,8 @@ import {
   onHotkey,
   onProjectUpdated,
   onSettingsUpdated,
+  onUpdateProgress,
+  openExternalUrl,
   registerCustomInstrument,
   reloadActiveProjectFromDisk,
   runAutoSampler,
@@ -128,6 +138,8 @@ const FALLBACK_SETTINGS: AppSettings = {
   },
   targetProcessName: "Sky.exe",
   enforceFocusGuard: true,
+  autoCheckUpdates: true,
+  includePrereleases: true,
 };
 
 const INITIAL_SNAPSHOT: PlaybackSnapshot = {
@@ -156,6 +168,19 @@ function fileToBase64(file: File): Promise<string> {
 
 function sanitizeFilename(name: string): string {
   return name.replace(/[\\/:*?"<>|]+/g, "_").trim() || "project";
+}
+
+function cleanVersion(version: string): string {
+  return version.trim().replace(/^v/i, "");
+}
+
+function normalizeSettings(cfg: AppSettings): AppSettings {
+  return {
+    ...cfg,
+    locale: cfg.locale ?? "system",
+    autoCheckUpdates: cfg.autoCheckUpdates ?? true,
+    includePrereleases: cfg.includePrereleases ?? true,
+  };
 }
 
 interface AppContentProps {
@@ -213,6 +238,16 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     }
   );
   const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [appVersion, setAppVersion] = useState<string>("0.1.0");
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateProgress, setUpdateProgress] =
+    useState<UpdateProgressEvent | null>(null);
+  const [focusUpdatesToken, setFocusUpdatesToken] = useState(0);
+  const autoUpdateCheckedRef = useRef(false);
+  const lastUpdateStageRef = useRef<UpdateProgressStage | null>(null);
 
   useEffect(() => {
     onLocaleChange(settings.locale ?? "system");
@@ -277,7 +312,12 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
 
   // Bootstrap data from Rust Tauri backend (both main & standalone overlay windows)
   useEffect(() => {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime()) {
+      void getAppVersion()
+        .then(setAppVersion)
+        .catch(() => {});
+      return;
+    }
     void (async () => {
       try {
         if (isOverlayWindow) {
@@ -287,7 +327,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             getActiveAnalysis(),
           ]);
           setInstruments(insts);
-          setSettings({ ...cfg, locale: cfg.locale ?? "system" });
+          setSettings(normalizeSettings(cfg));
           if (active) setActiveAnalysis(active);
         } else {
           const [
@@ -300,6 +340,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             spots,
             active,
             ghStatus,
+            version,
           ] = await Promise.all([
             listInstruments(),
             listSampledInstruments(),
@@ -313,16 +354,19 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
               configured: false,
               maskedPreview: null,
             })),
+            getAppVersion().catch(() => "0.1.0"),
           ]);
           setInstruments(insts);
           setSampledIds(new Set(sampled));
-          setSettings({ ...cfg, locale: cfg.locale ?? "system" });
+          setSettings(normalizeSettings(cfg));
           setAudioDevices(devs);
           setSavedProjects(projects);
           setDrumProfiles(drums);
           setCustomSpots(spots);
           if (active) setActiveAnalysis(active);
           setGithubTokenStatus(ghStatus);
+          setAppVersion(version);
+          setSettingsLoaded(true);
           void refreshAiStatus();
         }
       } catch (e) {
@@ -330,6 +374,47 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       }
     })();
   }, [isOverlayWindow, refreshAiStatus, showToast]);
+
+  // Silent startup update check (2500ms after initial settings load)
+  useEffect(() => {
+    if (
+      isOverlayWindow ||
+      !isTauriRuntime() ||
+      !settingsLoaded ||
+      autoUpdateCheckedRef.current
+    ) {
+      return;
+    }
+    if (settings.autoCheckUpdates === false) {
+      autoUpdateCheckedRef.current = true;
+      return;
+    }
+    let cancelled = false;
+    const includePrereleases = settings.includePrereleases ?? true;
+    const timerId = window.setTimeout(() => {
+      if (cancelled || autoUpdateCheckedRef.current) return;
+      autoUpdateCheckedRef.current = true;
+      void checkForUpdates(includePrereleases)
+        .then((res) => {
+          if (!cancelled && res.hasUpdate) {
+            setUpdateInfo(res);
+          }
+        })
+        .catch(() => {
+          // Silent check failure: do not show error toast to avoid disturbing offline users
+        });
+    }, 2500);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+    };
+  }, [
+    isOverlayWindow,
+    settingsLoaded,
+    settings.autoCheckUpdates,
+    settings.includePrereleases,
+  ]);
 
   // Subscribe to real-time dual-window Tauri push events
   useEffect(() => {
@@ -355,7 +440,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       }
 
       const uSettings = await onSettingsUpdated((cfg) => {
-        setSettings({ ...cfg, locale: cfg.locale ?? "system" });
+        setSettings(normalizeSettings(cfg));
       });
       if (cancelled) {
         uSettings();
@@ -424,6 +509,30 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           uAiProgress();
         } else {
           unlisteners.push(uAiProgress);
+        }
+
+        const uUpdateProgress = await onUpdateProgress((ev) => {
+          lastUpdateStageRef.current = ev.stage;
+          setUpdateProgress(ev);
+          if (ev.stage === "launching") {
+            showToast(tRef.current("toast.updateLaunching"));
+          } else if (ev.stage === "completed") {
+            showToast(tRef.current("toast.updateDownloadCompleted"));
+          } else if (ev.stage === "cancelled") {
+            showToast(tRef.current("toast.updateCancelled"));
+          } else if (ev.stage === "failed") {
+            showToast(
+              tRef.current("toast.updateDownloadFailed", {
+                error:
+                  ev.message || tRef.current("settings.updates.stage.failed"),
+              })
+            );
+          }
+        });
+        if (cancelled) {
+          uUpdateProgress();
+        } else {
+          unlisteners.push(uUpdateProgress);
         }
       }
     };
@@ -725,6 +834,111 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     showToast(t("toast.feedbackSubmitted", { number: result.number }));
   };
 
+  const handleOpenExternalUrl = useCallback(
+    async (url: string) => {
+      if (!isTauriRuntime()) {
+        window.open(url, "_blank", "noopener,noreferrer");
+        return;
+      }
+      try {
+        await openExternalUrl(url);
+      } catch (e) {
+        showToast(tRef.current("toast.openExternalFailed", { error: String(e) }));
+      }
+    },
+    [showToast]
+  );
+
+  const handleCheckUpdates = useCallback(
+    async (includePrereleasesOverride?: boolean) => {
+      const includePrereleases =
+        includePrereleasesOverride ?? settings.includePrereleases ?? true;
+      setUpdateChecking(true);
+      setUpdateError(null);
+      try {
+        const res = await checkForUpdates(includePrereleases);
+        setUpdateInfo(res);
+        if (res.hasUpdate) {
+          showToast(
+            tRef.current("toast.updateAvailable", {
+              version: cleanVersion(res.latestVersion),
+            })
+          );
+        } else {
+          showToast(
+            tRef.current("toast.updateUpToDate", {
+              version: cleanVersion(res.currentVersion || appVersion),
+            })
+          );
+        }
+      } catch (e) {
+        const errText = String(e);
+        setUpdateError(errText);
+        showToast(
+          tRef.current("toast.updateCheckFailed", { error: errText })
+        );
+      } finally {
+        setUpdateChecking(false);
+      }
+    },
+    [appVersion, settings.includePrereleases, showToast]
+  );
+
+  const handleDownloadUpdate = useCallback(
+    async (payload: {
+      assetName: string;
+      downloadUrl: string;
+      sha256sumsUrl: string;
+      autoLaunch: boolean;
+    }) => {
+      if (!isTauriRuntime()) {
+        showToast(tRef.current("toast.tauriRequiredUpdate"));
+        return;
+      }
+      lastUpdateStageRef.current = "fetching_checksums";
+      setUpdateError(null);
+      setUpdateProgress({
+        stage: "fetching_checksums",
+        percent: 0,
+        downloadedBytes: 0,
+        totalBytes: 0,
+        message: tRef.current("settings.updates.stage.fetching_checksums"),
+        savedPath: null,
+      });
+      try {
+        await downloadAndInstallUpdate(payload);
+      } catch (e) {
+        const errText = String(e);
+        const currentStage =
+          lastUpdateStageRef.current as UpdateProgressStage | null;
+        if (currentStage !== "cancelled" && currentStage !== "failed") {
+          lastUpdateStageRef.current = "failed";
+          setUpdateProgress((prev) => ({
+            stage: "failed",
+            percent: prev?.percent ?? 0,
+            downloadedBytes: prev?.downloadedBytes ?? 0,
+            totalBytes: prev?.totalBytes ?? 0,
+            message: errText,
+            savedPath: null,
+          }));
+          showToast(
+            tRef.current("toast.updateDownloadFailed", { error: errText })
+          );
+        }
+      }
+    },
+    [showToast]
+  );
+
+  const handleCancelUpdate = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      await cancelUpdateDownload();
+    } catch (e) {
+      showToast(tRef.current("toast.updateCancelFailed", { error: String(e) }));
+    }
+  }, [showToast]);
+
   const handleSaveDrumProfile = async (profile: DrumInstrumentProfile) => {
     if (isTauriRuntime()) {
       const updated = await saveDrumProfile(profile);
@@ -764,7 +978,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   const handleCalibrateKey = async () => {
     const res = await calibrateSceneKey();
     const refreshed = await getSettings();
-    setSettings({ ...refreshed, locale: refreshed.locale ?? "system" });
+    setSettings(normalizeSettings(refreshed));
     showToast(
       t("toast.sceneKeyCalibrated", { key: res.keyName, octave: res.octave })
     );
@@ -898,6 +1112,29 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         ))}
 
         <div className="mt-auto flex flex-col items-center gap-1.5">
+          {updateInfo?.hasUpdate && (
+            <button
+              type="button"
+              onClick={() => {
+                setTab("settings");
+                setFocusUpdatesToken((n) => n + 1);
+              }}
+              className="w-14 py-1.5 px-1 rounded-md border border-emerald-500/35 bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/20 flex flex-col items-center gap-0.5 text-[10px] font-medium transition cursor-pointer"
+              title={t("nav.updateTooltip", {
+                version: cleanVersion(updateInfo.latestVersion),
+              })}
+            >
+              <span className="relative flex items-center justify-center">
+                <ArrowUpCircle className="w-4 h-4" />
+                <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-emerald-500 ring-2 ring-[var(--bg-card)]" />
+              </span>
+              <span className="leading-tight">{t("nav.updateBadge")}</span>
+              <span className="max-w-full truncate font-mono-num text-[9px] opacity-85 leading-tight">
+                v{cleanVersion(updateInfo.latestVersion)}
+              </span>
+            </button>
+          )}
+
           <button
             onClick={() => setFeedbackModalOpen(true)}
             className="w-14 py-2 rounded-md flex flex-col items-center gap-1 text-[10px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
@@ -1031,6 +1268,16 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             githubTokenStatus={githubTokenStatus}
             onSaveGithubToken={handleSaveGithubToken}
             onOpenFeedback={() => setFeedbackModalOpen(true)}
+            appVersion={appVersion}
+            updateInfo={updateInfo}
+            updateChecking={updateChecking}
+            updateError={updateError}
+            updateProgress={updateProgress}
+            focusUpdatesToken={focusUpdatesToken}
+            onCheckUpdates={handleCheckUpdates}
+            onDownloadUpdate={handleDownloadUpdate}
+            onCancelUpdate={handleCancelUpdate}
+            onOpenExternalUrl={handleOpenExternalUrl}
           />
         )}
 

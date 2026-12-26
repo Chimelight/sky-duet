@@ -37,6 +37,10 @@ use skyduet_platform::transcriber::{
     install_runtime, is_supported_audio_ext, probe_status, run_transcribe_audio, AiInstallOptions,
     AiProgressEvent, AiTranscribeOptions, AiTranscriberStatus,
 };
+use skyduet_platform::updater::{
+    check_for_updates as fetch_latest_release, download_and_verify_update, UpdateCheckResult,
+    UpdateProgressEvent,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
@@ -66,6 +70,8 @@ pub struct SharedAppState {
     pub ai_installing: Arc<AtomicBool>,
     pub ai_busy: Arc<AtomicBool>,
     pub ai_cancel_flag: Arc<AtomicBool>,
+    pub update_cancel: Arc<AtomicBool>,
+    pub update_running: Arc<AtomicBool>,
     pub data_dir: PathBuf,
     pub logger: AppLogger,
     pub project_store: ProjectStore,
@@ -123,6 +129,8 @@ impl SharedAppState {
             ai_installing: Arc::new(AtomicBool::new(false)),
             ai_busy: Arc::new(AtomicBool::new(false)),
             ai_cancel_flag: Arc::new(AtomicBool::new(false)),
+            update_cancel: Arc::new(AtomicBool::new(false)),
+            update_running: Arc::new(AtomicBool::new(false)),
             data_dir,
             logger,
             project_store,
@@ -1340,6 +1348,222 @@ fn get_platform_info() -> serde_json::Value {
     })
 }
 
+fn reveal_in_file_manager(path: &std::path::Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let arg = format!("/select,{}", path.display());
+        let _ = std::process::Command::new("explorer").arg(arg).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let target = path.parent().unwrap_or(path);
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
+}
+
+#[tauri::command]
+fn get_app_version(app: AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+#[tauri::command]
+async fn check_for_updates(
+    state: State<'_, SharedAppState>,
+    app: AppHandle,
+    include_prereleases: Option<bool>,
+) -> Result<UpdateCheckResult, String> {
+    let current_version = app.package_info().version.to_string();
+    let include = match include_prereleases {
+        Some(v) => v,
+        None => state
+            .settings
+            .lock()
+            .map(|s| s.include_prereleases)
+            .unwrap_or(true),
+    };
+
+    state.logger.info(&format!(
+        "Checking for updates (current_version={}, include_prereleases={})",
+        current_version, include
+    ));
+
+    let version_for_task = current_version.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        fetch_latest_release(&version_for_task, include)
+    })
+    .await
+    .map_err(|e| format!("检查更新任务执行异常: {}", e))?;
+
+    match &result {
+        Ok(info) => {
+            state.logger.info(&format!(
+                "Update check finished: current={}, latest={}, has_update={}, prerelease={}",
+                info.current_version, info.latest_version, info.has_update, info.is_prerelease
+            ));
+        }
+        Err(err) => {
+            state.logger.warn(&format!("Update check failed: {}", err));
+        }
+    }
+
+    result
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    state: State<'_, SharedAppState>,
+    app: AppHandle,
+    asset_name: String,
+    download_url: String,
+    sha256sums_url: String,
+    auto_launch: bool,
+) -> Result<String, String> {
+    if state
+        .update_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("已有更新下载任务正在进行中，请稍候或先取消".to_string());
+    }
+    let _running_guard = AtomicFlagGuard(Arc::clone(&state.update_running));
+    state.update_cancel.store(false, Ordering::Relaxed);
+
+    let data_dir = state.data_dir.clone();
+    let cancel_flag = Arc::clone(&state.update_cancel);
+    let app_for_task = app.clone();
+
+    state.logger.info(&format!(
+        "Starting update download: asset='{}', auto_launch={}",
+        asset_name, auto_launch
+    ));
+
+    let download_res = tauri::async_runtime::spawn_blocking(move || {
+        download_and_verify_update(
+            &data_dir,
+            &asset_name,
+            &download_url,
+            &sha256sums_url,
+            &cancel_flag,
+            |ev| {
+                let _ = app_for_task.emit("skyduet://update-progress", &ev);
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("更新下载任务执行异常: {}", e))?;
+
+    let verified_path = match download_res {
+        Ok(path) => path,
+        Err(err) => {
+            let stage = if state.update_cancel.load(Ordering::Relaxed) {
+                "cancelled"
+            } else {
+                "failed"
+            };
+            state
+                .logger
+                .warn(&format!("Update download ended (stage={}): {}", stage, err));
+            let _ = app.emit(
+                "skyduet://update-progress",
+                &UpdateProgressEvent {
+                    stage: stage.to_string(),
+                    percent: 0,
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                    message: err.clone(),
+                    saved_path: None,
+                },
+            );
+            return Err(err);
+        }
+    };
+
+    let saved_path_str = verified_path.to_string_lossy().to_string();
+    let file_size = fs::metadata(&verified_path).map(|m| m.len()).unwrap_or(0);
+    let is_exe = verified_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("exe"))
+        .unwrap_or(false);
+
+    if cfg!(target_os = "windows") && auto_launch && is_exe {
+        state.logger.info(&format!(
+            "SHA-256 verified, launching Windows installer: {}",
+            saved_path_str
+        ));
+        let _ = app.emit(
+            "skyduet://update-progress",
+            &UpdateProgressEvent {
+                stage: "launching".to_string(),
+                percent: 100,
+                downloaded_bytes: file_size,
+                total_bytes: file_size,
+                message: "SHA-256 校验通过，正在启动安装程序并退出当前版本...".to_string(),
+                saved_path: Some(saved_path_str.clone()),
+            },
+        );
+
+        std::process::Command::new(&verified_path)
+            .spawn()
+            .map_err(|e| {
+                let err_msg = format!("拉起安装程序失败: {}", e);
+                let _ = app.emit(
+                    "skyduet://update-progress",
+                    &UpdateProgressEvent {
+                        stage: "failed".to_string(),
+                        percent: 0,
+                        downloaded_bytes: file_size,
+                        total_bytes: file_size,
+                        message: err_msg.clone(),
+                        saved_path: Some(saved_path_str.clone()),
+                    },
+                );
+                err_msg
+            })?;
+
+        let app_for_exit = app.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(450));
+            app_for_exit.exit(0);
+        });
+    } else {
+        state.logger.info(&format!(
+            "SHA-256 verified, update package saved at: {}",
+            saved_path_str
+        ));
+        let _ = app.emit(
+            "skyduet://update-progress",
+            &UpdateProgressEvent {
+                stage: "completed".to_string(),
+                percent: 100,
+                downloaded_bytes: file_size,
+                total_bytes: file_size,
+                message: "更新包已下载并通过 SHA-256 校验，已打开所在目录".to_string(),
+                saved_path: Some(saved_path_str.clone()),
+            },
+        );
+        reveal_in_file_manager(&verified_path);
+    }
+
+    Ok(saved_path_str)
+}
+
+#[tauri::command]
+fn cancel_update_download(state: State<'_, SharedAppState>) -> Result<(), String> {
+    state.update_cancel.store(true, Ordering::Relaxed);
+    state
+        .logger
+        .warn("IPC cancel_update_download triggered: cancelling active update download");
+    Ok(())
+}
+
 struct AtomicFlagGuard(Arc<AtomicBool>);
 
 impl Drop for AtomicFlagGuard {
@@ -1988,6 +2212,10 @@ pub fn run() {
             set_overlay_visibility,
             set_overlay_click_through,
             get_platform_info,
+            get_app_version,
+            check_for_updates,
+            download_and_install_update,
+            cancel_update_download,
             get_active_analysis,
             list_saved_projects,
             load_saved_project,

@@ -56,6 +56,43 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Sync version from release tag
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = $tag -replace '^v', ''
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+          # 1. apps/desktop/src-tauri/tauri.conf.json
+          $tauriConfPath = (Resolve-Path "apps/desktop/src-tauri/tauri.conf.json").Path
+          $tauriConf = Get-Content $tauriConfPath -Raw | ConvertFrom-Json
+          $tauriConf.version = $ver
+          [System.IO.File]::WriteAllText($tauriConfPath, (($tauriConf | ConvertTo-Json -Depth 20) + "`n"), $utf8NoBom)
+
+          # 2. Cargo.toml (root workspace.package version + apps/desktop/src-tauri/Cargo.toml if explicit)
+          $rootCargoPath = (Resolve-Path "Cargo.toml").Path
+          $rootCargo = Get-Content $rootCargoPath -Raw
+          $rootCargoUpdated = [regex]::Replace($rootCargo, '(?m)^version\s*=\s*"[^"]+"', "version = `"$ver`"", 1)
+          [System.IO.File]::WriteAllText($rootCargoPath, $rootCargoUpdated, $utf8NoBom)
+
+          $tauriCargoPath = (Resolve-Path "apps/desktop/src-tauri/Cargo.toml").Path
+          $tauriCargo = Get-Content $tauriCargoPath -Raw
+          if ($tauriCargo -match '(?m)^version\s*=\s*"[^"]+"') {
+            $tauriCargoUpdated = [regex]::Replace($tauriCargo, '(?m)^version\s*=\s*"[^"]+"', "version = `"$ver`"", 1)
+            [System.IO.File]::WriteAllText($tauriCargoPath, $tauriCargoUpdated, $utf8NoBom)
+          }
+
+          # 3. apps/desktop/package.json
+          $pkgPath = (Resolve-Path "apps/desktop/package.json").Path
+          $pkg = Get-Content $pkgPath -Raw | ConvertFrom-Json
+          $pkg.version = $ver
+          [System.IO.File]::WriteAllText($pkgPath, (($pkg | ConvertTo-Json -Depth 20) + "`n"), $utf8NoBom)
+
+          Write-Host "Synced release version from tag '$tag' -> '$ver'"
+          Write-Host "  tauri.conf.json : $((Get-Content $tauriConfPath -Raw | ConvertFrom-Json).version)"
+          Write-Host "  Cargo.toml      : $([regex]::Match((Get-Content $rootCargoPath -Raw), '(?m)^version\s*=\s*"[^"]+"').Value)"
+          Write-Host "  package.json    : $((Get-Content $pkgPath -Raw | ConvertFrom-Json).version)"
+
       - name: Install frontend dependencies & build
         working-directory: apps/desktop
         run: |
