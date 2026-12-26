@@ -1,0 +1,24 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Rust / Tauri
+target/
+src-tauri/target/
+
+# Node / Frontend
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Python / AI PoC (V2)
+__pycache__/
+.venv/
+*.pyc
+
+# Logs & Temp
+*.log
+.cache/
