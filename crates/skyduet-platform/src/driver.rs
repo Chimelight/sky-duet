@@ -366,12 +366,11 @@ pub mod windows_impl {
             let _ = initialize_mta();
             let selected = device_id.and_then(|target_id| {
                 let collection = DeviceCollection::new(&Direction::Render).ok()?;
-                for dev in (&collection).into_iter().flatten() {
-                    if dev.get_id().ok().as_deref() == Some(target_id) {
-                        return Some(dev);
-                    }
-                }
-                None
+                let found = (&collection)
+                    .into_iter()
+                    .flatten()
+                    .find(|dev| dev.get_id().ok().as_deref() == Some(target_id));
+                found
             });
             let device = match selected {
                 Some(dev) => dev,
