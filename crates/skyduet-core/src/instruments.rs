@@ -1,6 +1,6 @@
 use crate::model::InstrumentProfile;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use thiserror::Error;
 
 const EMBEDDED_INSTRUMENTS_JSON: &str = include_str!("../../../data/instruments.json");
@@ -21,11 +21,14 @@ struct InstrumentsFile {
 pub struct InstrumentRegistry {
     by_id: HashMap<String, InstrumentProfile>,
     ordered_ids: Vec<String>,
+    builtin_ids: HashSet<String>,
 }
 
 impl InstrumentRegistry {
     pub fn load_embedded() -> Result<Self, RegistryError> {
-        Self::from_json_str(EMBEDDED_INSTRUMENTS_JSON)
+        let mut reg = Self::from_json_str(EMBEDDED_INSTRUMENTS_JSON)?;
+        reg.builtin_ids = reg.ordered_ids.iter().cloned().collect();
+        Ok(reg)
     }
 
     pub fn from_json_str(json: &str) -> Result<Self, RegistryError> {
@@ -36,7 +39,11 @@ impl InstrumentRegistry {
             ordered_ids.push(inst.id.clone());
             by_id.insert(inst.id.clone(), inst);
         }
-        Ok(Self { by_id, ordered_ids })
+        Ok(Self {
+            by_id,
+            ordered_ids,
+            builtin_ids: HashSet::new(),
+        })
     }
 
     pub fn register_custom(&mut self, profile: InstrumentProfile) {
@@ -55,6 +62,32 @@ impl InstrumentRegistry {
             "oboe" => Some("flute_transverse"),
             _ => None,
         }
+    }
+
+    pub fn is_builtin(&self, id: &str) -> bool {
+        if self.builtin_ids.contains(id) {
+            return true;
+        }
+        Self::legacy_alias(id)
+            .map(|alias| self.builtin_ids.contains(alias))
+            .unwrap_or(false)
+    }
+
+    pub fn canonical_id<'a>(&'a self, id: &'a str) -> Option<&'a str> {
+        if let Some(alias) = Self::legacy_alias(id) {
+            if let Some(profile) = self.by_id.get(alias) {
+                return Some(profile.id.as_str());
+            }
+        }
+        self.by_id.get(id).map(|profile| profile.id.as_str())
+    }
+
+    pub fn list_custom_only(&self) -> Vec<InstrumentProfile> {
+        self.ordered_ids
+            .iter()
+            .filter(|id| !self.is_builtin(id))
+            .filter_map(|id| self.by_id.get(id).cloned())
+            .collect()
     }
 
     pub fn get(&self, id: &str) -> Option<&InstrumentProfile> {

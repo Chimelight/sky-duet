@@ -11,7 +11,7 @@ pub mod synth;
 mod tests {
     use crate::dsp::{
         analyze_signal_level, detect_pitch_yin, detect_pitch_yin_robust, detect_sustain_capability,
-        midi_to_freq, AudioSyncTrigger, CalibrationError,
+        detect_sustain_capability_ab, midi_to_freq, AudioSyncTrigger, CalibrationError,
     };
     use crate::highlight::recommend_highlights;
     use crate::importer::{MidiImporter, ScoreImporter, SkyJsonImporter};
@@ -776,5 +776,248 @@ mod tests {
         assert!((det.f0_hz - 440.0).abs() < 2.0);
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    fn make_custom_profile(id: &str) -> InstrumentProfile {
+        InstrumentProfile {
+            id: id.to_string(),
+            name_zh: format!("自定义 {}", id),
+            name_en: format!("Custom {}", id),
+            archetype: InstrumentArchetype::Melody15KeyNonsustain,
+            key_count: 15,
+            base_octave: 4,
+            min_midi_c: 60,
+            max_midi_c: 84,
+            custom_pitches_c: None,
+            supports_sustain: false,
+            recommended_roles: vec!["melody".to_string()],
+            synth_timbre: "plucked_warm".to_string(),
+            verified_on_steam: false,
+            icon_asset: None,
+        }
+    }
+
+    #[test]
+    fn test_registry_is_builtin_for_37_instruments_and_aliases_vs_custom() {
+        let mut reg = InstrumentRegistry::load_embedded().expect("load embedded instruments");
+        assert_eq!(reg.len(), 37);
+
+        for inst in reg.list() {
+            assert!(
+                reg.is_builtin(&inst.id),
+                "embedded instrument '{}' must be marked built-in",
+                inst.id
+            );
+        }
+
+        for alias in [
+            "piano_rhythm",
+            "harp_bass",
+            "drum_large",
+            "synth_keyboard",
+            "oboe",
+        ] {
+            assert!(
+                reg.is_builtin(alias),
+                "legacy alias '{}' must resolve as built-in",
+                alias
+            );
+        }
+
+        reg.register_custom(make_custom_profile("custom_season_lyre"));
+        assert!(!reg.is_builtin("custom_season_lyre"));
+        assert!(!reg.is_builtin("nonexistent_instrument_id"));
+    }
+
+    #[test]
+    fn test_registry_canonical_id_resolves_legacy_aliases() {
+        let mut reg = InstrumentRegistry::load_embedded().expect("load embedded instruments");
+
+        assert_eq!(reg.canonical_id("piano_rhythm"), Some("guitar_rhythm"));
+        assert_eq!(reg.canonical_id("harp_bass"), Some("harp_fledgling"));
+        assert_eq!(reg.canonical_id("drum_large"), Some("drum_fortune"));
+        assert_eq!(reg.canonical_id("synth_keyboard"), Some("piano_standard"));
+        assert_eq!(reg.canonical_id("oboe"), Some("flute_transverse"));
+
+        assert_eq!(reg.canonical_id("piano_standard"), Some("piano_standard"));
+        assert_eq!(reg.canonical_id("violin_triumph"), Some("violin_triumph"));
+        assert_eq!(reg.canonical_id("unknown_inst"), None);
+
+        reg.register_custom(make_custom_profile("custom_flute_2026"));
+        assert_eq!(
+            reg.canonical_id("custom_flute_2026"),
+            Some("custom_flute_2026")
+        );
+    }
+
+    #[test]
+    fn test_registry_list_custom_only_excludes_builtins() {
+        let mut reg = InstrumentRegistry::load_embedded().expect("load embedded instruments");
+        assert!(reg.list_custom_only().is_empty());
+
+        // Overwriting a built-in profile or registering a legacy alias must NOT leak into custom-only list
+        let mut piano_override = reg.get("piano_standard").unwrap().clone();
+        piano_override.name_zh = "覆盖内置钢琴".to_string();
+        reg.register_custom(piano_override);
+        reg.register_custom(make_custom_profile("piano_rhythm"));
+
+        // Genuine custom instruments should appear in stable registration order
+        reg.register_custom(make_custom_profile("custom_alpha"));
+        reg.register_custom(make_custom_profile("custom_beta"));
+
+        let customs = reg.list_custom_only();
+        let ids: Vec<&str> = customs.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["custom_alpha", "custom_beta"]);
+    }
+
+    fn synth_decay_note(
+        sr: u32,
+        total_ms: usize,
+        onset_ms: usize,
+        tau_sec: f64,
+        freq_hz: f64,
+        amplitude: f64,
+    ) -> Vec<f32> {
+        let len = (sr as usize * total_ms) / 1000;
+        let onset = (sr as usize * onset_ms) / 1000;
+        let mut out = vec![0.0f32; len];
+        for (i, slot) in out.iter_mut().enumerate().skip(onset) {
+            let t = ((i - onset) as f64) / (sr as f64);
+            let env = (-t / tau_sec).exp();
+            *slot = (amplitude * env * (2.0 * PI * freq_hz * t).sin()) as f32;
+        }
+        out
+    }
+
+    fn synth_gated_sustain_note(
+        sr: u32,
+        total_ms: usize,
+        onset_ms: usize,
+        hold_ms: usize,
+        release_tau_sec: f64,
+        freq_hz: f64,
+        amplitude: f64,
+    ) -> Vec<f32> {
+        let len = (sr as usize * total_ms) / 1000;
+        let onset = (sr as usize * onset_ms) / 1000;
+        let hold_sec = (hold_ms as f64) / 1000.0;
+        let mut out = vec![0.0f32; len];
+        for (i, slot) in out.iter_mut().enumerate().skip(onset) {
+            let t = ((i - onset) as f64) / (sr as f64);
+            let env = if t <= hold_sec {
+                1.0
+            } else {
+                (-(t - hold_sec) / release_tau_sec).exp()
+            };
+            *slot = (amplitude * env * (2.0 * PI * freq_hz * t).sin()) as f32;
+        }
+        out
+    }
+
+    fn add_broadband_noise_dbfs(buf: &mut [f32], dbfs: f64, mut seed: u64) {
+        // Uniform white noise in [-a, a] has RMS = a / sqrt(3)
+        let target_rms = 10.0_f64.powf(dbfs / 20.0);
+        let peak = target_rms * 3.0_f64.sqrt();
+        for s in buf.iter_mut() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let u = (((seed >> 33) as f64) / (u32::MAX as f64)) * 2.0 - 1.0;
+            *s += (u * peak) as f32;
+        }
+    }
+
+    #[test]
+    fn test_sustain_ab_rejects_long_decay_piano() {
+        let sr = 48_000u32;
+        for tau in [1.5_f64, 2.0_f64] {
+            let short_pcm = synth_decay_note(sr, 1_200, 60, tau, 261.63, 0.6);
+            let long_pcm = synth_decay_note(sr, 1_450, 60, tau, 261.63, 0.6);
+            let det = detect_sustain_capability_ab(&short_pcm, &long_pcm, sr)
+                .expect("valid A/B detection");
+            assert!(
+                !det.supports_sustain,
+                "slow natural decay piano (tau={}s) must NOT be misclassified as sustain: {:?}",
+                tau, det
+            );
+            assert!(det.sustain_ratio >= 0.45);
+        }
+    }
+
+    #[test]
+    fn test_sustain_ab_detects_gated_sustain_instrument() {
+        let sr = 48_000u32;
+        let short_pcm = synth_gated_sustain_note(sr, 1_200, 60, 60, 0.08, 440.0, 0.6);
+        let long_pcm = synth_gated_sustain_note(sr, 1_450, 60, 1_100, 0.08, 440.0, 0.6);
+        let det =
+            detect_sustain_capability_ab(&short_pcm, &long_pcm, sr).expect("valid A/B detection");
+        assert!(
+            det.supports_sustain,
+            "gated sustain instrument must be detected as supports_sustain=true: {:?}",
+            det
+        );
+        assert!(det.sustain_ratio >= 0.90);
+    }
+
+    #[test]
+    fn test_sustain_ab_rejects_fast_plucked_instrument() {
+        let sr = 48_000u32;
+        let short_pcm = synth_decay_note(sr, 1_200, 60, 0.22, 329.63, 0.6);
+        let long_pcm = synth_decay_note(sr, 1_450, 60, 0.22, 329.63, 0.6);
+        let det =
+            detect_sustain_capability_ab(&short_pcm, &long_pcm, sr).expect("valid A/B detection");
+        assert!(
+            !det.supports_sustain,
+            "fast plucked instrument (tau=0.22s) must be rejected: {:?}",
+            det
+        );
+    }
+
+    #[test]
+    fn test_sustain_ab_handles_onset_delay_and_ambient_noise() {
+        let sr = 48_000u32;
+
+        // 1. Slow-decay piano with mismatched onset delays (60ms vs 140ms) + -35 dBFS broadband noise
+        let mut piano_short = synth_decay_note(sr, 1_200, 60, 1.8, 261.63, 0.6);
+        let mut piano_long = synth_decay_note(sr, 1_450, 140, 1.8, 261.63, 0.6);
+        add_broadband_noise_dbfs(&mut piano_short, -35.0, 0xA11C_E001);
+        add_broadband_noise_dbfs(&mut piano_long, -35.0, 0xB0B0_0002);
+        let piano_det = detect_sustain_capability_ab(&piano_short, &piano_long, sr)
+            .expect("piano A/B detection under noise");
+        assert!(
+            !piano_det.supports_sustain,
+            "slow-decay piano under -35 dBFS noise and onset offset must stay false: {:?}",
+            piano_det
+        );
+
+        // 2. Gated sustain instrument with mismatched onset delays (60ms vs 140ms) + -35 dBFS noise
+        let mut violin_short = synth_gated_sustain_note(sr, 1_200, 60, 60, 0.08, 440.0, 0.6);
+        let mut violin_long = synth_gated_sustain_note(sr, 1_450, 140, 1_100, 0.08, 440.0, 0.6);
+        add_broadband_noise_dbfs(&mut violin_short, -35.0, 0xC0DE_0003);
+        add_broadband_noise_dbfs(&mut violin_long, -35.0, 0xD00D_0004);
+        let violin_det = detect_sustain_capability_ab(&violin_short, &violin_long, sr)
+            .expect("violin A/B detection under noise");
+        assert!(
+            violin_det.supports_sustain,
+            "gated sustain under -35 dBFS noise and onset offset must be true: {:?}",
+            violin_det
+        );
+    }
+
+    #[test]
+    fn test_sustain_ab_returns_none_on_silent_or_short_buffer() {
+        let sr = 48_000u32;
+        let silent = vec![0.0f32; (sr as usize) * 15 / 10];
+        let valid = synth_gated_sustain_note(sr, 1_450, 60, 1_100, 0.08, 440.0, 0.6);
+
+        assert!(detect_sustain_capability_ab(&silent, &valid, sr).is_none());
+        assert!(detect_sustain_capability_ab(&valid, &silent, sr).is_none());
+        assert!(detect_sustain_capability_ab(&silent, &silent, sr).is_none());
+
+        // Too short to cover [t0 + 0.55s .. t0 + 0.95s]
+        let short_buf = synth_decay_note(sr, 600, 60, 1.5, 440.0, 0.6);
+        assert!(detect_sustain_capability_ab(&short_buf, &valid, sr).is_none());
+        assert!(detect_sustain_capability_ab(&valid, &short_buf, sr).is_none());
+
+        // Zero sample rate
+        assert!(detect_sustain_capability_ab(&valid, &valid, 0).is_none());
     }
 }

@@ -8,6 +8,12 @@ pub mod storage;
 pub mod transcriber;
 pub mod updater;
 
+pub use sampler::{
+    run_auto_sampler, run_auto_sampler_with_options, run_auto_sampler_with_progress,
+    AutoSampleResult, AutoSamplerOptions, SamplerProgressEvent,
+};
+pub use transcriber::probe_status_fast_for_diagnostics;
+
 #[cfg(test)]
 mod tests {
     use crate::config::{preset_8key_default, preset_standard_right_hand, AppSettings};

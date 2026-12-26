@@ -1,6 +1,9 @@
 use crate::driver::{AudioLoopbackSource, KeyOutputDriver, PlatformError, SafeKeyGuard};
 use serde::{Deserialize, Serialize};
-use skyduet_core::dsp::{detect_pitch_yin, detect_pitch_yin_robust, detect_sustain_capability};
+use skyduet_core::dsp::{
+    detect_pitch_yin, detect_pitch_yin_robust, detect_sustain_capability,
+    detect_sustain_capability_ab,
+};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -33,6 +36,11 @@ pub struct SamplerProgressEvent {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct AutoSamplerOptions {
+    pub known_supports_sustain: Option<bool>,
+}
+
 /// Backward-compatible entry point delegating to `run_auto_sampler_with_progress`.
 pub fn run_auto_sampler<D: KeyOutputDriver, A: AudioLoopbackSource + ?Sized>(
     instrument_id: &str,
@@ -55,13 +63,7 @@ pub fn run_auto_sampler<D: KeyOutputDriver, A: AudioLoopbackSource + ?Sized>(
     )
 }
 
-/// One-click high-fidelity Auto-Sampler with live per-key progress callback:
-/// 1. Starts audio loopback first, delays 60ms then triggers Key 0 for 1.5s to measure
-///    base pitch/octave and sustain capability without missing the attack transient.
-/// 2. Steps through all 15 (or 8) keys, recording 1500ms for non-sustain instruments
-///    (or 1100ms held + 350ms release tail for sustain instruments) at native WASAPI
-///    sample rate (e.g. 44.1kHz / 48kHz — zero destructive 22.05kHz downsampling!),
-///    applies a 60ms smooth exponential tail fade, and writes 16-bit PCM WAV + `manifest.json`.
+/// Backward-compatible entry point delegating to `run_auto_sampler_with_options`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_auto_sampler_with_progress<D, A, F>(
     instrument_id: &str,
@@ -71,6 +73,51 @@ pub fn run_auto_sampler_with_progress<D, A, F>(
     device_id: Option<&str>,
     samples_root: &Path,
     fast_test_mode: bool,
+    on_progress: F,
+) -> Result<AutoSampleResult, PlatformError>
+where
+    D: KeyOutputDriver,
+    A: AudioLoopbackSource + ?Sized,
+    F: FnMut(SamplerProgressEvent),
+{
+    run_auto_sampler_with_options(
+        instrument_id,
+        key_labels,
+        driver,
+        audio,
+        device_id,
+        samples_root,
+        fast_test_mode,
+        AutoSamplerOptions::default(),
+        on_progress,
+    )
+}
+
+/// One-click high-fidelity Auto-Sampler with live per-key progress callback and sustain options:
+/// 1. Step 1 (Probing):
+///    - When `options.known_supports_sustain == Some(known)`: probes Key 0 once to measure base
+///      pitch/octave and directly applies `known` as `detected_supports_sustain` without risking
+///      false sustain overrides on slow-decay pianos.
+///    - When `options.known_supports_sustain == None` and `key_count == 15`: performs a short-press
+///      (60ms hold, 1200ms capture) vs. long-press (1100ms hold, 1450ms capture) A/B comparison on
+///      Key 0 and classifies via `detect_sustain_capability_ab` (falling back conservatively to
+///      `false`).
+///    - Otherwise (`known_supports_sustain == None` and `key_count != 15`): keeps legacy single-shot
+///      probe behavior for backward compatibility.
+/// 2. Step 2 (Sampling): steps through all 15 (or 8) keys, recording 1500ms for non-sustain
+///    instruments (or 1100ms held + 350ms release tail = 1450ms for sustain instruments) at native
+///    WASAPI sample rate, applies a 60ms smooth exponential tail fade, and writes 16-bit PCM WAV
+///    + `manifest.json`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_auto_sampler_with_options<D, A, F>(
+    instrument_id: &str,
+    key_labels: &[String],
+    driver: &SafeKeyGuard<D>,
+    audio: &A,
+    device_id: Option<&str>,
+    samples_root: &Path,
+    fast_test_mode: bool,
+    options: AutoSamplerOptions,
     mut on_progress: F,
 ) -> Result<AutoSampleResult, PlatformError>
 where
@@ -88,33 +135,135 @@ where
 
     let pre_delay_ms = if fast_test_mode { 0 } else { 60 };
 
-    // Step 1: Probe sustain & base octave on Key 0 (start stream before key press)
-    on_progress(SamplerProgressEvent {
-        instrument_id: instrument_id.to_string(),
-        current_key: 0,
-        total_keys: key_count,
-        phase: "probing".to_string(),
-        message: "正在探测基准八度与延音特性...".to_string(),
-    });
+    // Step 1: Probe base octave (and sustain capability via A/B when unknown for 15-key custom instruments)
+    let (pitch, supports_sustain, probe_sr) = match options.known_supports_sustain {
+        Some(known) => {
+            on_progress(SamplerProgressEvent {
+                instrument_id: instrument_id.to_string(),
+                current_key: 0,
+                total_keys: key_count,
+                phase: "probing".to_string(),
+                message: "正在探测基准八度...".to_string(),
+            });
 
-    let probe_res = audio.capture_mono_pcm_with_action(device_id, 1_500, pre_delay_ms, &mut || {
-        driver.press(first_key)
-    });
-    let _ = driver.release(first_key);
-    let (probe_pcm, probe_sr) = probe_res?;
+            let hold_ms = if known { 500 } else { 55 };
+            let (probe_pcm, sr) = capture_key_with_hold(
+                first_key,
+                800,
+                hold_ms,
+                driver,
+                audio,
+                device_id,
+                pre_delay_ms,
+                fast_test_mode,
+            )?;
 
-    if !fast_test_mode {
-        thread::sleep(Duration::from_millis(250));
-    }
+            if !fast_test_mode {
+                thread::sleep(Duration::from_millis(250));
+            }
 
-    let pitch = detect_pitch_yin_robust(&probe_pcm, probe_sr)
-        .ok()
-        .or_else(|| detect_pitch_yin(&probe_pcm, probe_sr));
-    let sustain = detect_sustain_capability(&probe_pcm, probe_sr);
-    let supports_sustain = sustain
-        .as_ref()
-        .map(|s| s.supports_sustain)
-        .unwrap_or(false);
+            let pitch = detect_pitch_yin_robust(&probe_pcm, sr)
+                .ok()
+                .or_else(|| detect_pitch_yin(&probe_pcm, sr));
+            (pitch, known, sr)
+        }
+        None if key_count == 15 => {
+            on_progress(SamplerProgressEvent {
+                instrument_id: instrument_id.to_string(),
+                current_key: 0,
+                total_keys: key_count,
+                phase: "probing".to_string(),
+                message: "正在探测基准八度与延音特性（短按采样）...".to_string(),
+            });
+
+            let (short_pcm, short_sr) = capture_key_with_hold(
+                first_key,
+                1_200,
+                60,
+                driver,
+                audio,
+                device_id,
+                pre_delay_ms,
+                fast_test_mode,
+            )?;
+
+            if !fast_test_mode {
+                thread::sleep(Duration::from_millis(900));
+            }
+
+            on_progress(SamplerProgressEvent {
+                instrument_id: instrument_id.to_string(),
+                current_key: 0,
+                total_keys: key_count,
+                phase: "probing".to_string(),
+                message: "正在探测基准八度与延音特性（长按对比）...".to_string(),
+            });
+
+            let (long_pcm, long_sr) = capture_key_with_hold(
+                first_key,
+                1_450,
+                1_100,
+                driver,
+                audio,
+                device_id,
+                pre_delay_ms,
+                fast_test_mode,
+            )?;
+
+            if !fast_test_mode {
+                thread::sleep(Duration::from_millis(250));
+            }
+
+            let pitch = detect_pitch_yin_robust(&long_pcm, long_sr)
+                .ok()
+                .or_else(|| detect_pitch_yin(&long_pcm, long_sr))
+                .or_else(|| {
+                    detect_pitch_yin_robust(&short_pcm, short_sr)
+                        .ok()
+                        .or_else(|| detect_pitch_yin(&short_pcm, short_sr))
+                });
+
+            let detected_sustain = if short_sr == long_sr {
+                detect_sustain_capability_ab(&short_pcm, &long_pcm, long_sr)
+                    .map(|s| s.supports_sustain)
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+
+            (pitch, detected_sustain, long_sr)
+        }
+        None => {
+            on_progress(SamplerProgressEvent {
+                instrument_id: instrument_id.to_string(),
+                current_key: 0,
+                total_keys: key_count,
+                phase: "probing".to_string(),
+                message: "正在探测基准八度与延音特性...".to_string(),
+            });
+
+            let probe_res =
+                audio.capture_mono_pcm_with_action(device_id, 1_500, pre_delay_ms, &mut || {
+                    driver.press(first_key)
+                });
+            let _ = driver.release(first_key);
+            let (probe_pcm, sr) = probe_res?;
+
+            if !fast_test_mode {
+                thread::sleep(Duration::from_millis(250));
+            }
+
+            let pitch = detect_pitch_yin_robust(&probe_pcm, sr)
+                .ok()
+                .or_else(|| detect_pitch_yin(&probe_pcm, sr));
+            let sustain = detect_sustain_capability(&probe_pcm, sr);
+            let detected_sustain = sustain
+                .as_ref()
+                .map(|s| s.supports_sustain)
+                .unwrap_or(false);
+            (pitch, detected_sustain, sr)
+        }
+    };
 
     // Step 2: Capture every key at native sample rate with attack-safe pre-roll
     let mut sample_files = Vec::with_capacity(key_labels.len());
@@ -193,7 +342,30 @@ fn capture_single_key<D: KeyOutputDriver, A: AudioLoopbackSource + ?Sized>(
 ) -> Result<(Vec<f32>, u32), PlatformError> {
     // Non-sustain: 1500ms natural decay window; sustain: 1100ms held + 350ms release tail = 1450ms
     let capture_ms = if supports_sustain { 1_450 } else { 1_500 };
+    let hold_ms = if supports_sustain { 1_100 } else { 55 };
+    capture_key_with_hold(
+        label,
+        capture_ms,
+        hold_ms,
+        driver,
+        audio,
+        device_id,
+        pre_delay_ms,
+        fast_test_mode,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn capture_key_with_hold<D: KeyOutputDriver, A: AudioLoopbackSource + ?Sized>(
+    label: &str,
+    capture_ms: u64,
+    hold_ms: u64,
+    driver: &SafeKeyGuard<D>,
+    audio: &A,
+    device_id: Option<&str>,
+    pre_delay_ms: u64,
+    fast_test_mode: bool,
+) -> Result<(Vec<f32>, u32), PlatformError> {
     if fast_test_mode {
         let cap_res =
             audio.capture_mono_pcm_with_action(device_id, capture_ms, pre_delay_ms, &mut || {
@@ -203,7 +375,6 @@ fn capture_single_key<D: KeyOutputDriver, A: AudioLoopbackSource + ?Sized>(
         return cap_res;
     }
 
-    let hold_ms = if supports_sustain { 1_100 } else { 55 };
     let (tx, rx) = mpsc::channel::<()>();
 
     thread::scope(|s| {
@@ -373,5 +544,228 @@ mod tests {
         assert!(!reg.get("ocarina").unwrap().supports_sustain);
         assert!(!reg.get("ocarina_manta").unwrap().supports_sustain);
         assert!(!reg.get("flute_transverse").unwrap().supports_sustain);
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockInstrumentBehavior {
+        SlowDecayPiano { tau_sec: f64 },
+        GatedViolin,
+    }
+
+    struct AbProbeMockAudio {
+        behavior: MockInstrumentBehavior,
+        freq_hz: f64,
+        captured_durations: std::sync::Mutex<Vec<u64>>,
+    }
+
+    impl AbProbeMockAudio {
+        fn new(behavior: MockInstrumentBehavior, freq_hz: f64) -> Self {
+            Self {
+                behavior,
+                freq_hz,
+                captured_durations: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn durations(&self) -> Vec<u64> {
+            self.captured_durations.lock().unwrap().clone()
+        }
+    }
+
+    impl AudioLoopbackSource for AbProbeMockAudio {
+        fn list_output_devices(
+            &self,
+        ) -> Result<Vec<crate::driver::AudioDeviceInfo>, PlatformError> {
+            Ok(Vec::new())
+        }
+
+        fn capture_mono_pcm(
+            &self,
+            _device_id: Option<&str>,
+            duration_ms: u64,
+        ) -> Result<(Vec<f32>, u32), PlatformError> {
+            self.captured_durations.lock().unwrap().push(duration_ms);
+            let sr = 48_000u32;
+            let len = ((sr as u64 * duration_ms) / 1000) as usize;
+            let onset = (sr as usize * 60) / 1000;
+            let mut out = vec![0.0f32; len];
+
+            for (i, slot) in out.iter_mut().enumerate().skip(onset) {
+                let t = ((i - onset) as f64) / (sr as f64);
+                let env = match self.behavior {
+                    MockInstrumentBehavior::SlowDecayPiano { tau_sec } => (-t / tau_sec).exp(),
+                    MockInstrumentBehavior::GatedViolin => {
+                        // Short probe requests 1200ms (60ms hold); long probe / sustain key requests 1450ms (1100ms hold)
+                        let hold_sec = if duration_ms <= 1_250 { 0.06 } else { 1.10 };
+                        if t <= hold_sec {
+                            1.0
+                        } else {
+                            (-(t - hold_sec) / 0.08).exp()
+                        }
+                    }
+                };
+                *slot = (0.6 * env * (2.0 * std::f64::consts::PI * self.freq_hz * t).sin()) as f32;
+            }
+            Ok((out, sr))
+        }
+    }
+
+    #[test]
+    fn test_auto_sampler_respects_known_sustain_without_false_override() {
+        let mock_driver = MockPlatformDriver::new();
+        let guard = SafeKeyGuard::new(mock_driver);
+        // Slow-decay piano (tau = 1.8s) would be misclassified as sustain by legacy single-shot probe
+        let piano_audio = AbProbeMockAudio::new(
+            MockInstrumentBehavior::SlowDecayPiano { tau_sec: 1.8 },
+            261.63,
+        );
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "skyduet_known_sustain_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let keys_15 = crate::config::preset_standard_right_hand();
+        let mut events = Vec::new();
+        let res = run_auto_sampler_with_options(
+            "piano_duets_grand",
+            &keys_15,
+            &guard,
+            &piano_audio,
+            None,
+            &tmp_dir,
+            true,
+            AutoSamplerOptions {
+                known_supports_sustain: Some(false),
+            },
+            |ev| events.push(ev),
+        )
+        .expect("known non-sustain auto sampler succeeds");
+
+        assert!(
+            !res.detected_supports_sustain,
+            "known_supports_sustain=Some(false) must never be overridden by slow-decay piano audio"
+        );
+        assert_eq!(res.detected_key_name.as_deref(), Some("C"));
+        assert_eq!(res.detected_octave, Some(4));
+        // Only 1 probe capture (800ms) + 15 non-sustain key captures (1500ms each)
+        let durations = piano_audio.durations();
+        assert_eq!(durations.len(), 16);
+        assert_eq!(durations[0], 800);
+        assert!(durations[1..].iter().all(|&d| d == 1_500));
+        assert_eq!(
+            events.iter().filter(|e| e.phase == "probing").count(),
+            1,
+            "known sustain path must skip A/B double probing"
+        );
+
+        // Conversely, known_supports_sustain=Some(true) must stay true and use 1450ms capture
+        let violin_override_audio = AbProbeMockAudio::new(
+            MockInstrumentBehavior::SlowDecayPiano { tau_sec: 0.2 },
+            440.0,
+        );
+        let res_sustain = run_auto_sampler_with_options(
+            "violin_triumph",
+            &keys_15,
+            &guard,
+            &violin_override_audio,
+            None,
+            &tmp_dir,
+            true,
+            AutoSamplerOptions {
+                known_supports_sustain: Some(true),
+            },
+            |_| {},
+        )
+        .expect("known sustain auto sampler succeeds");
+        assert!(res_sustain.detected_supports_sustain);
+        assert!(violin_override_audio.durations()[1..]
+            .iter()
+            .all(|&d| d == 1_450));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_auto_sampler_ab_probe_distinguishes_piano_vs_violin_for_custom_instrument() {
+        let mock_driver = MockPlatformDriver::new();
+        let guard = SafeKeyGuard::new(mock_driver);
+        let keys_15 = crate::config::preset_standard_right_hand();
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "skyduet_ab_probe_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        // 1. Custom 15-key slow-decay piano -> A/B probe detects supports_sustain = false
+        let piano_audio = AbProbeMockAudio::new(
+            MockInstrumentBehavior::SlowDecayPiano { tau_sec: 1.8 },
+            261.63,
+        );
+        let piano_res = run_auto_sampler_with_options(
+            "custom_grand_piano",
+            &keys_15,
+            &guard,
+            &piano_audio,
+            None,
+            &tmp_dir,
+            true,
+            AutoSamplerOptions {
+                known_supports_sustain: None,
+            },
+            |_| {},
+        )
+        .expect("custom piano A/B sampling succeeds");
+
+        assert!(
+            !piano_res.detected_supports_sustain,
+            "A/B probe must classify custom slow-decay piano as non-sustain"
+        );
+        let piano_durs = piano_audio.durations();
+        assert_eq!(piano_durs.len(), 17); // short(1200) + long(1450) + 15 keys(1500)
+        assert_eq!(piano_durs[0], 1_200);
+        assert_eq!(piano_durs[1], 1_450);
+        assert!(piano_durs[2..].iter().all(|&d| d == 1_500));
+
+        // 2. Custom 15-key gated violin -> A/B probe detects supports_sustain = true
+        let violin_audio = AbProbeMockAudio::new(MockInstrumentBehavior::GatedViolin, 440.0);
+        let violin_res = run_auto_sampler_with_options(
+            "custom_season_violin",
+            &keys_15,
+            &guard,
+            &violin_audio,
+            None,
+            &tmp_dir,
+            true,
+            AutoSamplerOptions {
+                known_supports_sustain: None,
+            },
+            |_| {},
+        )
+        .expect("custom violin A/B sampling succeeds");
+
+        assert!(
+            violin_res.detected_supports_sustain,
+            "A/B probe must classify custom gated violin as sustain"
+        );
+        let violin_durs = violin_audio.durations();
+        assert_eq!(violin_durs.len(), 17); // short(1200) + long(1450) + 15 keys(1450)
+        assert_eq!(violin_durs[0], 1_200);
+        assert_eq!(violin_durs[1], 1_450);
+        assert!(violin_durs[2..].iter().all(|&d| d == 1_450));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

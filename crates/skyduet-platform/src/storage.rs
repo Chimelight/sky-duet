@@ -605,6 +605,23 @@ fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
+fn read_icon_bytes_with_retry(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    const MAX_RETRIES: usize = 3;
+    const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
+
+    let mut attempt = 0usize;
+    loop {
+        match fs::read(path) {
+            Ok(bytes) => return Ok(bytes),
+            Err(_) if attempt < MAX_RETRIES => {
+                attempt += 1;
+                std::thread::sleep(RETRY_DELAY);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Thread-safe local store for user-uploaded custom instrument icons (`data_dir/instrument_icons/`).
 pub struct InstrumentIconStore {
     icons_dir: PathBuf,
@@ -707,7 +724,7 @@ impl InstrumentIconStore {
             if meta.len() == 0 || meta.len() > MAX_ICON_BYTES as u64 {
                 continue;
             }
-            let Ok(bytes) = fs::read(&path) else {
+            let Ok(bytes) = read_icon_bytes_with_retry(&path) else {
                 continue;
             };
             if bytes.is_empty() || bytes.len() > MAX_ICON_BYTES {

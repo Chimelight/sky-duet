@@ -351,8 +351,83 @@ pub fn detect_sustain_capability(samples: &[f32], sample_rate: u32) -> Option<Su
     })
 }
 
+fn onset_aligned_window_rms(samples: &[f32], sample_rate: u32) -> Option<(f64, f64)> {
+    if sample_rate == 0 || samples.is_empty() {
+        return None;
+    }
+    let mut peak = 0.0f32;
+    for &s in samples {
+        if s.is_finite() {
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+        }
+    }
+    let threshold = (peak * 0.10).max(0.003);
+    if peak < 0.003 {
+        return None;
+    }
+
+    let t0 = samples
+        .iter()
+        .position(|&s| s.is_finite() && s.abs() > threshold)?;
+
+    let sr = sample_rate as usize;
+    let early_start = t0.saturating_add((sr * 50) / 1000);
+    let early_end = t0.saturating_add((sr * 150) / 1000);
+    let late_start = t0.saturating_add((sr * 550) / 1000);
+    let late_end = t0.saturating_add((sr * 950) / 1000);
+
+    if early_end <= early_start || late_end <= late_start || samples.len() < late_end {
+        return None;
+    }
+
+    let early_rms = rms(&samples[early_start..early_end]);
+    let late_rms = rms(&samples[late_start..late_end]);
+    if early_rms < 1e-5 {
+        return None;
+    }
+
+    Some((early_rms, late_rms))
+}
+
+/// Evaluates an A/B pair of short-press vs. long-press recordings to distinguish true
+/// key-gated sustain instruments (e.g. Violin, Cello, Harmonica) from slow natural-decay
+/// instruments (e.g. Grand Piano, Winter Piano) that ring out equally regardless of hold duration.
+pub fn detect_sustain_capability_ab(
+    short_pcm: &[f32],
+    long_pcm: &[f32],
+    sample_rate: u32,
+) -> Option<SustainDetection> {
+    let (short_early, short_late) = onset_aligned_window_rms(short_pcm, sample_rate)?;
+    let (long_early, long_late) = onset_aligned_window_rms(long_pcm, sample_rate)?;
+
+    let r_short = short_late / short_early;
+    let r_long = long_late / long_early;
+
+    let supports_sustain =
+        r_long >= 0.45 && (r_long / r_short.max(1e-4)) >= 1.8 && (r_long - r_short) >= 0.20;
+
+    Some(SustainDetection {
+        early_rms: long_early,
+        late_rms: long_late,
+        sustain_ratio: r_long,
+        supports_sustain,
+    })
+}
+
 fn rms(slice: &[f32]) -> f64 {
-    let sum: f64 = slice.iter().map(|&x| (x as f64) * (x as f64)).sum();
+    let sum: f64 = slice
+        .iter()
+        .map(|&x| {
+            if x.is_finite() {
+                (x as f64) * (x as f64)
+            } else {
+                0.0
+            }
+        })
+        .sum();
     (sum / (slice.len().max(1) as f64)).sqrt()
 }
 

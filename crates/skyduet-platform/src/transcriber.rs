@@ -171,6 +171,8 @@ struct SelfCheckJson {
 }
 
 const PROBE_CACHE_FILENAME: &str = "probe_cache.json";
+const PROBE_NEGATIVE_CACHE_FILENAME: &str = "probe_negative_cache.json";
+const NEGATIVE_PROBE_CACHE_TTL_SECS: u64 = 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -187,8 +189,28 @@ struct ProbeCacheFile {
     status: AiTranscriberStatus,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NegativeProbeCacheFile {
+    cached_at_secs: u64,
+    has_python: bool,
+    venv_fingerprint: Option<VenvFingerprint>,
+    status: AiTranscriberStatus,
+}
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 fn probe_cache_path_in(runtime_root: &Path) -> PathBuf {
     runtime_root.join(PROBE_CACHE_FILENAME)
+}
+
+fn negative_probe_cache_path_in(runtime_root: &Path) -> PathBuf {
+    runtime_root.join(PROBE_NEGATIVE_CACHE_FILENAME)
 }
 
 fn read_venv_fingerprint(runtime_root: &Path) -> Option<VenvFingerprint> {
@@ -222,11 +244,62 @@ fn write_probe_cache(
     }
 }
 
-fn clear_probe_cache(runtime_root: &Path) {
+fn read_valid_negative_probe_cache(
+    runtime_root: &Path,
+    has_python: bool,
+    venv_fingerprint: Option<&VenvFingerprint>,
+) -> Option<AiTranscriberStatus> {
+    let raw = fs::read_to_string(negative_probe_cache_path_in(runtime_root)).ok()?;
+    let cache = serde_json::from_str::<NegativeProbeCacheFile>(&raw).ok()?;
+    let now = now_epoch_secs();
+    if now.saturating_sub(cache.cached_at_secs) > NEGATIVE_PROBE_CACHE_TTL_SECS {
+        return None;
+    }
+    if cache.has_python != has_python || cache.venv_fingerprint.as_ref() != venv_fingerprint {
+        return None;
+    }
+    Some(cache.status)
+}
+
+fn write_negative_probe_cache(
+    runtime_root: &Path,
+    has_python: bool,
+    venv_fingerprint: Option<VenvFingerprint>,
+    status: &AiTranscriberStatus,
+) {
+    // Only persist negative cache if the runtime root already exists on disk;
+    // never create empty folders for users who never installed the AI plugin.
+    if !runtime_root.is_dir() {
+        return;
+    }
+    let cache = NegativeProbeCacheFile {
+        cached_at_secs: now_epoch_secs(),
+        has_python,
+        venv_fingerprint,
+        status: status.clone(),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&cache) {
+        let _ = fs::write(negative_probe_cache_path_in(runtime_root), json);
+    }
+}
+
+fn clear_positive_probe_cache(runtime_root: &Path) {
     let path = probe_cache_path_in(runtime_root);
     if path.exists() {
         let _ = fs::remove_file(path);
     }
+}
+
+fn clear_negative_probe_cache(runtime_root: &Path) {
+    let path = negative_probe_cache_path_in(runtime_root);
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn clear_probe_cache(runtime_root: &Path) {
+    clear_positive_probe_cache(runtime_root);
+    clear_negative_probe_cache(runtime_root);
 }
 
 /// Returns the default standalone persistent AI runtime root directory outside the
@@ -575,7 +648,62 @@ pub fn find_uv_binary(data_dir: &Path) -> Option<PathBuf> {
     find_uv_binary_with_shared(data_dir, None)
 }
 
-/// Runs a short-lived command with a hard timeout so status probing never blocks the UI.
+fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(mut reader: R) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    rx
+}
+
+fn collect_pipe_until(rx: Option<mpsc::Receiver<Vec<u8>>>, deadline: Instant) -> (String, bool) {
+    let Some(rx) = rx else {
+        return (String::new(), false);
+    };
+    let mut bytes = Vec::new();
+    let mut timed_out = false;
+
+    loop {
+        loop {
+            match rx.try_recv() {
+                Ok(chunk) => bytes.extend_from_slice(&chunk),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return (String::from_utf8_lossy(&bytes).into_owned(), false);
+                }
+            }
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            timed_out = true;
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(chunk) => bytes.extend_from_slice(&chunk),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                timed_out = true;
+                break;
+            }
+        }
+    }
+
+    (String::from_utf8_lossy(&bytes).into_owned(), timed_out)
+}
+
+/// Runs a short-lived command with a hard timeout so status probing never blocks the UI,
+/// even if a grandchild process inherits stdout/stderr pipe handles and keeps them open.
 fn run_command_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
@@ -587,22 +715,8 @@ fn run_command_with_timeout(
         PlatformError::Transcriber(format!("failed to spawn self-check process: {}", e))
     })?;
 
-    let stdout_handle = child.stdout.take().map(|out| {
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let mut reader = BufReader::new(out);
-            let _ = std::io::Read::read_to_string(&mut reader, &mut buf);
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|err| {
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let mut reader = BufReader::new(err);
-            let _ = std::io::Read::read_to_string(&mut reader, &mut buf);
-            buf
-        })
-    });
+    let stdout_rx = child.stdout.take().map(spawn_pipe_reader);
+    let stderr_rx = child.stderr.take().map(spawn_pipe_reader);
 
     let start = Instant::now();
     let status = loop {
@@ -610,36 +724,129 @@ fn run_command_with_timeout(
             Some(st) => break st,
             None => {
                 if start.elapsed() >= timeout {
+                    #[cfg(windows)]
+                    {
+                        let pid = child.id().to_string();
+                        let mut kill_cmd = Command::new("taskkill");
+                        kill_cmd
+                            .args(["/F", "/T", "/PID", &pid])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null());
+                        configure_background_command(&mut kill_cmd);
+                        let _ = kill_cmd.status();
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(PlatformError::Transcriber(
-                        "self-check timed out".to_string(),
-                    ));
+                    let drain_deadline = Instant::now() + Duration::from_millis(200);
+                    let (_out, out_timed_out) = collect_pipe_until(stdout_rx, drain_deadline);
+                    let (_err, err_timed_out) = collect_pipe_until(stderr_rx, drain_deadline);
+                    let msg = if out_timed_out || err_timed_out {
+                        "self-check timed out (pipe drain aborted because child/grandchild kept stdio open)"
+                    } else {
+                        "self-check timed out"
+                    };
+                    return Err(PlatformError::Transcriber(msg.to_string()));
                 }
                 thread::sleep(Duration::from_millis(40));
             }
         }
     };
 
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let drain_deadline = Instant::now() + Duration::from_millis(500);
+    let (stdout, out_timed_out) = collect_pipe_until(stdout_rx, drain_deadline);
+    let (mut stderr, err_timed_out) = collect_pipe_until(stderr_rx, drain_deadline);
+    if out_timed_out || err_timed_out {
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str("[pipe drain timed out after 500ms; descendant may still hold stdio]");
+    }
 
     Ok((status.success(), stdout, stderr))
 }
 
+/// Non-blocking fast diagnostic status snapshot for feedback/diagnostic report generation.
+///
+/// Strictly reads only existing `probe_cache.json` (and negative cache if present) plus lightweight
+/// path existence checks. NEVER recursively scans directory sizes (`compute_dir_size_bytes`) and
+/// NEVER spawns `python` or any other subprocess, guaranteeing `< 50ms` latency.
+pub fn probe_status_fast_for_diagnostics(
+    data_dir: &Path,
+    shared_root: Option<&Path>,
+) -> AiTranscriberStatus {
+    let runtime_root = plugin_root_dir_with_shared(data_dir, shared_root);
+    let runtime_dir_str = runtime_root.to_string_lossy().to_string();
+    let python_exe = venv_python_path_in(&runtime_root);
+    let has_python = python_exe.is_file();
+    let current_fp = read_venv_fingerprint(&runtime_root);
+
+    if has_python {
+        if let (Some(fp), Some(cached)) = (current_fp.as_ref(), read_probe_cache(&runtime_root)) {
+            if &cached.fingerprint == fp && cached.status.installed {
+                return cached.status;
+            }
+        }
+    }
+
+    if let Some(cached_neg) =
+        read_valid_negative_probe_cache(&runtime_root, has_python, current_fp.as_ref())
+    {
+        return cached_neg;
+    }
+
+    let uv_path = find_uv_binary_in(&runtime_root).map(|p| p.to_string_lossy().to_string());
+    if !has_python {
+        return AiTranscriberStatus {
+            installed: false,
+            installing: false,
+            busy: false,
+            python_path: None,
+            uv_path,
+            script_dir: runtime_dir_str.clone(),
+            runtime_dir: runtime_dir_str,
+            disk_usage_bytes: 0,
+            has_demucs: false,
+            has_basic_pitch: false,
+            has_onnx: false,
+            has_ffmpeg: false,
+            gpu_available: false,
+            message: "尚未安装 AI 扒谱插件运行环境（快速诊断）".to_string(),
+        };
+    }
+
+    AiTranscriberStatus {
+        installed: false,
+        installing: false,
+        busy: false,
+        python_path: Some(python_exe.to_string_lossy().to_string()),
+        uv_path,
+        script_dir: runtime_dir_str.clone(),
+        runtime_dir: runtime_dir_str,
+        disk_usage_bytes: 0,
+        has_demucs: false,
+        has_basic_pitch: false,
+        has_onnx: false,
+        has_ffmpeg: false,
+        gpu_available: false,
+        message: "检测到本地 Python 虚拟环境，但尚无有效自检缓存（快速诊断已跳过子进程探测）"
+            .to_string(),
+    }
+}
+
 /// Probes whether the isolated AI transcriber Python runtime and dependencies are installed,
-/// with `probe_cache.json` fast-path caching keyed on `.venv/pyvenv.cfg` mtime + size.
+/// with `probe_cache.json` fast-path caching keyed on `.venv/pyvenv.cfg` mtime + size, plus
+/// a short-TTL (60s) negative cache (`probe_negative_cache.json`) so leftover or incomplete
+/// directories do not repeatedly block cold startup with recursive disk scans or Python spawns.
 ///
 /// - When `!force_refresh` and `probe_cache.json` matches the current `.venv/pyvenv.cfg`
 ///   fingerprint with `installed == true`, returns immediately without spawning Python
 ///   or recursively traversing `.venv` disk usage.
+/// - When `!force_refresh` and `probe_negative_cache.json` matches the current venv state within
+///   the 60s TTL, returns immediately without re-scanning disk or spawning Python.
 /// - On cache miss (`!force_refresh`), invokes `transcribe.py --self-check --fast`
 ///   (falling back to `--self-check` if an older script does not accept `--fast`).
-/// - When `force_refresh == true`, runs full `--self-check` and refreshes `disk_usage_bytes`.
+/// - When `force_refresh == true`, bypasses all caches, runs full `--self-check`, and refreshes
+///   `disk_usage_bytes`.
 pub fn probe_status_cached(
     data_dir: &Path,
     shared_root: Option<&Path>,
@@ -648,12 +855,20 @@ pub fn probe_status_cached(
     let runtime_root = plugin_root_dir_with_shared(data_dir, shared_root);
     let runtime_dir_str = runtime_root.to_string_lossy().to_string();
     let python_exe = venv_python_path_in(&runtime_root);
+    let current_fp = read_venv_fingerprint(&runtime_root);
 
     if !python_exe.is_file() {
+        if !force_refresh {
+            if let Some(cached_neg) =
+                read_valid_negative_probe_cache(&runtime_root, false, current_fp.as_ref())
+            {
+                return cached_neg;
+            }
+        }
         clear_probe_cache(&runtime_root);
         let uv_path = find_uv_binary_in(&runtime_root).map(|p| p.to_string_lossy().to_string());
         let disk_usage_bytes = total_ai_disk_usage_bytes(data_dir, shared_root);
-        return AiTranscriberStatus {
+        let status = AiTranscriberStatus {
             installed: false,
             installing: false,
             busy: false,
@@ -670,17 +885,24 @@ pub fn probe_status_cached(
             message: "尚未安装 AI 扒谱插件运行环境，点击一键安装后即可将 MP3/WAV 自动转为多轨 MIDI"
                 .to_string(),
         };
+        write_negative_probe_cache(&runtime_root, false, current_fp, &status);
+        return status;
     }
 
-    let current_fp = read_venv_fingerprint(&runtime_root);
     if !force_refresh {
         if let (Some(fp), Some(cached)) = (current_fp.as_ref(), read_probe_cache(&runtime_root)) {
             if &cached.fingerprint == fp && cached.status.installed {
                 return cached.status;
             }
         }
+        if let Some(cached_neg) =
+            read_valid_negative_probe_cache(&runtime_root, true, current_fp.as_ref())
+        {
+            return cached_neg;
+        }
     }
 
+    clear_negative_probe_cache(&runtime_root);
     let uv_path = find_uv_binary_in(&runtime_root).map(|p| p.to_string_lossy().to_string());
     let script_dir = ensure_plugin_files_in(&runtime_root).unwrap_or_else(|_| runtime_root.clone());
     let script_dir_str = script_dir.to_string_lossy().to_string();
@@ -804,11 +1026,13 @@ pub fn probe_status_cached(
     };
 
     if status.installed {
+        clear_negative_probe_cache(&runtime_root);
         if let Some(fp) = current_fp {
             write_probe_cache(&runtime_root, fp, &status);
         }
     } else {
-        clear_probe_cache(&runtime_root);
+        clear_positive_probe_cache(&runtime_root);
+        write_negative_probe_cache(&runtime_root, true, current_fp, &status);
     }
 
     status
@@ -1731,5 +1955,186 @@ mod tests {
         assert!(envs.contains_key("TORCH_HOME"));
         assert!(envs.contains_key("HF_HOME"));
         assert!(envs.contains_key("UV_CACHE_DIR"));
+    }
+
+    #[test]
+    fn test_run_command_with_timeout_returns_promptly_even_if_grandchild_holds_pipes() {
+        // 1. Direct child prints JSON and exits immediately, while a grandchild sleeps 5s holding stdout/stderr open.
+        #[cfg(unix)]
+        let mut cmd_exit = {
+            let mut c = Command::new("sh");
+            c.args(["-c", "(sleep 5) & echo '{\"ok\":true}'; exit 0"]);
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd_exit = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "start /B ping -n 6 127.0.0.1 & echo {\"ok\":true}"]);
+            c
+        };
+
+        let start = Instant::now();
+        let res = run_command_with_timeout(&mut cmd_exit, Duration::from_secs(3))
+            .expect("normal exit with grandchild holding pipes must not hang");
+        let elapsed = start.elapsed();
+        assert!(res.0, "direct child exited with status 0");
+        assert!(
+            res.1.contains("{\"ok\":true}"),
+            "captured stdout before pipe drain cutoff: {:?}",
+            res.1
+        );
+        assert!(
+            elapsed < Duration::from_millis(2_000),
+            "must return promptly (~500ms pipe drain) rather than waiting 5s for grandchild, took {:?}",
+            elapsed
+        );
+
+        // 2. Hanging child + grandchild exceeds timeout and must be killed and drained promptly.
+        #[cfg(unix)]
+        let mut cmd_hang = {
+            let mut c = Command::new("sh");
+            c.args(["-c", "(sleep 5) & sleep 5"]);
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd_hang = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "ping -n 10 127.0.0.1"]);
+            c
+        };
+
+        let start_hang = Instant::now();
+        let err = run_command_with_timeout(&mut cmd_hang, Duration::from_millis(250));
+        let elapsed_hang = start_hang.elapsed();
+        assert!(err.is_err(), "hanging process must return timeout error");
+        assert!(
+            elapsed_hang < Duration::from_millis(2_500),
+            "timeout kill + pipe drain must not hang, took {:?}",
+            elapsed_hang
+        );
+    }
+
+    #[test]
+    fn test_probe_status_fast_for_diagnostics_is_nonblocking() {
+        let base = unique_temp_dir("skyduet_transcriber_diag_fast");
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("app_data");
+        let shared_dir = base.join("SkyDuet-AI");
+
+        // 1. Fresh non-installed directory -> < 50ms, no disk scan, no subprocess
+        let t0 = Instant::now();
+        let st_missing = probe_status_fast_for_diagnostics(&data_dir, Some(&shared_dir));
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "fast diagnostic probe (missing) took {:?}",
+            t0.elapsed()
+        );
+        assert!(!st_missing.installed);
+        assert!(st_missing.python_path.is_none());
+        assert_eq!(st_missing.disk_usage_bytes, 0);
+
+        // 2. Venv exists with dummy python + models_cache files, no probe_cache.json yet ->
+        //    must NOT spawn dummy python and must NOT recursively scan models_cache (< 50ms)
+        let python_exe = venv_python_path_in(&shared_dir);
+        fs::create_dir_all(python_exe.parent().unwrap()).unwrap();
+        fs::write(&python_exe, b"non-executable-dummy-python").unwrap();
+        let pyvenv_cfg = shared_dir.join(".venv").join("pyvenv.cfg");
+        fs::write(&pyvenv_cfg, "home = /fake/python\nversion = 3.11.9\n").unwrap();
+        fs::create_dir_all(shared_dir.join("models_cache")).unwrap();
+        fs::write(
+            shared_dir.join("models_cache").join("big.bin"),
+            vec![1u8; 4096],
+        )
+        .unwrap();
+
+        let t1 = Instant::now();
+        let st_uncached = probe_status_fast_for_diagnostics(&data_dir, Some(&shared_dir));
+        assert!(
+            t1.elapsed() < Duration::from_millis(50),
+            "fast diagnostic probe (uncached) took {:?}",
+            t1.elapsed()
+        );
+        assert!(!st_uncached.installed);
+        assert!(st_uncached.python_path.is_some());
+        assert_eq!(
+            st_uncached.disk_usage_bytes, 0,
+            "fast diagnostic probe must skip recursive compute_dir_size_bytes"
+        );
+
+        // 3. Valid probe_cache.json present -> returns cached installed=true in < 50ms
+        let fp = read_venv_fingerprint(&shared_dir).expect("fingerprint exists");
+        let cached_status = AiTranscriberStatus {
+            installed: true,
+            installing: false,
+            busy: false,
+            python_path: Some(python_exe.to_string_lossy().to_string()),
+            uv_path: None,
+            script_dir: shared_dir.to_string_lossy().to_string(),
+            runtime_dir: shared_dir.to_string_lossy().to_string(),
+            disk_usage_bytes: 4096,
+            has_demucs: true,
+            has_basic_pitch: true,
+            has_onnx: true,
+            has_ffmpeg: true,
+            gpu_available: false,
+            message: "AI 扒谱插件已就绪（缓存命中）".to_string(),
+        };
+        write_probe_cache(&shared_dir, fp, &cached_status);
+
+        let t2 = Instant::now();
+        let st_cached = probe_status_fast_for_diagnostics(&data_dir, Some(&shared_dir));
+        assert!(
+            t2.elapsed() < Duration::from_millis(50),
+            "fast diagnostic probe (cached) took {:?}",
+            t2.elapsed()
+        );
+        assert!(st_cached.installed);
+        assert!(st_cached.has_demucs);
+        assert_eq!(st_cached.disk_usage_bytes, 4096);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_probe_status_cached_uses_negative_cache_to_avoid_repeated_blocking() {
+        let base = unique_temp_dir("skyduet_transcriber_neg_cache");
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("app_data");
+        let shared_dir = base.join("SkyDuet-AI");
+
+        // Leftover partial directory without python executable
+        fs::create_dir_all(shared_dir.join("models_cache")).unwrap();
+        fs::write(
+            shared_dir.join("models_cache").join("partial.bin"),
+            vec![3u8; 2048],
+        )
+        .unwrap();
+
+        let first = probe_status_cached(&data_dir, Some(&shared_dir), false);
+        assert!(!first.installed);
+        assert_eq!(first.disk_usage_bytes, 2048);
+        assert!(negative_probe_cache_path_in(&shared_dir).is_file());
+
+        // Add another file without forcing refresh -> negative cache returns previous result immediately
+        fs::write(
+            shared_dir.join("models_cache").join("extra.bin"),
+            vec![4u8; 1024],
+        )
+        .unwrap();
+        let start_hit = Instant::now();
+        let second = probe_status_cached(&data_dir, Some(&shared_dir), false);
+        assert!(start_hit.elapsed() < Duration::from_millis(50));
+        assert!(!second.installed);
+        assert_eq!(
+            second.disk_usage_bytes, 2048,
+            "negative cache hit must skip recursive directory re-scan within TTL"
+        );
+
+        // force_refresh bypasses negative cache and observes the updated disk usage
+        let forced = probe_status_cached(&data_dir, Some(&shared_dir), true);
+        assert!(!forced.installed);
+        assert_eq!(forced.disk_usage_bytes, 2048 + 1024);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
