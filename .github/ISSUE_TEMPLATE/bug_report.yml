@@ -1,0 +1,50 @@
+name: Bug Report（问题反馈）
+description: 反馈演奏、音频对拍、听音校 Key、采音或界面异常
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: SkyDuet 版本与操作系统
+      placeholder: 例如：v0.1.0 / Windows 11 23H2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 游戏客户端版本
+      options:
+        - Steam 国际服 (Windows PC)
+        - 其他（请在下方补充）
+    validations:
+      required: true
+
+  - type: dropdown
+    id: module
+    attributes:
+      label: 涉及模块
+      options:
+        - MIDI / SkyJSON 导入与分轨
+        - 60s 留影切片 / Highlight 推荐
+        - 音频回环自动对拍 / 听音校 Key
+        - 一键自动采音 / 本地试听
+        - 8 键鼓轨 / 旋律转鼓
+        - 悬浮窗穿透 / 按键发送 / 热键
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      placeholder: 清晰描述发生了什么、期望是什么，以及复现步骤（如涉及特定 MIDI 或地图 Key 请注明）
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息（截图 / 偏移值 / 管理员权限状态）
+      placeholder: 可粘贴报错文本、WASAPI 设备名或是否以管理员权限运行

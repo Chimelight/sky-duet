@@ -1,0 +1,20 @@
+name: Feature Request（功能建议）
+description: 提出新功能想法、乐器元数据补充或交互优化建议
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决什么演奏场景痛点？
+      placeholder: 例如：在音乐大厅试奏新季节乐器时，希望支持某项映射能力……
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议的实现方案
+      placeholder: 描述你希望的交互或参数配置方式
+    validations:
+      required: true
