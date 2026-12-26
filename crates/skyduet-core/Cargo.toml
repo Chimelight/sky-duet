@@ -1,0 +1,12 @@
+[package]
+name = "skyduet-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core music arrangement, transposition, highlight slicing, DSP sync, and offline audition library for SkyDuet"
+
+[dependencies]
+midly = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

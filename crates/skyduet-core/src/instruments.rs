@@ -1,0 +1,99 @@
+use crate::model::InstrumentProfile;
+use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap};
+use thiserror::Error;
+
+const EMBEDDED_INSTRUMENTS_JSON: &str = include_str!("../../../data/instruments.json");
+
+#[derive(Debug, Error)]
+pub enum RegistryError {
+    #[error("failed to parse instruments JSON: {0}")]
+    ParseError(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstrumentsFile {
+    instruments: Vec<InstrumentProfile>,
+}
+
+#[derive(Debug, Clone)]
+pub struct InstrumentRegistry {
+    by_id: HashMap<String, InstrumentProfile>,
+    ordered_ids: Vec<String>,
+}
+
+impl InstrumentRegistry {
+    pub fn load_embedded() -> Result<Self, RegistryError> {
+        Self::from_json_str(EMBEDDED_INSTRUMENTS_JSON)
+    }
+
+    pub fn from_json_str(json: &str) -> Result<Self, RegistryError> {
+        let parsed: InstrumentsFile = serde_json::from_str(json)?;
+        let mut by_id = HashMap::new();
+        let mut ordered_ids = Vec::with_capacity(parsed.instruments.len());
+        for inst in parsed.instruments {
+            ordered_ids.push(inst.id.clone());
+            by_id.insert(inst.id.clone(), inst);
+        }
+        Ok(Self { by_id, ordered_ids })
+    }
+
+    pub fn register_custom(&mut self, profile: InstrumentProfile) {
+        if !self.by_id.contains_key(&profile.id) {
+            self.ordered_ids.push(profile.id.clone());
+        }
+        self.by_id.insert(profile.id.clone(), profile);
+    }
+
+    pub fn get(&self, id: &str) -> Option<&InstrumentProfile> {
+        self.by_id.get(id)
+    }
+
+    pub fn list(&self) -> Vec<&InstrumentProfile> {
+        self.ordered_ids
+            .iter()
+            .filter_map(|id| self.by_id.get(id))
+            .collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+}
+
+/// Default General MIDI Channel 10 -> Sky 8-key percussion mapping template.
+pub fn default_gm_drum_map() -> BTreeMap<u8, u8> {
+    let mut map = BTreeMap::new();
+    // Kick -> Key 0
+    map.insert(35, 0);
+    map.insert(36, 0);
+    // Snare -> Key 1
+    map.insert(38, 1);
+    map.insert(40, 1);
+    // Rim / Clap -> Key 2
+    map.insert(37, 2);
+    map.insert(39, 2);
+    // Low Toms -> Key 3
+    map.insert(41, 3);
+    map.insert(43, 3);
+    // Closed / Pedal Hi-Hat -> Key 4
+    map.insert(42, 4);
+    map.insert(44, 4);
+    // Open Hi-Hat / Crash -> Key 5
+    map.insert(46, 5);
+    map.insert(49, 5);
+    map.insert(57, 5);
+    // Mid Toms -> Key 6
+    map.insert(45, 6);
+    map.insert(47, 6);
+    // High Toms / Ride -> Key 7
+    map.insert(48, 7);
+    map.insert(50, 7);
+    map.insert(51, 7);
+    map
+}

@@ -1,0 +1,504 @@
+pub mod dsp;
+pub mod highlight;
+pub mod importer;
+pub mod instruments;
+pub mod mapper;
+pub mod model;
+pub mod splitter;
+pub mod synth;
+
+#[cfg(test)]
+mod tests {
+    use crate::dsp::{
+        detect_pitch_yin, detect_sustain_capability, midi_to_freq, AudioSyncTrigger,
+    };
+    use crate::highlight::recommend_highlights;
+    use crate::importer::{MidiImporter, ScoreImporter, SkyJsonImporter};
+    use crate::instruments::InstrumentRegistry;
+    use crate::mapper::{
+        find_optimal_major_key, map_track, refresh_clip_anchor_order, slice_and_trim_tracks,
+    };
+    use crate::model::{
+        AccidentalPolicy, DrumSimplifyLevel, InstrumentArchetype, InstrumentProfile, MappingMode,
+        MelodyToDrumStrategy, SourceKind, SourceNote, Track, TrackMapping, TrackRole, TuningConfig,
+    };
+    use crate::splitter::{duplicate_track, solo_mixdown, split_single_track_piano};
+    use midly::{
+        Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind,
+    };
+    use std::f64::consts::PI;
+
+    fn make_test_midi_bytes() -> Vec<u8> {
+        // Construct a realistic 140-second F Major multi-track MIDI (120 BPM, 480 TPB)
+        // Structure: Intro (0-20s sparse), Verse (20-52s), Chorus 1 (52-84s dense + drums + violin),
+        //            Verse 2 (84-108s), Chorus 2 (108-140s exact repeat of Chorus 1)
+        let tpb = 480u16;
+        let beat = tpb as u32; // 500ms at 120 BPM
+
+        // F Major scale MIDI notes: F4=65, G4=67, A4=69, Bb4=70, C5=72, D5=74, E5=76, F5=77
+        let chorus_melody = [65u8, 69, 72, 77, 76, 74, 72, 69, 70, 69, 67, 65, 67, 69, 72, 70];
+        let verse_melody = [65u8, 67, 69, 65, 67, 69, 70, 69];
+
+        // Track 0: Tempo + Piano
+        let mut t0: Vec<TrackEvent> = vec![
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Meta(MetaMessage::TrackName(b"Piano Main")),
+            },
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Meta(MetaMessage::Tempo(500_000.into())), // 120 BPM
+            },
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Midi {
+                    channel: 0.into(),
+                    message: MidiMessage::ProgramChange { program: 0.into() },
+                },
+            },
+        ];
+
+        // Add notes at absolute beats then convert to deltas
+        let mut piano_abs: Vec<(u32, u32, u8)> = Vec::new(); // (start_tick, dur_tick, midi)
+        // Intro (beats 0..40, sparse half notes)
+        for b in (0..40).step_by(4) {
+            piano_abs.push((b * beat, beat * 2, 65));
+        }
+        // Verse 1 (beats 40..104)
+        for i in 0..64 {
+            let note = verse_melody[i % verse_melody.len()];
+            piano_abs.push(((40 + i as u32) * beat, beat, note));
+        }
+        // Chorus 1 (beats 104..168, 8th-note melody + chord accompaniment)
+        for i in 0..128 {
+            let note = chorus_melody[i % chorus_melody.len()];
+            let tick = 104 * beat + (i as u32) * (beat / 2);
+            piano_abs.push((tick, beat / 2, note));
+            if i % 4 == 0 {
+                piano_abs.push((tick, beat * 2, 53)); // F3 bass
+                piano_abs.push((tick, beat * 2, 57)); // A3
+                piano_abs.push((tick, beat * 2, 60)); // C4
+            }
+        }
+        // Verse 2 (beats 168..216)
+        for i in 0..48 {
+            let note = verse_melody[i % verse_melody.len()];
+            piano_abs.push(((168 + i as u32) * beat, beat, note));
+        }
+        // Chorus 2 (beats 216..280, repeats Chorus 1)
+        for i in 0..128 {
+            let note = chorus_melody[i % chorus_melody.len()];
+            let tick = 216 * beat + (i as u32) * (beat / 2);
+            piano_abs.push((tick, beat / 2, note));
+            if i % 4 == 0 {
+                piano_abs.push((tick, beat * 2, 53));
+                piano_abs.push((tick, beat * 2, 57));
+                piano_abs.push((tick, beat * 2, 60));
+            }
+        }
+        append_abs_notes(&mut t0, 0, &piano_abs);
+        t0.push(TrackEvent {
+            delta: 0.into(),
+            kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+        });
+
+        // Track 1: Drums (Ch 10 -> index 9) during Chorus 1 & Chorus 2
+        let mut t1: Vec<TrackEvent> = vec![TrackEvent {
+            delta: 0.into(),
+            kind: TrackEventKind::Meta(MetaMessage::TrackName(b"Drum Kit")),
+        }];
+        let mut drum_abs: Vec<(u32, u32, u8)> = Vec::new();
+        for &chorus_start in &[104u32, 216u32] {
+            for b in 0..64u32 {
+                let tick = (chorus_start + b) * beat;
+                if b % 2 == 0 {
+                    drum_abs.push((tick, beat / 4, 36)); // Kick
+                } else {
+                    drum_abs.push((tick, beat / 4, 38)); // Snare
+                }
+                // Rapid 16th hi-hats to test Medium simplification
+                for sub in 0..4u32 {
+                    drum_abs.push((tick + sub * (beat / 4), beat / 8, 42));
+                }
+            }
+        }
+        append_abs_notes(&mut t1, 9, &drum_abs);
+        t1.push(TrackEvent {
+            delta: 0.into(),
+            kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+        });
+
+        // Track 2: Violin (Program 40, sustaining long notes) during Chorus 1 & 2
+        let mut t2: Vec<TrackEvent> = vec![
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Meta(MetaMessage::TrackName(b"Violin Lead")),
+            },
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Midi {
+                    channel: 1.into(),
+                    message: MidiMessage::ProgramChange { program: 40.into() },
+                },
+            },
+        ];
+        let mut violin_abs: Vec<(u32, u32, u8)> = Vec::new();
+        for &chorus_start in &[104u32, 216u32] {
+            for i in 0..16u32 {
+                let tick = (chorus_start + i * 4) * beat;
+                // Deliberate back-to-back identical note F5 (77) to verify sustain gap enforcement
+                let pitch = if i % 2 == 0 { 77 } else { 77 };
+                violin_abs.push((tick, beat * 4, pitch));
+            }
+        }
+        append_abs_notes(&mut t2, 1, &violin_abs);
+        t2.push(TrackEvent {
+            delta: 0.into(),
+            kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+        });
+
+        let smf = Smf {
+            header: Header {
+                format: Format::Parallel,
+                timing: Timing::Metrical(tpb.into()),
+            },
+            tracks: vec![t0, t1, t2],
+        };
+        let mut buf = Vec::new();
+        smf.write(&mut buf).unwrap();
+        buf
+    }
+
+    fn append_abs_notes<'a>(
+        track: &mut Vec<TrackEvent<'a>>,
+        channel: u8,
+        notes: &[(u32, u32, u8)],
+    ) {
+        let mut raw: Vec<(u32, bool, u8)> = Vec::with_capacity(notes.len() * 2);
+        for &(start, dur, key) in notes {
+            raw.push((start, true, key));
+            raw.push((start + dur, false, key));
+        }
+        raw.sort_by_key(|&(t, is_on, k)| (t, is_on, k)); // NoteOff before NoteOn at same tick
+
+        let mut last_tick = 0u32;
+        for (tick, is_on, key) in raw {
+            let delta = tick.saturating_sub(last_tick);
+            last_tick = tick;
+            let message = if is_on {
+                MidiMessage::NoteOn {
+                    key: key.into(),
+                    vel: 96.into(),
+                }
+            } else {
+                MidiMessage::NoteOff {
+                    key: key.into(),
+                    vel: 0.into(),
+                }
+            };
+            track.push(TrackEvent {
+                delta: delta.into(),
+                kind: TrackEventKind::Midi {
+                    channel: channel.into(),
+                    message,
+                },
+            });
+        }
+    }
+
+    #[test]
+    fn test_instrument_registry_and_custom_registration() {
+        let mut reg = InstrumentRegistry::load_embedded().expect("load embedded instruments");
+        assert!(reg.len() >= 20);
+        assert!(reg.get("piano_standard").is_some());
+        assert!(reg.get("violin_triumph").unwrap().supports_sustain);
+        assert_eq!(reg.get("drum_prophecy").unwrap().key_count, 8);
+
+        // Register a brand new seasonal instrument dynamically
+        reg.register_custom(InstrumentProfile {
+            id: "custom_season_harp".to_string(),
+            name_zh: "新季节竖琴".to_string(),
+            name_en: "New Season Harp".to_string(),
+            archetype: InstrumentArchetype::Melody15KeyNonsustain,
+            key_count: 15,
+            base_octave: 4,
+            min_midi_c: 60,
+            max_midi_c: 84,
+            custom_pitches_c: None,
+            supports_sustain: false,
+            recommended_roles: vec!["melody".to_string()],
+            synth_timbre: "plucked_warm".to_string(),
+            verified_on_steam: true,
+        });
+        assert!(reg.get("custom_season_harp").is_some());
+    }
+
+    #[test]
+    fn test_full_midi_import_key_detection_highlight_and_mapping() {
+        let reg = InstrumentRegistry::load_embedded().unwrap();
+        let midi_bytes = make_test_midi_bytes();
+        let mut project = MidiImporter
+            .import_bytes("Test F-Major Song", &midi_bytes)
+            .expect("import MIDI");
+
+        assert_eq!(project.tracks.len(), 3);
+        assert_eq!(project.tracks[1].source_kind, SourceKind::GmPercussion);
+        assert_eq!(project.tracks[2].mapping.target_instrument_id, "violin_triumph");
+
+        // 1. Optimal key detection should discover F Major (key_index = 5) with 100% hit rate
+        let key_analysis = find_optimal_major_key(&project.tracks);
+        assert_eq!(key_analysis.best_key, 5, "Expected F Major (5)");
+        assert!((key_analysis.best_hit_rate - 1.0).abs() < 1e-6);
+        project.tuning.target_key = key_analysis.best_key;
+
+        // 2. Highlight detection should pick Chorus region (around 52s..107s or 85s..140s)
+        let highlights = recommend_highlights(&project, 3);
+        assert!(!highlights.is_empty());
+        assert_eq!(highlights[0].end_ms - highlights[0].start_ms, 55_000);
+        // Best highlight should overlap heavily with Chorus 1 (52s-84s) or Chorus 2 (108s-140s)
+        let top = &highlights[0];
+        let hits_chorus = (top.start_ms <= 65_000 && top.end_ms >= 80_000)
+            || (top.start_ms <= 115_000 && top.end_ms >= 135_000);
+        assert!(hits_chorus, "Top highlight {:?} should cover chorus", top);
+
+        project.duet_clip.start_ms = top.start_ms;
+        project.duet_clip.end_ms = top.end_ms;
+        let anchor = refresh_clip_anchor_order(&mut project);
+        assert!(anchor.is_some());
+
+        // 3. Slice & trim tracks, verify violin sustain gap enforcement (>= 35ms)
+        let (sliced, _trimmed) =
+            slice_and_trim_tracks(&project.tracks, top.start_ms, top.end_ms);
+        let violin_inst = reg.get("violin_triumph").unwrap();
+        let violin_rep = map_track(&sliced[2], violin_inst, &project.tuning, 120.0, 35);
+        assert!(!violin_rep.events.is_empty());
+        for pair in violin_rep.events.windows(2) {
+            if pair[0].key_index == pair[1].key_index {
+                let gap = pair[1]
+                    .time_ms
+                    .saturating_sub(pair[0].time_ms + pair[0].duration_ms);
+                assert!(gap >= 35, "Expected sustain release gap >= 35ms, got {}", gap);
+            }
+        }
+
+        // 4. Drum simplification: Medium should emit fewer hi-hat events than Full
+        let drum_inst = reg.get("drum_prophecy").unwrap();
+        let mut drum_full = sliced[1].clone();
+        drum_full.mapping.drum_simplify_level = Some(DrumSimplifyLevel::Full);
+        let rep_full = map_track(&drum_full, drum_inst, &project.tuning, 120.0, 35);
+
+        let mut drum_med = sliced[1].clone();
+        drum_med.mapping.drum_simplify_level = Some(DrumSimplifyLevel::Medium);
+        let rep_med = map_track(&drum_med, drum_inst, &project.tuning, 120.0, 35);
+        assert!(rep_med.mapped_notes < rep_full.mapped_notes);
+
+        // 5. Duplicate melody track and remap to 8-key Drum (melody_to_drum_8key!)
+        let mut drum_melody = duplicate_track(&sliced[0], "track_drum_melody", "全鼓主旋律");
+        drum_melody.mapping.mode = MappingMode::MelodyToDrum8Key;
+        drum_melody.mapping.target_instrument_id = "drum_prophecy".to_string();
+        drum_melody.mapping.melody_to_drum_strategy = Some(MelodyToDrumStrategy::PitchBuckets);
+        let rep_drum_mel = map_track(&drum_melody, drum_inst, &project.tuning, 120.0, 35);
+        assert!(!rep_drum_mel.events.is_empty());
+        assert!(rep_drum_mel.events.iter().all(|e| e.key_index <= 7));
+
+        drum_melody.mapping.melody_to_drum_strategy = Some(MelodyToDrumStrategy::BeatAccent);
+        let rep_drum_beat = map_track(&drum_melody, drum_inst, &project.tuning, 120.0, 35);
+        assert!(!rep_drum_beat.events.is_empty());
+        assert!(rep_drum_beat.events.iter().all(|e| e.key_index <= 7));
+
+        // 6. Verify .skyduet v1.1 JSON roundtrip serialization
+        let serialized = serde_json::to_string_pretty(&project).unwrap();
+        assert!(serialized.contains("\"schemaVersion\": \"1.1\""));
+        let roundtrip: crate::model::SkyDuetProject = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip.tracks.len(), project.tracks.len());
+    }
+
+    #[test]
+    fn test_single_track_split_and_solo_mixdown() {
+        // Dense 5-note chord at t=0 and t=500ms
+        let track = Track {
+            id: "piano_raw".to_string(),
+            name: "Piano".to_string(),
+            source_kind: SourceKind::Pitched,
+            role: TrackRole::Melody,
+            record_order: 1,
+            is_anchor_track: true,
+            muted: false,
+            mapping: TrackMapping {
+                mode: MappingMode::Melody15Key,
+                target_instrument_id: "piano_standard".to_string(),
+                octave_shift: 0,
+                drum_simplify_level: None,
+                drum_map: None,
+                melody_to_drum_strategy: None,
+            },
+            source_notes: vec![
+                SourceNote { time_ms: 0, duration_ms: 400, midi: Some(48), gm_drum: None, velocity: 90 },
+                SourceNote { time_ms: 0, duration_ms: 400, midi: Some(55), gm_drum: None, velocity: 80 },
+                SourceNote { time_ms: 0, duration_ms: 400, midi: Some(60), gm_drum: None, velocity: 80 },
+                SourceNote { time_ms: 0, duration_ms: 400, midi: Some(64), gm_drum: None, velocity: 85 },
+                SourceNote { time_ms: 0, duration_ms: 400, midi: Some(72), gm_drum: None, velocity: 100 },
+            ],
+        };
+
+        let split = split_single_track_piano(&track, 40);
+        assert_eq!(split.len(), 3); // melody (72), bass (48), harmony (55, 60, 64)
+        assert_eq!(split[0].source_notes[0].midi, Some(72));
+        assert_eq!(split[1].source_notes[0].midi, Some(48));
+        assert_eq!(split[2].source_notes.len(), 3);
+
+        // Solo mixdown capped at 3 concurrent keys must keep highest (72) & lowest (48)
+        let solo = solo_mixdown(&[&track], 3, 35);
+        assert_eq!(solo.source_notes.len(), 3);
+        let midis: Vec<u8> = solo.source_notes.iter().filter_map(|n| n.midi).collect();
+        assert!(midis.contains(&72));
+        assert!(midis.contains(&48));
+    }
+
+    #[test]
+    fn test_sky_json_importer_and_encrypted_rejection() {
+        let valid = r#"[{
+            "name": "Little Star",
+            "bpm": 100,
+            "pitchLevel": 0,
+            "isEncrypted": false,
+            "songNotes": [
+                {"time": 0, "key": "1Key0"},
+                {"time": 500, "key": "1Key0"},
+                {"time": 1000, "key": "1Key4"}
+            ]
+        }]"#;
+        let proj = SkyJsonImporter
+            .import_bytes("Star", valid.as_bytes())
+            .expect("import Sky JSON");
+        assert_eq!(proj.tracks[0].source_notes.len(), 3);
+        assert_eq!(proj.tracks[0].source_notes[2].midi, Some(67)); // G4
+
+        let encrypted = r#"[{"name":"Locked","isEncrypted":true,"songNotes":[]}]"#;
+        assert!(SkyJsonImporter
+            .import_bytes("Locked", encrypted.as_bytes())
+            .is_err());
+    }
+
+    #[test]
+    fn test_yin_pitch_detector_all_12_keys_and_sustain_detector() {
+        let sr = 48_000u32;
+        // Test all 12 keys in C4..B4 (MIDI 60..=71) with rich harmonic sine
+        for midi in 60u8..=71 {
+            let freq = midi_to_freq(midi);
+            let len = (sr as usize) / 4; // 250ms
+            let samples: Vec<f32> = (0..len)
+                .map(|i| {
+                    let t = (i as f64) / (sr as f64);
+                    (0.7 * (2.0 * PI * freq * t).sin() + 0.3 * (2.0 * PI * 2.0 * freq * t).sin())
+                        as f32
+                })
+                .collect();
+            let det = detect_pitch_yin(&samples, sr).expect("detect pitch");
+            assert_eq!(det.midi, midi, "Mismatch for MIDI {}: got {:?}", midi, det);
+            assert!(det.confidence >= 0.90);
+        }
+
+        // Test sustain detector: sustained violin vs fast-decay piano
+        let dur_samples = (sr as usize) * 15 / 10; // 1.5s
+        let f = 440.0;
+        let sustained: Vec<f32> = (0..dur_samples)
+            .map(|i| {
+                let t = (i as f64) / (sr as f64);
+                (0.6 * (2.0 * PI * f * t).sin()) as f32
+            })
+            .collect();
+        let plucked: Vec<f32> = (0..dur_samples)
+            .map(|i| {
+                let t = (i as f64) / (sr as f64);
+                (0.6 * (-4.5 * t).exp() * (2.0 * PI * f * t).sin()) as f32
+            })
+            .collect();
+
+        assert!(detect_sustain_capability(&sustained, sr).unwrap().supports_sustain);
+        assert!(!detect_sustain_capability(&plucked, sr).unwrap().supports_sustain);
+    }
+
+    #[test]
+    fn test_audio_sync_trigger_anchor_offset_and_noise_rejection() {
+        let sr = 48_000u32;
+        let total_sec = 6;
+        let mut pcm = vec![0.0f32; (sr as usize) * total_sec];
+
+        // Inject broadband wind/rain noise throughout (amplitude 0.03)
+        let mut seed = 123456789u64;
+        for s in &mut pcm {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let n = (((seed >> 33) as f64) / (u32::MAX as f64)) * 2.0 - 1.0;
+            *s = (n * 0.03) as f32;
+        }
+
+        // Anchor track has 3000ms leading silence in score (T_anchor = 3000ms).
+        // In Shared Memory playback, anchor note (F4 = 349.23Hz) actually sounds at t = 4500ms!
+        let f_anchor = midi_to_freq(65); // F4
+        let hit_sample = (sr as usize) * 45 / 10; // 4500ms
+        for i in 0..((sr as usize) / 2) {
+            let t = (i as f64) / (sr as f64);
+            pcm[hit_sample + i] +=
+                (0.55 * (2.0 * PI * f_anchor * t).sin() + 0.2 * (2.0 * PI * 2.0 * f_anchor * t).sin())
+                    as f32;
+        }
+
+        // User configured -35ms latency compensation (fire 35ms earlier)
+        let trigger = AudioSyncTrigger::new(f_anchor, 3_000, -35, sr);
+        let hit = trigger.scan_stream(&pcm).expect("must trigger on anchor note");
+
+        // Must NOT false-trigger during the 4500ms noisy silence
+        assert!(
+            (hit.clock_hit_ms as i64 - 4500).abs() <= 20,
+            "Hit should be near 4500ms, got {}ms",
+            hit.clock_hit_ms
+        );
+
+        // Track 2 Drum note at score time 5000ms should schedule at:
+        // clock_hit(4500) - T_anchor(3000) + offset(-35) + 5000 = 6465ms (2000ms - 35ms after hit!)
+        let drum_sched = AudioSyncTrigger::schedule_note_ms(&hit, 5_000);
+        assert!(
+            (drum_sched - 6465).abs() <= 20,
+            "Expected drum scheduled near 6465ms, got {}ms",
+            drum_sched
+        );
+    }
+
+    #[test]
+    fn test_handpan_pitched_8key_mapping() {
+        let reg = InstrumentRegistry::load_embedded().unwrap();
+        let handpan = reg.get("handpan_sanctuary").unwrap();
+        let track = Track {
+            id: "hp".to_string(),
+            name: "Handpan".to_string(),
+            source_kind: SourceKind::Pitched,
+            role: TrackRole::Harmony,
+            record_order: 1,
+            is_anchor_track: true,
+            muted: false,
+            mapping: TrackMapping {
+                mode: MappingMode::Pitched8Key,
+                target_instrument_id: "handpan_sanctuary".to_string(),
+                octave_shift: 0,
+                drum_simplify_level: None,
+                drum_map: None,
+                melody_to_drum_strategy: None,
+            },
+            source_notes: vec![
+                SourceNote { time_ms: 0, duration_ms: 300, midi: Some(50), gm_drum: None, velocity: 90 }, // D3 -> key 0
+                SourceNote { time_ms: 300, duration_ms: 300, midi: Some(60), gm_drum: None, velocity: 90 }, // C4 -> key 2
+                SourceNote { time_ms: 600, duration_ms: 300, midi: Some(72), gm_drum: None, velocity: 90 }, // C5 -> key 7
+            ],
+        };
+        let tuning = TuningConfig {
+            target_key: 0,
+            accidental_policy: AccidentalPolicy::NearestDiatonic,
+        };
+        let rep = map_track(&track, handpan, &tuning, 120.0, 35);
+        assert_eq!(rep.events.len(), 3);
+        assert_eq!(rep.events[0].key_index, 0);
+        assert_eq!(rep.events[1].key_index, 2);
+        assert_eq!(rep.events[2].key_index, 7);
+    }
+}
