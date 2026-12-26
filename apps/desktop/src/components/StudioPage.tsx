@@ -7,15 +7,18 @@ import {
   Drum,
   ExternalLink,
   Layers,
+  LayoutGrid,
   Merge,
   Play,
   RefreshCw,
   Save,
   Scissors,
+  Search,
   Square,
   Trash2,
   Volume2,
   VolumeX,
+  X,
 } from "lucide-react";
 import {
   DEFAULT_DRUM_PAD_LABELS,
@@ -34,10 +37,14 @@ import {
 } from "../types";
 import { auditionEngine } from "../lib/audioEngine";
 import { useI18n, type TranslationKey } from "../lib/i18n";
+import { InstrumentIcon } from "./InstrumentIcon";
+
+type PickerFilter = "all" | "15key" | "8key" | "sustain" | "sampled";
 
 interface StudioPageProps {
   analysis: ProjectAnalysisResponse | null;
   instruments: InstrumentProfile[];
+  customInstrumentIcons: Record<string, string>;
   sampledIds: Set<string>;
   drumProfiles: Record<string, DrumInstrumentProfile>;
   onUpdateProject: (project: SkyDuetProject) => Promise<void>;
@@ -148,6 +155,7 @@ MiniPianoRollSvg.displayName = "MiniPianoRollSvg";
 export const StudioPage: React.FC<StudioPageProps> = ({
   analysis,
   instruments,
+  customInstrumentIcons,
   sampledIds,
   drumProfiles,
   onUpdateProject,
@@ -171,6 +179,36 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const [copyingPath, setCopyingPath] = useState(false);
   const [reloadingDisk, setReloadingDisk] = useState(false);
   const [savingDrumProfile, setSavingDrumProfile] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerQuery, setPickerQuery] = useState("");
+  const [pickerFilter, setPickerFilter] = useState<PickerFilter>("all");
+
+  const pickerCounts = useMemo(
+    () => ({
+      all: instruments.length,
+      "15key": instruments.filter((i) => i.keyCount === 15).length,
+      "8key": instruments.filter((i) => i.keyCount === 8).length,
+      sustain: instruments.filter((i) => i.supportsSustain).length,
+      sampled: instruments.filter((i) => sampledIds.has(i.id)).length,
+    }),
+    [instruments, sampledIds]
+  );
+
+  const pickerInstruments = useMemo(() => {
+    const q = pickerQuery.trim().toLowerCase();
+    return instruments.filter((inst) => {
+      if (pickerFilter === "15key" && inst.keyCount !== 15) return false;
+      if (pickerFilter === "8key" && inst.keyCount !== 8) return false;
+      if (pickerFilter === "sustain" && !inst.supportsSustain) return false;
+      if (pickerFilter === "sampled" && !sampledIds.has(inst.id)) return false;
+      if (q) {
+        const hay =
+          `${inst.nameZh} ${inst.nameEn} ${inst.id} ${inst.recommendedRoles.join(" ")}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [instruments, pickerFilter, pickerQuery, sampledIds]);
 
   const project = analysis?.project ?? null;
 
@@ -307,6 +345,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
   const activeDrumProfile = activeTrack
     ? drumProfiles[activeTrack.mapping.targetInstrumentId]
+    : undefined;
+  const activeInst = activeTrack
+    ? instMap.get(activeTrack.mapping.targetInstrumentId)
     : undefined;
   const activeDrumPadLabels: [
     string,
@@ -718,6 +759,14 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                       </span>
                     </div>
 
+                    <InstrumentIcon
+                      instrument={inst}
+                      customIconUrl={
+                        inst ? customInstrumentIcons[inst.id] : undefined
+                      }
+                      size="md"
+                    />
+
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="text-sm font-medium truncate">
@@ -930,10 +979,70 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               </div>
 
               {/* Target Instrument Selector */}
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium block">
-                  {t("studio.inspector.instrumentLabel")}
-                </label>
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-medium block">
+                    {t("studio.inspector.instrumentLabel")}
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setPickerOpen(true)}
+                    className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-primary)] hover:bg-[var(--bg-muted)] transition cursor-pointer"
+                    title={t("studio.inspector.openPickerTooltip")}
+                  >
+                    <LayoutGrid className="w-3 h-3" />
+                    {t("studio.inspector.openPickerBtn")}
+                  </button>
+                </div>
+
+                {/* Selected Instrument Preview Card */}
+                <button
+                  type="button"
+                  onClick={() => setPickerOpen(true)}
+                  className="w-full text-left rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-muted)]/70 p-2.5 flex items-center gap-2.5 transition cursor-pointer"
+                  title={t("studio.inspector.openPickerTooltip")}
+                >
+                  <InstrumentIcon
+                    instrument={activeInst}
+                    customIconUrl={
+                      activeInst
+                        ? customInstrumentIcons[activeInst.id]
+                        : undefined
+                    }
+                    size="md"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-medium truncate text-[var(--text-primary)]">
+                      {instrumentName(
+                        activeInst,
+                        activeTrack.mapping.targetInstrumentId
+                      )}
+                    </div>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px] font-mono-num text-[var(--text-muted)]">
+                      {activeInst && (
+                        <span>
+                          {t("common.keyCount", { count: activeInst.keyCount })}
+                        </span>
+                      )}
+                      {activeInst && activeInst.keyCount === 15 && (
+                        <span>
+                          · C{activeInst.baseOctave}–C{activeInst.baseOctave + 2}
+                        </span>
+                      )}
+                      {activeInst?.supportsSustain && (
+                        <span className="text-blue-500">
+                          {t("studio.inspector.instrumentSustainTag")}
+                        </span>
+                      )}
+                      {activeInst && sampledIds.has(activeInst.id) && (
+                        <span className="text-emerald-500">
+                          {t("studio.inspector.instrumentSampledTag")}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </button>
+
                 <select
                   value={activeTrack.mapping.targetInstrumentId}
                   onChange={(e) => handleInstrumentChange(e.target.value)}
@@ -1283,6 +1392,159 @@ export const StudioPage: React.FC<StudioPageProps> = ({
           )}
         </aside>
       </div>
+
+      {/* Visual Instrument Closet Picker Modal */}
+      {pickerOpen && activeTrack && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setPickerOpen(false)}
+        >
+          <div
+            className="w-full max-w-3xl max-h-[82vh] flex flex-col rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-primary)] shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="shrink-0 flex items-center justify-between px-5 py-3.5 border-b border-[var(--border-subtle)]">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <LayoutGrid className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
+                <div className="min-w-0">
+                  <h3 className="text-sm font-semibold truncate">
+                    {t("studio.inspector.pickerTitle")}
+                  </h3>
+                  <p className="text-[11px] text-[var(--text-muted)] truncate">
+                    {t("studio.inspector.pickerSubtitle", {
+                      track: activeTrack.name,
+                    })}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPickerOpen(false)}
+                className="p-1.5 rounded hover:bg-[var(--bg-muted)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                title={t("common.close")}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="shrink-0 px-5 py-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] space-y-2.5">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  value={pickerQuery}
+                  onChange={(e) => setPickerQuery(e.target.value)}
+                  placeholder={t("studio.inspector.pickerSearch")}
+                  autoFocus
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] pl-8 pr-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    {
+                      id: "all",
+                      label: t("atlas.filter.all", { count: pickerCounts.all }),
+                    },
+                    {
+                      id: "15key",
+                      label: t("atlas.filter.key15", {
+                        count: pickerCounts["15key"],
+                      }),
+                    },
+                    {
+                      id: "8key",
+                      label: t("atlas.filter.key8", {
+                        count: pickerCounts["8key"],
+                      }),
+                    },
+                    {
+                      id: "sustain",
+                      label: t("atlas.filter.sustain", {
+                        count: pickerCounts.sustain,
+                      }),
+                    },
+                    {
+                      id: "sampled",
+                      label: t("atlas.filter.sampled", {
+                        count: pickerCounts.sampled,
+                      }),
+                    },
+                  ] as Array<{ id: PickerFilter; label: string }>
+                ).map((pill) => (
+                  <button
+                    key={pill.id}
+                    type="button"
+                    onClick={() => setPickerFilter(pill.id)}
+                    className={`px-2.5 py-1 rounded-full text-[11px] border transition cursor-pointer ${
+                      pickerFilter === pill.id
+                        ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] border-[var(--accent-primary)] font-medium"
+                        : "bg-[var(--bg-card)] border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {pill.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4">
+              {pickerInstruments.length === 0 ? (
+                <div className="py-10 text-center text-xs text-[var(--text-muted)]">
+                  {t("studio.inspector.pickerEmpty")}
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
+                  {pickerInstruments.map((inst) => {
+                    const isCurrent =
+                      inst.id === activeTrack.mapping.targetInstrumentId;
+                    const isSampled = sampledIds.has(inst.id);
+                    return (
+                      <button
+                        key={inst.id}
+                        type="button"
+                        onClick={() => {
+                          handleInstrumentChange(inst.id);
+                          setPickerOpen(false);
+                        }}
+                        className={`text-left rounded-lg border p-2.5 flex items-center gap-2.5 transition cursor-pointer ${
+                          isCurrent
+                            ? "border-[var(--accent-primary)] bg-[var(--accent-primary)]/12 ring-1 ring-[var(--accent-primary)]/40"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-muted)]"
+                        }`}
+                      >
+                        <InstrumentIcon
+                          instrument={inst}
+                          customIconUrl={customInstrumentIcons[inst.id]}
+                          size="md"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-medium truncate text-[var(--text-primary)]">
+                            {instrumentName(inst)}
+                          </div>
+                          <div className="mt-0.5 text-[10px] font-mono-num text-[var(--text-muted)] truncate">
+                            {inst.keyCount === 15
+                              ? `C${inst.baseOctave}–C${inst.baseOctave + 2}`
+                              : t("common.keyCount", { count: inst.keyCount })}
+                            {inst.supportsSustain
+                              ? t("studio.inspector.instrumentSustainTag")
+                              : ""}
+                          </div>
+                          {isSampled && (
+                            <div className="mt-0.5 text-[10px] text-emerald-500 font-medium truncate">
+                              {t("studio.track.sampledBadge")}
+                            </div>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

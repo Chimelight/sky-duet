@@ -19,12 +19,20 @@ import {
   type PlaybackSnapshot,
   type ProjectAnalysisResponse,
 } from "../types";
-import { onHotkey, setOverlayClickThrough } from "../lib/bridge";
+import {
+  listCustomInstrumentIcons,
+  onHotkey,
+  onInstrumentIconsUpdated,
+  onSettingsUpdated,
+  setOverlayClickThrough,
+} from "../lib/bridge";
 import { useI18n } from "../lib/i18n";
+import { InstrumentIcon } from "./InstrumentIcon";
 
 interface OverlayViewProps {
   analysis: ProjectAnalysisResponse | null;
   instruments: InstrumentProfile[];
+  customInstrumentIcons?: Record<string, string>;
   settings: AppSettings;
   snapshot: PlaybackSnapshot;
   isStandaloneWindow: boolean;
@@ -45,6 +53,7 @@ interface OverlayViewProps {
 export const OverlayView: React.FC<OverlayViewProps> = ({
   analysis,
   instruments,
+  customInstrumentIcons,
   settings,
   snapshot,
   isStandaloneWindow,
@@ -65,6 +74,9 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   const [useAudioSync, setUseAudioSync] = useState(true);
   const [speed, setSpeed] = useState(1.0);
   const [calibrating, setCalibrating] = useState(false);
+  const [localCustomIcons, setLocalCustomIcons] = useState<
+    Record<string, string>
+  >({});
   const [hotkeyNotice, setHotkeyNotice] = useState<{
     text: string;
     tone: "info" | "danger";
@@ -122,6 +134,45 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       setRecordedIds(new Set());
     }
   }, [tracks, selectedTrackId, project]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadIcons = () => {
+      void listCustomInstrumentIcons()
+        .then((icons) => {
+          if (!cancelled) setLocalCustomIcons(icons);
+        })
+        .catch(() => {});
+    };
+    loadIcons();
+
+    const unlisteners: Array<() => void> = [];
+    void (async () => {
+      const uIcons = await onInstrumentIconsUpdated(loadIcons);
+      if (cancelled) {
+        uIcons();
+      } else {
+        unlisteners.push(uIcons);
+      }
+      const uSettings = await onSettingsUpdated(() => {
+        loadIcons();
+      });
+      if (cancelled) {
+        uSettings();
+      } else {
+        unlisteners.push(uSettings);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      for (const fn of unlisteners) fn();
+    };
+  }, []);
+
+  const effectiveCustomIcons = customInstrumentIcons
+    ? { ...localCustomIcons, ...customInstrumentIcons }
+    : localCustomIcons;
 
   useEffect(() => {
     if (!isStandaloneWindow) return;
@@ -422,7 +473,14 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                     }`}
                   >
                     <div className="flex items-center gap-2 min-w-0">
-                      <span className="font-mono-num text-[11px] text-blue-300">
+                      <InstrumentIcon
+                        instrument={inst}
+                        customIconUrl={
+                          inst ? effectiveCustomIcons[inst.id] : undefined
+                        }
+                        size="xs"
+                      />
+                      <span className="font-mono-num text-[11px] text-blue-300 shrink-0">
                         {tr.isAnchorTrack
                           ? t("overlay.trackAnchorTag")
                           : t("overlay.trackOrderTag", {
@@ -430,7 +488,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                             })}
                       </span>
                       <span className="truncate font-medium">{tr.name}</span>
-                      <span className="text-[11px] text-slate-400">
+                      <span className="text-[11px] text-slate-400 truncate">
                         {instrumentName(inst)}
                       </span>
                     </div>

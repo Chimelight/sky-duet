@@ -312,6 +312,7 @@ export interface InstrumentProfile {
   recommendedRoles: string[];
   synthTimbre: string;
   verifiedOnSteam: boolean;
+  iconAsset?: string | null;
 }
 
 export interface AppSettings {

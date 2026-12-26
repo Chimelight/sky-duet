@@ -1,8 +1,9 @@
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import {
   Check,
   Compass,
   Drum,
+  ImagePlus,
   Mic,
   Plus,
   RotateCcw,
@@ -24,16 +25,27 @@ import {
 } from "../types";
 import { auditionEngine } from "../lib/audioEngine";
 import { useI18n, type TranslationKey } from "../lib/i18n";
+import { InstrumentIcon } from "./InstrumentIcon";
 
 type InstrumentFilter = "all" | "15key" | "8key" | "sustain" | "sampled";
 
 interface AtlasPageProps {
   instruments: InstrumentProfile[];
+  customInstrumentIcons: Record<string, string>;
   sampledIds: Set<string>;
   drumProfiles: Record<string, DrumInstrumentProfile>;
   customSpots: CustomRealmSpot[];
   keys8Labels: string[];
   onRegisterInstrument: (profile: InstrumentProfile) => Promise<void>;
+  onUploadInstrumentIcon: (
+    instrumentId: string,
+    file: File,
+    displayName?: string
+  ) => Promise<boolean>;
+  onResetInstrumentIcon: (
+    instrumentId: string,
+    displayName?: string
+  ) => Promise<void>;
   onAutoSampleInstrument: (inst: InstrumentProfile) => Promise<void>;
   onSaveDrumProfile: (profile: DrumInstrumentProfile) => Promise<void>;
   onSaveCustomSpots: (spots: CustomRealmSpot[]) => Promise<void>;
@@ -61,11 +73,14 @@ const GM_PREVIEW_ITEMS: Array<{ gm: number; roleKey: TranslationKey }> = [
 
 export const AtlasPage: React.FC<AtlasPageProps> = ({
   instruments,
+  customInstrumentIcons,
   sampledIds,
   drumProfiles,
   customSpots,
   keys8Labels,
   onRegisterInstrument,
+  onUploadInstrumentIcon,
+  onResetInstrumentIcon,
   onAutoSampleInstrument,
   onSaveDrumProfile,
   onSaveCustomSpots,
@@ -83,7 +98,16 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
   const [newKeyCount, setNewKeyCount] = useState<15 | 8>(15);
   const [newOctave, setNewOctave] = useState(4);
   const [newSustain, setNewSustain] = useState(false);
+  const [newIconFile, setNewIconFile] = useState<File | null>(null);
+  const [newIconPreviewUrl, setNewIconPreviewUrl] = useState<string | null>(
+    null
+  );
   const [samplingId, setSamplingId] = useState<string | null>(null);
+  const [uploadingIconId, setUploadingIconId] = useState<string | null>(null);
+
+  const cardIconInputRef = useRef<HTMLInputElement | null>(null);
+  const formIconInputRef = useRef<HTMLInputElement | null>(null);
+  const iconTargetRef = useRef<{ id: string; name: string } | null>(null);
 
   // 8-Key Drum Auditory Calibration Wizard state
   const [calibratingDrum, setCalibratingDrum] =
@@ -160,6 +184,60 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
   );
   const userSpotsForKey = customSpots.filter((s) => s.keyIndex === selectedKey);
 
+  const draftPreviewProfile = useMemo(
+    () => ({
+      id: "draft_preview",
+      nameZh: newName.trim(),
+      nameEn: newName.trim(),
+      archetype:
+        newKeyCount === 8
+          ? ("unpitched_8key_percussion" as const)
+          : newSustain
+            ? ("melody_15key_sustain" as const)
+            : ("melody_15key_nonsustain" as const),
+      synthTimbre:
+        newKeyCount === 8 ? "drum_kit" : newSustain ? "bowed_high" : "piano",
+      iconAsset: null,
+    }),
+    [newName, newKeyCount, newSustain]
+  );
+
+  const triggerCardIconPicker = (inst: InstrumentProfile) => {
+    iconTargetRef.current = { id: inst.id, name: instrumentName(inst) };
+    if (cardIconInputRef.current) {
+      cardIconInputRef.current.value = "";
+      cardIconInputRef.current.click();
+    }
+  };
+
+  const handleCardIconFileChange = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    const target = iconTargetRef.current;
+    iconTargetRef.current = null;
+    if (!file || !target) return;
+    setUploadingIconId(target.id);
+    try {
+      await onUploadInstrumentIcon(target.id, file, target.name);
+    } finally {
+      setUploadingIconId(null);
+    }
+  };
+
+  const handleFormIconFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setNewIconFile(file);
+    const reader = new FileReader();
+    reader.onload = () => {
+      setNewIconPreviewUrl(String(reader.result ?? ""));
+    };
+    reader.readAsDataURL(file);
+  };
+
   const handleAddInstrument = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName.trim()) return;
@@ -186,7 +264,12 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
       verifiedOnSteam: false,
     };
     await onRegisterInstrument(profile);
+    if (newIconFile) {
+      await onUploadInstrumentIcon(id, newIconFile, instrumentName(profile));
+    }
     setNewName("");
+    setNewIconFile(null);
+    setNewIconPreviewUrl(null);
     setShowAddInst(false);
   };
 
@@ -292,71 +375,127 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
           </div>
         </div>
 
+        <input
+          ref={cardIconInputRef}
+          type="file"
+          accept=".png,.webp,.jpg,.jpeg,.svg"
+          onChange={(e) => void handleCardIconFileChange(e)}
+          className="hidden"
+        />
+
         {showAddInst && (
           <form
             onSubmit={handleAddInstrument}
-            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 flex flex-wrap items-end gap-3 text-xs"
+            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 space-y-3 text-xs"
           >
-            <div className="flex-1 min-w-[160px]">
-              <label className="block text-[var(--text-muted)] mb-1">
-                {t("atlas.form.nameLabel")}
-              </label>
-              <input
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                placeholder={t("atlas.form.namePlaceholder")}
-                className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5"
-              />
-            </div>
-            <div>
-              <label className="block text-[var(--text-muted)] mb-1">
-                {t("atlas.form.keyCountLabel")}
-              </label>
-              <select
-                value={newKeyCount}
-                onChange={(e) =>
-                  setNewKeyCount(Number(e.target.value) as 15 | 8)
-                }
-                className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5"
-              >
-                <option value={15}>{t("atlas.form.key15Option")}</option>
-                <option value={8}>{t("atlas.form.key8Option")}</option>
-              </select>
-            </div>
-            {newKeyCount === 15 && (
-              <>
-                <div>
-                  <label className="block text-[var(--text-muted)] mb-1">
-                    {t("atlas.form.baseOctaveLabel")}
-                  </label>
-                  <select
-                    value={newOctave}
-                    onChange={(e) => setNewOctave(Number(e.target.value))}
-                    className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5"
-                  >
-                    {[1, 2, 3, 4, 5].map((o) => (
-                      <option key={o} value={o}>
-                        C{o}–C{o + 2}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <label className="flex items-center gap-1.5 pb-1.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={newSustain}
-                    onChange={(e) => setNewSustain(e.target.checked)}
-                  />
-                  {t("atlas.form.sustainCheckbox")}
+            <div className="flex flex-wrap items-end gap-3">
+              <div className="flex-1 min-w-[160px]">
+                <label className="block text-[var(--text-muted)] mb-1">
+                  {t("atlas.form.nameLabel")}
                 </label>
-              </>
-            )}
-            <button
-              type="submit"
-              className="rounded bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3 py-1.5 font-medium cursor-pointer"
-            >
-              {t("atlas.form.submit")}
-            </button>
+                <input
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                  placeholder={t("atlas.form.namePlaceholder")}
+                  className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 outline-none focus:border-[var(--accent-primary)]"
+                />
+              </div>
+              <div>
+                <label className="block text-[var(--text-muted)] mb-1">
+                  {t("atlas.form.keyCountLabel")}
+                </label>
+                <select
+                  value={newKeyCount}
+                  onChange={(e) =>
+                    setNewKeyCount(Number(e.target.value) as 15 | 8)
+                  }
+                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5"
+                >
+                  <option value={15}>{t("atlas.form.key15Option")}</option>
+                  <option value={8}>{t("atlas.form.key8Option")}</option>
+                </select>
+              </div>
+              {newKeyCount === 15 && (
+                <>
+                  <div>
+                    <label className="block text-[var(--text-muted)] mb-1">
+                      {t("atlas.form.baseOctaveLabel")}
+                    </label>
+                    <select
+                      value={newOctave}
+                      onChange={(e) => setNewOctave(Number(e.target.value))}
+                      className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5"
+                    >
+                      {[1, 2, 3, 4, 5].map((o) => (
+                        <option key={o} value={o}>
+                          C{o}–C{o + 2}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <label className="flex items-center gap-1.5 pb-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={newSustain}
+                      onChange={(e) => setNewSustain(e.target.checked)}
+                    />
+                    {t("atlas.form.sustainCheckbox")}
+                  </label>
+                </>
+              )}
+              <button
+                type="submit"
+                className="rounded bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3 py-1.5 font-medium cursor-pointer"
+              >
+                {t("atlas.form.submit")}
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 pt-2.5 border-t border-[var(--border-subtle)]">
+              <InstrumentIcon
+                instrument={draftPreviewProfile}
+                customIconUrl={newIconPreviewUrl}
+                size="lg"
+              />
+              <div className="space-y-1 flex-1 min-w-[200px]">
+                <div className="font-medium text-[var(--text-primary)]">
+                  {t("atlas.form.iconLabel")}
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)]">
+                  {newIconFile ? newIconFile.name : t("atlas.form.iconHint")}
+                </div>
+              </div>
+              <input
+                ref={formIconInputRef}
+                type="file"
+                accept=".png,.webp,.jpg,.jpeg,.svg"
+                onChange={handleFormIconFileChange}
+                className="hidden"
+              />
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => formIconInputRef.current?.click()}
+                  className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer"
+                >
+                  <ImagePlus className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                  {t("atlas.form.chooseIconBtn")}
+                </button>
+                {newIconFile && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewIconFile(null);
+                      setNewIconPreviewUrl(null);
+                    }}
+                    className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2 py-1.5 text-[var(--text-muted)] hover:text-red-500 hover:border-red-500/40 transition cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    {t("atlas.form.clearIconBtn")}
+                  </button>
+                )}
+              </div>
+            </div>
           </form>
         )}
 
@@ -369,6 +508,9 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
             {filteredInstruments.map((inst) => {
               const isSampled = sampledIds.has(inst.id);
               const isSampling = samplingId === inst.id;
+              const isUploadingIcon = uploadingIconId === inst.id;
+              const customIconUrl = customInstrumentIcons[inst.id];
+              const hasCustomIcon = Boolean(customIconUrl);
               const isUnpitchedDrum =
                 inst.archetype === "unpitched_8key_percussion";
               const hasDrumProfile = Boolean(drumProfiles[inst.id]);
@@ -382,12 +524,19 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                   className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-3.5 flex flex-col justify-between gap-2.5"
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="font-medium text-sm truncate">
-                        {primaryName}
-                      </div>
-                      <div className="text-[11px] text-[var(--text-muted)] truncate">
-                        {secondaryName}
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <InstrumentIcon
+                        instrument={inst}
+                        customIconUrl={customIconUrl}
+                        size="lg"
+                      />
+                      <div className="min-w-0 pt-0.5">
+                        <div className="font-medium text-sm truncate">
+                          {primaryName}
+                        </div>
+                        <div className="text-[11px] text-[var(--text-muted)] truncate">
+                          {secondaryName}
+                        </div>
                       </div>
                     </div>
                     <span
@@ -422,56 +571,96 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                         {t("atlas.card.drumCalibratedTag")}
                       </span>
                     )}
+                    {hasCustomIcon && (
+                      <span className="px-1.5 py-0.5 rounded bg-violet-500/10 text-violet-600 dark:text-violet-400">
+                        {t("atlas.card.customIconBadge")}
+                      </span>
+                    )}
                   </div>
 
-                  <div className="flex items-center gap-1.5 pt-2 border-t border-[var(--border-subtle)]">
-                    <button
-                      onClick={() => void auditionEngine.previewKey(inst, 0, 0)}
-                      className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2 py-1 text-xs hover:bg-[var(--bg-muted)] cursor-pointer"
-                    >
-                      <Volume2 className="w-3.5 h-3.5" />
-                      {t("atlas.card.preview")}
-                    </button>
-
-                    {isUnpitchedDrum && (
+                  <div className="space-y-1.5 pt-2 border-t border-[var(--border-subtle)]">
+                    <div className="flex items-center gap-1.5">
                       <button
-                        onClick={() => openDrumWizard(inst)}
-                        className="inline-flex items-center gap-1 rounded border border-emerald-500/40 text-emerald-600 dark:text-emerald-400 px-2 py-1 text-xs hover:bg-emerald-500/10 cursor-pointer"
-                        title={t("atlas.card.calibrateDrumTooltip")}
+                        type="button"
+                        onClick={() => void auditionEngine.previewKey(inst, 0, 0)}
+                        className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2 py-1 text-xs hover:bg-[var(--bg-muted)] cursor-pointer"
                       >
-                        <Drum className="w-3.5 h-3.5" />
-                        {t("atlas.card.calibrateDrum")}
+                        <Volume2 className="w-3.5 h-3.5" />
+                        {t("atlas.card.preview")}
                       </button>
-                    )}
 
-                    <button
-                      disabled={isSampling}
-                      onClick={async () => {
-                        setSamplingId(inst.id);
-                        try {
-                          await onAutoSampleInstrument(inst);
-                          if (isUnpitchedDrum) {
-                            openDrumWizard(inst);
+                      {isUnpitchedDrum && (
+                        <button
+                          type="button"
+                          onClick={() => openDrumWizard(inst)}
+                          className="inline-flex items-center gap-1 rounded border border-emerald-500/40 text-emerald-600 dark:text-emerald-400 px-2 py-1 text-xs hover:bg-emerald-500/10 cursor-pointer"
+                          title={t("atlas.card.calibrateDrumTooltip")}
+                        >
+                          <Drum className="w-3.5 h-3.5" />
+                          {t("atlas.card.calibrateDrum")}
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={isSampling}
+                        onClick={async () => {
+                          setSamplingId(inst.id);
+                          try {
+                            await onAutoSampleInstrument(inst);
+                            if (isUnpitchedDrum) {
+                              openDrumWizard(inst);
+                            }
+                          } finally {
+                            setSamplingId(null);
                           }
-                        } finally {
-                          setSamplingId(null);
-                        }
-                      }}
-                      className="flex-1 inline-flex items-center justify-center gap-1 rounded border border-[var(--accent-primary)]/40 text-[var(--accent-primary)] px-2 py-1 text-xs hover:bg-[var(--accent-primary)]/10 cursor-pointer disabled:opacity-50"
-                    >
-                      <Mic className="w-3.5 h-3.5" />
-                      {isSampling
-                        ? t("atlas.card.sampling")
-                        : isSampled
-                          ? t("atlas.card.resample")
-                          : t("atlas.card.autoSample")}
-                    </button>
+                        }}
+                        className="flex-1 inline-flex items-center justify-center gap-1 rounded border border-[var(--accent-primary)]/40 text-[var(--accent-primary)] px-2 py-1 text-xs hover:bg-[var(--accent-primary)]/10 cursor-pointer disabled:opacity-50"
+                      >
+                        <Mic className="w-3.5 h-3.5" />
+                        {isSampling
+                          ? t("atlas.card.sampling")
+                          : isSampled
+                            ? t("atlas.card.resample")
+                            : t("atlas.card.autoSample")}
+                      </button>
+                    </div>
+
+                    <div className="flex items-center justify-end gap-1.5 text-[11px]">
+                      <button
+                        type="button"
+                        disabled={isUploadingIcon}
+                        onClick={() => triggerCardIconPicker(inst)}
+                        className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
+                        title={t("atlas.card.changeIconTooltip")}
+                      >
+                        <ImagePlus className="w-3 h-3" />
+                        {t("atlas.card.changeIcon")}
+                      </button>
+                      {hasCustomIcon && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void onResetInstrumentIcon(inst.id, primaryName)
+                          }
+                          className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[var(--text-muted)] hover:text-amber-600 dark:hover:text-amber-400 hover:bg-[var(--bg-muted)] transition cursor-pointer"
+                          title={t("atlas.card.resetIconTooltip")}
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          {t("atlas.card.resetIcon")}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               );
             })}
           </div>
         )}
+
+        <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[11px] text-[var(--text-muted)]">
+          {t("atlas.attribution")}
+        </div>
       </section>
 
       {/* Section 2: 12-Key Realm Navigator */}

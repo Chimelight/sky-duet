@@ -30,8 +30,41 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+const previewCustomInstrumentIcons: Record<string, string> = {};
+
 export async function listInstruments(): Promise<InstrumentProfile[]> {
   return invoke("list_instruments");
+}
+
+export async function listCustomInstrumentIcons(): Promise<
+  Record<string, string>
+> {
+  if (!isTauriRuntime()) {
+    return { ...previewCustomInstrumentIcons };
+  }
+  return invoke("list_custom_instrument_icons");
+}
+
+export async function saveCustomInstrumentIcon(payload: {
+  instrumentId: string;
+  fileName: string;
+  dataBase64: string;
+}): Promise<string> {
+  if (!isTauriRuntime()) {
+    previewCustomInstrumentIcons[payload.instrumentId] = payload.dataBase64;
+    return payload.dataBase64;
+  }
+  return invoke("save_custom_instrument_icon", payload);
+}
+
+export async function deleteCustomInstrumentIcon(
+  instrumentId: string
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    delete previewCustomInstrumentIcons[instrumentId];
+    return;
+  }
+  return invoke("delete_custom_instrument_icon", { instrumentId });
 }
 
 export async function registerCustomInstrument(
@@ -297,6 +330,19 @@ export async function onSettingsUpdated(
   try {
     return await listen<AppSettings>("skyduet://settings-updated", (event) => {
       handler(event.payload);
+    });
+  } catch {
+    return () => {};
+  }
+}
+
+export async function onInstrumentIconsUpdated(
+  handler: () => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    return await listen("skyduet://instrument-icons-updated", () => {
+      handler();
     });
   } catch {
     return () => {};

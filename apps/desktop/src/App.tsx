@@ -36,6 +36,7 @@ import {
   cancelAiTask,
   cancelUpdateDownload,
   checkForUpdates,
+  deleteCustomInstrumentIcon,
   deleteSavedProject,
   downloadAndInstallUpdate,
   duplicateTrack,
@@ -55,6 +56,7 @@ import {
   installAiTranscriber,
   isTauriRuntime,
   listAudioDevices,
+  listCustomInstrumentIcons,
   listInstruments,
   listSampledInstruments,
   listSavedProjects,
@@ -63,6 +65,7 @@ import {
   mergeTracks,
   onAiProgress,
   onHotkey,
+  onInstrumentIconsUpdated,
   onProjectUpdated,
   onSettingsUpdated,
   onUpdateProgress,
@@ -70,6 +73,7 @@ import {
   registerCustomInstrument,
   reloadActiveProjectFromDisk,
   runAutoSampler,
+  saveCustomInstrumentIcon,
   saveCustomRealmSpots,
   saveDrumProfile,
   saveGithubToken,
@@ -90,6 +94,10 @@ import { OverlayView } from "./components/OverlayView";
 import { FeedbackModal } from "./components/FeedbackModal";
 
 type NavTab = "library" | "studio" | "atlas" | "settings";
+
+const GITHUB_REPO_URL = "https://github.com/Chimelight/sky-duet";
+const MAX_CUSTOM_ICON_BYTES = 2 * 1024 * 1024;
+const ALLOWED_ICON_EXTENSIONS = [".png", ".webp", ".jpg", ".jpeg", ".svg"];
 
 const FALLBACK_SETTINGS: AppSettings = {
   theme: "system",
@@ -166,6 +174,20 @@ function fileToBase64(file: File): Promise<string> {
   });
 }
 
+function fileToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ""));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+function isSupportedIconFile(filename: string): boolean {
+  const lower = filename.trim().toLowerCase();
+  return ALLOWED_ICON_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+
 function sanitizeFilename(name: string): string {
   return name.replace(/[\\/:*?"<>|]+/g, "_").trim() || "project";
 }
@@ -200,6 +222,9 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
 
   const [tab, setTab] = useState<NavTab>("library");
   const [instruments, setInstruments] = useState<InstrumentProfile[]>([]);
+  const [customInstrumentIcons, setCustomInstrumentIcons] = useState<
+    Record<string, string>
+  >({});
   const [sampledIds, setSampledIds] = useState<Set<string>>(new Set());
   const [drumProfiles, setDrumProfiles] = useState<
     Record<string, DrumInstrumentProfile>
@@ -316,19 +341,24 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       void getAppVersion()
         .then(setAppVersion)
         .catch(() => {});
+      void listCustomInstrumentIcons()
+        .then(setCustomInstrumentIcons)
+        .catch(() => {});
       return;
     }
     void (async () => {
       try {
         if (isOverlayWindow) {
-          const [insts, cfg, active] = await Promise.all([
+          const [insts, cfg, active, customIcons] = await Promise.all([
             listInstruments(),
             getSettings(),
             getActiveAnalysis(),
+            listCustomInstrumentIcons().catch(() => ({})),
           ]);
           setInstruments(insts);
           setSettings(normalizeSettings(cfg));
           if (active) setActiveAnalysis(active);
+          setCustomInstrumentIcons(customIcons);
         } else {
           const [
             insts,
@@ -341,6 +371,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             active,
             ghStatus,
             version,
+            customIcons,
           ] = await Promise.all([
             listInstruments(),
             listSampledInstruments(),
@@ -355,6 +386,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
               maskedPreview: null,
             })),
             getAppVersion().catch(() => "0.1.0"),
+            listCustomInstrumentIcons().catch(() => ({})),
           ]);
           setInstruments(insts);
           setSampledIds(new Set(sampled));
@@ -366,6 +398,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           if (active) setActiveAnalysis(active);
           setGithubTokenStatus(ghStatus);
           setAppVersion(version);
+          setCustomInstrumentIcons(customIcons);
           setSettingsLoaded(true);
           void refreshAiStatus();
         }
@@ -441,11 +474,27 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
 
       const uSettings = await onSettingsUpdated((cfg) => {
         setSettings(normalizeSettings(cfg));
+        if (isOverlayWindow) {
+          void listCustomInstrumentIcons()
+            .then(setCustomInstrumentIcons)
+            .catch(() => {});
+        }
       });
       if (cancelled) {
         uSettings();
       } else {
         unlisteners.push(uSettings);
+      }
+
+      const uIcons = await onInstrumentIconsUpdated(() => {
+        void listCustomInstrumentIcons()
+          .then(setCustomInstrumentIcons)
+          .catch(() => {});
+      });
+      if (cancelled) {
+        uIcons();
+      } else {
+        unlisteners.push(uIcons);
       }
 
       if (!isOverlayWindow) {
@@ -834,6 +883,68 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     showToast(t("toast.feedbackSubmitted", { number: result.number }));
   };
 
+  const handleUploadInstrumentIcon = useCallback(
+    async (
+      instrumentId: string,
+      file: File,
+      displayName?: string
+    ): Promise<boolean> => {
+      if (!isSupportedIconFile(file.name)) {
+        showToast(tRef.current("toast.iconInvalidType"));
+        return false;
+      }
+      if (file.size > MAX_CUSTOM_ICON_BYTES) {
+        showToast(tRef.current("toast.iconTooLarge"));
+        return false;
+      }
+      try {
+        const dataUrl = await fileToDataUrl(file);
+        const savedUrl = await saveCustomInstrumentIcon({
+          instrumentId,
+          fileName: file.name,
+          dataBase64: dataUrl,
+        });
+        setCustomInstrumentIcons((prev) => ({
+          ...prev,
+          [instrumentId]: savedUrl,
+        }));
+        const matched = instruments.find((i) => i.id === instrumentId);
+        const label =
+          displayName || instrumentName(matched, instrumentId) || instrumentId;
+        showToast(tRef.current("toast.iconSaved", { name: label }));
+        return true;
+      } catch (e) {
+        showToast(
+          tRef.current("toast.iconSaveFailed", { error: String(e) })
+        );
+        return false;
+      }
+    },
+    [instruments, instrumentName, showToast]
+  );
+
+  const handleResetInstrumentIcon = useCallback(
+    async (instrumentId: string, displayName?: string): Promise<void> => {
+      try {
+        await deleteCustomInstrumentIcon(instrumentId);
+        setCustomInstrumentIcons((prev) => {
+          const next = { ...prev };
+          delete next[instrumentId];
+          return next;
+        });
+        const matched = instruments.find((i) => i.id === instrumentId);
+        const label =
+          displayName || instrumentName(matched, instrumentId) || instrumentId;
+        showToast(tRef.current("toast.iconReset", { name: label }));
+      } catch (e) {
+        showToast(
+          tRef.current("toast.iconResetFailed", { error: String(e) })
+        );
+      }
+    },
+    [instruments, instrumentName, showToast]
+  );
+
   const handleOpenExternalUrl = useCallback(
     async (url: string) => {
       if (!isTauriRuntime()) {
@@ -1045,6 +1156,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       <OverlayView
         analysis={activeAnalysis}
         instruments={instruments}
+        customInstrumentIcons={customInstrumentIcons}
         settings={settings}
         snapshot={snapshot}
         isStandaloneWindow={true}
@@ -1145,6 +1257,23 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           </button>
 
           <button
+            type="button"
+            onClick={() => void handleOpenExternalUrl(GITHUB_REPO_URL)}
+            className="w-14 py-2 rounded-md flex flex-col items-center gap-1 text-[10px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
+            title={t("nav.githubTooltip")}
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="currentColor"
+              className="w-4 h-4"
+              aria-hidden="true"
+            >
+              <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" />
+            </svg>
+            <span>{t("nav.github")}</span>
+          </button>
+
+          <button
             onClick={handleOpenOverlay}
             className="w-14 py-2 rounded-md flex flex-col items-center gap-1 text-[10px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
             title={t("nav.overlayTooltip")}
@@ -1187,6 +1316,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           <StudioPage
             analysis={activeAnalysis}
             instruments={instruments}
+            customInstrumentIcons={customInstrumentIcons}
             sampledIds={sampledIds}
             drumProfiles={drumProfiles}
             onUpdateProject={handleUpdateProject}
@@ -1222,6 +1352,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         {tab === "atlas" && (
           <AtlasPage
             instruments={instruments}
+            customInstrumentIcons={customInstrumentIcons}
             sampledIds={sampledIds}
             drumProfiles={drumProfiles}
             customSpots={customSpots}
@@ -1233,6 +1364,8 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
                 t("toast.instrumentAdded", { name: instrumentName(profile) })
               );
             }}
+            onUploadInstrumentIcon={handleUploadInstrumentIcon}
+            onResetInstrumentIcon={handleResetInstrumentIcon}
             onAutoSampleInstrument={handleAutoSampleInstrument}
             onSaveDrumProfile={handleSaveDrumProfile}
             onSaveCustomSpots={handleSaveCustomSpots}
@@ -1287,6 +1420,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             <OverlayView
               analysis={activeAnalysis}
               instruments={instruments}
+              customInstrumentIcons={customInstrumentIcons}
               settings={settings}
               snapshot={snapshot}
               isStandaloneWindow={false}
