@@ -204,7 +204,10 @@ pub mod windows_impl {
     use std::collections::VecDeque;
     use std::mem::size_of;
     use std::time::{Duration, Instant};
-    use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+    use wasapi::{
+        get_default_device, initialize_mta, DeviceCollection, Direction, SampleType, ShareMode,
+        WaveFormat,
+    };
     use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
@@ -331,21 +334,16 @@ pub mod windows_impl {
 
     impl AudioLoopbackSource for WasapiLoopbackDriver {
         fn list_output_devices(&self) -> Result<Vec<AudioDeviceInfo>, PlatformError> {
-            let _ = wasapi::initialize_mta();
-            let enumerator =
-                DeviceEnumerator::new().map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
-            let default_id = enumerator
-                .get_default_device(&Direction::Render)
+            let _ = initialize_mta();
+            let default_id = get_default_device(&Direction::Render)
                 .ok()
                 .and_then(|d| d.get_id().ok())
                 .unwrap_or_default();
-            let collection = enumerator
-                .get_device_collection(&Direction::Render)
+            let collection = DeviceCollection::new(&Direction::Render)
                 .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
             let mut list = Vec::new();
-            let count = collection.get_nbr_devices().unwrap_or(0);
-            for i in 0..count {
-                if let Ok(dev) = collection.get_device_at_index(i) {
+            for (i, item) in (&collection).into_iter().enumerate() {
+                if let Ok(dev) = item {
                     let id = dev.get_id().unwrap_or_default();
                     let name = dev
                         .get_friendlyname()
@@ -365,14 +363,11 @@ pub mod windows_impl {
             device_id: Option<&str>,
             duration_ms: u64,
         ) -> Result<(Vec<f32>, u32), PlatformError> {
-            let _ = wasapi::initialize_mta();
-            let enumerator =
-                DeviceEnumerator::new().map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
+            let _ = initialize_mta();
             let selected = device_id.and_then(|target_id| {
-                let collection = enumerator.get_device_collection(&Direction::Render).ok()?;
-                let count = collection.get_nbr_devices().ok()?;
-                for i in 0..count {
-                    if let Ok(dev) = collection.get_device_at_index(i) {
+                let collection = DeviceCollection::new(&Direction::Render).ok()?;
+                for item in &collection {
+                    if let Ok(dev) = item {
                         if dev.get_id().ok().as_deref() == Some(target_id) {
                             return Some(dev);
                         }
@@ -382,8 +377,7 @@ pub mod windows_impl {
             });
             let device = match selected {
                 Some(dev) => dev,
-                None => enumerator
-                    .get_default_device(&Direction::Render)
+                None => get_default_device(&Direction::Render)
                     .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?,
             };
             let mut audio_client = device
@@ -392,12 +386,18 @@ pub mod windows_impl {
 
             let sr = 48_000u32;
             let desired = WaveFormat::new(32, 32, &SampleType::Float, sr as usize, 1, None);
-            let mode = StreamMode::EventsShared {
-                autoconvert: true,
-                buffer_duration_hns: 200_000, // 20ms
-            };
+            let (_def_time, min_time) = audio_client
+                .get_periods()
+                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
+            // Initializing a Render device with Direction::Capture activates WASAPI Loopback
             audio_client
-                .initialize_client(&desired, &Direction::Capture, &mode)
+                .initialize_client(
+                    &desired,
+                    min_time,
+                    &Direction::Capture,
+                    &ShareMode::Shared,
+                    true,
+                )
                 .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
             let event = audio_client
                 .set_get_eventhandle()
