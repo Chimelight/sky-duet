@@ -228,6 +228,8 @@ pub struct InstrumentProfile {
     pub recommended_roles: Vec<String>,
     pub synth_timbre: String,
     pub verified_on_steam: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_asset: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

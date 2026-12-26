@@ -209,14 +209,32 @@ mod tests {
     #[test]
     fn test_instrument_registry_and_custom_registration() {
         let mut reg = InstrumentRegistry::load_embedded().expect("load embedded instruments");
-        assert!(reg.len() >= 30, "expected >= 30 mainstream instruments");
+        assert_eq!(
+            reg.len(),
+            37,
+            "expected exactly 37 calibrated built-in Sky instruments"
+        );
+        for inst in reg.list() {
+            assert_eq!(
+                inst.icon_asset.as_deref(),
+                Some(format!("{}.webp", inst.id).as_str()),
+                "instrument '{}' must declare matching iconAsset",
+                inst.id
+            );
+        }
+
         assert!(reg.get("piano_standard").is_some());
         assert!(reg.get("piano_upright").is_some());
+        assert!(reg.get("piano_duets_grand").is_some());
         assert!(reg.get("cello_duets").unwrap().supports_sustain);
         assert!(reg.get("violin_triumph").unwrap().supports_sustain);
         assert!(reg.get("harmonica").unwrap().supports_sustain);
+        assert!(reg.get("flute_transverse").unwrap().supports_sustain);
         assert_eq!(reg.get("drum_prophecy").unwrap().key_count, 8);
-        assert_eq!(reg.get("drum_large").unwrap().key_count, 8);
+        assert_eq!(reg.get("drum_fortune").unwrap().key_count, 8);
+        assert_eq!(reg.get("cymbals").unwrap().key_count, 8);
+        assert_eq!(reg.get("bell_small").unwrap().key_count, 8);
+        assert_eq!(reg.get("bell_large").unwrap().key_count, 8);
         assert_eq!(reg.get("handpan_triumph").unwrap().key_count, 8);
         assert_eq!(
             reg.get("handpan_triumph")
@@ -225,6 +243,13 @@ mod tests {
                 .as_deref(),
             Some([50, 57, 60, 62, 65, 67, 69, 72].as_slice())
         );
+
+        // Legacy instrument ID aliases resolve smoothly to calibrated built-in IDs
+        assert_eq!(reg.get("piano_rhythm").unwrap().id, "guitar_rhythm");
+        assert_eq!(reg.get("harp_bass").unwrap().id, "harp_fledgling");
+        assert_eq!(reg.get("drum_large").unwrap().id, "drum_fortune");
+        assert_eq!(reg.get("synth_keyboard").unwrap().id, "piano_standard");
+        assert_eq!(reg.get("oboe").unwrap().id, "flute_transverse");
 
         // Register a brand new seasonal instrument dynamically
         reg.register_custom(InstrumentProfile {
@@ -241,6 +266,7 @@ mod tests {
             recommended_roles: vec!["melody".to_string()],
             synth_timbre: "plucked_warm".to_string(),
             verified_on_steam: true,
+            icon_asset: None,
         });
         assert!(reg.get("custom_season_harp").is_some());
     }

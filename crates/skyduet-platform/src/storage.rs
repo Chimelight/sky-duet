@@ -410,7 +410,13 @@ impl DrumProfileStore {
 
     fn seeded_defaults() -> BTreeMap<String, DrumInstrumentProfile> {
         let mut map = BTreeMap::new();
-        for id in ["drum_prophecy", "drum_standard", "drum_large"] {
+        for id in [
+            "drum_prophecy",
+            "drum_standard",
+            "drum_fortune",
+            "cymbals",
+            "drum_large",
+        ] {
             map.insert(id.to_string(), default_drum_profile(id));
         }
         map
@@ -537,6 +543,182 @@ impl RealmSpotStore {
         let json = serde_json::to_string_pretty(&spots)?;
         fs::write(&self.file_path, json)?;
         Ok(spots)
+    }
+}
+
+pub const MAX_ICON_BYTES: usize = 2 * 1024 * 1024;
+const ALLOWED_ICON_EXTS: [&str; 5] = ["png", "webp", "jpg", "jpeg", "svg"];
+
+fn validate_instrument_id(instrument_id: &str) -> Result<&str, String> {
+    if instrument_id.is_empty()
+        || !instrument_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(format!(
+            "非法的乐器标识 '{}': 仅允许字母、数字、下划线和连字符",
+            instrument_id
+        ));
+    }
+    Ok(instrument_id)
+}
+
+fn normalize_icon_ext(ext: &str) -> Result<(String, &'static str), String> {
+    let cleaned = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    let mime = match cleaned.as_str() {
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "jpg" | "jpeg" => "image/jpeg",
+        "svg" => "image/svg+xml",
+        _ => {
+            return Err(format!(
+                "不支持的图标格式 '{}': 仅支持 png、webp、jpg、jpeg、svg",
+                ext
+            ));
+        }
+    };
+    Ok((cleaned, mime))
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Thread-safe local store for user-uploaded custom instrument icons (`data_dir/instrument_icons/`).
+pub struct InstrumentIconStore {
+    icons_dir: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl InstrumentIconStore {
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        let icons_dir = data_dir.into().join("instrument_icons");
+        let _ = fs::create_dir_all(&icons_dir);
+        Self {
+            icons_dir,
+            lock: Mutex::new(()),
+        }
+    }
+
+    pub fn icons_dir(&self) -> &PathBuf {
+        &self.icons_dir
+    }
+
+    fn remove_existing_variants_unlocked(&self, instrument_id: &str) -> Result<(), String> {
+        for ext in ALLOWED_ICON_EXTS {
+            let candidate = self.icons_dir.join(format!("{}.{}", instrument_id, ext));
+            if candidate.exists() {
+                fs::remove_file(&candidate).map_err(|e| {
+                    format!("删除旧自定义图标失败 ({}): {}", candidate.display(), e)
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn save_icon(
+        &self,
+        instrument_id: &str,
+        ext: &str,
+        bytes: &[u8],
+    ) -> Result<String, String> {
+        let id = validate_instrument_id(instrument_id)?;
+        let (norm_ext, mime) = normalize_icon_ext(ext)?;
+        if bytes.is_empty() {
+            return Err("图标文件内容为空".to_string());
+        }
+        if bytes.len() > MAX_ICON_BYTES {
+            return Err(format!(
+                "图标文件超出 2 MB 限制（当前 {} 字节）",
+                bytes.len()
+            ));
+        }
+
+        let _guard = self.lock.lock().map_err(|e| e.to_string())?;
+        fs::create_dir_all(&self.icons_dir)
+            .map_err(|e| format!("创建自定义图标目录失败: {}", e))?;
+        self.remove_existing_variants_unlocked(id)?;
+
+        let target = self.icons_dir.join(format!("{}.{}", id, norm_ext));
+        fs::write(&target, bytes).map_err(|e| format!("保存自定义图标失败: {}", e))?;
+
+        Ok(format!("data:{};base64,{}", mime, encode_base64(bytes)))
+    }
+
+    pub fn remove_icon(&self, instrument_id: &str) -> Result<(), String> {
+        let id = validate_instrument_id(instrument_id)?;
+        let _guard = self.lock.lock().map_err(|e| e.to_string())?;
+        if !self.icons_dir.exists() {
+            return Ok(());
+        }
+        self.remove_existing_variants_unlocked(id)
+    }
+
+    pub fn list_icon_data_urls(&self) -> Result<BTreeMap<String, String>, String> {
+        let _guard = self.lock.lock().map_err(|e| e.to_string())?;
+        let mut result = BTreeMap::new();
+        if !self.icons_dir.exists() {
+            return Ok(result);
+        }
+
+        let entries =
+            fs::read_dir(&self.icons_dir).map_err(|e| format!("读取自定义图标目录失败: {}", e))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if validate_instrument_id(stem).is_err() {
+                continue;
+            }
+            let Ok((_, mime)) = normalize_icon_ext(ext) else {
+                continue;
+            };
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if meta.len() == 0 || meta.len() > MAX_ICON_BYTES as u64 {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            if bytes.is_empty() || bytes.len() > MAX_ICON_BYTES {
+                continue;
+            }
+            result.insert(
+                stem.to_string(),
+                format!("data:{};base64,{}", mime, encode_base64(&bytes)),
+            );
+        }
+        Ok(result)
     }
 }
 
@@ -721,6 +903,85 @@ mod tests {
         let reloaded = store.load_spots().unwrap();
         assert_eq!(reloaded.len(), 1);
         assert_eq!(reloaded[0].location, "晨岛神庙秘密小角落");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_encode_base64_rfc4648_vectors() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foob"), "Zm9vYg==");
+        assert_eq!(encode_base64(b"fooba"), "Zm9vYmE=");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn test_instrument_icon_store_crud_overwrite_and_security_guards() {
+        let dir = unique_tmp_dir("instrument_icons");
+        let store = InstrumentIconStore::new(&dir);
+
+        assert!(store.list_icon_data_urls().unwrap().is_empty());
+
+        // 1. Save PNG icon
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload";
+        let url_png = store
+            .save_icon("piano_standard", "PNG", png_bytes)
+            .expect("save png icon");
+        assert!(url_png.starts_with("data:image/png;base64,"));
+        assert!(store.icons_dir().join("piano_standard.png").is_file());
+
+        // 2. Overwrite same instrument with WebP -> old .png must be cleaned up
+        let webp_bytes = b"RIFF\x10\x00\x00\x00WEBPfake-webp";
+        let url_webp = store
+            .save_icon("piano_standard", ".webp", webp_bytes)
+            .expect("overwrite with webp");
+        assert!(url_webp.starts_with("data:image/webp;base64,"));
+        assert!(!store.icons_dir().join("piano_standard.png").exists());
+        assert!(store.icons_dir().join("piano_standard.webp").is_file());
+
+        // 3. Save SVG icon for another custom instrument & plant ignored junk files
+        let svg_bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
+        let url_svg = store
+            .save_icon("custom_harp-01", "svg", svg_bytes)
+            .expect("save svg icon");
+        assert!(url_svg.starts_with("data:image/svg+xml;base64,"));
+        fs::write(store.icons_dir().join("ignored.txt"), b"hello").unwrap();
+        fs::write(
+            store.icons_dir().join("too_big.png"),
+            vec![0u8; MAX_ICON_BYTES + 1],
+        )
+        .unwrap();
+
+        let listed = store.list_icon_data_urls().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed.get("piano_standard"), Some(&url_webp));
+        assert_eq!(listed.get("custom_harp-01"), Some(&url_svg));
+        assert!(!listed.contains_key("ignored"));
+        assert!(!listed.contains_key("too_big"));
+
+        // 4. Remove icon restores default
+        store.remove_icon("piano_standard").unwrap();
+        assert!(!store.icons_dir().join("piano_standard.webp").exists());
+        let listed_after_remove = store.list_icon_data_urls().unwrap();
+        assert_eq!(listed_after_remove.len(), 1);
+        assert!(listed_after_remove.contains_key("custom_harp-01"));
+
+        // 5. Security & validation rejections: oversized, empty, bad ext, path traversal
+        assert!(store
+            .save_icon("piano_standard", "png", &vec![1u8; MAX_ICON_BYTES + 1])
+            .is_err());
+        assert!(store.save_icon("piano_standard", "png", &[]).is_err());
+        assert!(store.save_icon("piano_standard", "exe", b"MZ123").is_err());
+        assert!(store.save_icon("piano_standard", "gif", b"GIF89a").is_err());
+        assert!(store.save_icon("../evil", "png", png_bytes).is_err());
+        assert!(store.save_icon("a/b", "png", png_bytes).is_err());
+        assert!(store.save_icon("a\\b", "png", png_bytes).is_err());
+        assert!(store.save_icon("foo.bar", "png", png_bytes).is_err());
+        assert!(store.save_icon("", "png", png_bytes).is_err());
+        assert!(store.remove_icon("../evil").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

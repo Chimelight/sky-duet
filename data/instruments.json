@@ -13,7 +13,8 @@
       "supportsSustain": false,
       "recommendedRoles": ["bass"],
       "synthTimbre": "bass_pluck",
-      "verifiedOnSteam": false
+      "verifiedOnSteam": false,
+      "iconAsset": "contrabass.webp"
     },
     {
       "id": "cello",
@@ -27,7 +28,23 @@
       "supportsSustain": true,
       "recommendedRoles": ["bass", "harmony"],
       "synthTimbre": "bowed_low",
-      "verifiedOnSteam": false
+      "verifiedOnSteam": false,
+      "iconAsset": "cello.webp"
+    },
+    {
+      "id": "cello_duets",
+      "nameZh": "二重奏大提琴",
+      "nameEn": "Duets Cello",
+      "archetype": "melody_15key_sustain",
+      "keyCount": 15,
+      "baseOctave": 2,
+      "minMidiC": 36,
+      "maxMidiC": 60,
+      "supportsSustain": true,
+      "recommendedRoles": ["bass", "harmony", "melody"],
+      "synthTimbre": "bowed_low",
+      "verifiedOnSteam": false,
+      "iconAsset": "cello_duets.webp"
     },
     {
       "id": "horn",
@@ -41,7 +58,8 @@
       "supportsSustain": false,
       "recommendedRoles": ["bass", "harmony"],
       "synthTimbre": "brass",
-      "verifiedOnSteam": false
+      "verifiedOnSteam": false,
+      "iconAsset": "horn.webp"
     },
     {
       "id": "harp",
@@ -55,12 +73,13 @@
       "supportsSustain": false,
       "recommendedRoles": ["harmony", "melody"],
       "synthTimbre": "plucked_warm",
-      "verifiedOnSteam": false
+      "verifiedOnSteam": false,
+      "iconAsset": "harp.webp"
     },
     {
-      "id": "guitar_acoustic",
-      "nameZh": "木吉他",
-      "nameEn": "Acoustic Guitar",
+      "id": "harp_fledgling",
+      "nameZh": "雏鸟竖琴",
+      "nameEn": "Fledgling Harp",
       "archetype": "melody_15key_nonsustain",
       "keyCount": 15,
       "baseOctave": 3,
@@ -69,12 +88,43 @@
       "supportsSustain": false,
       "recommendedRoles": ["harmony", "melody"],
       "synthTimbre": "plucked_warm",
-      "verifiedOnSteam": false
+      "verifiedOnSteam": false,
+      "iconAsset": "harp_fledgling.webp"
+    },
+    {
+      "id": "guitar_acoustic",
+      "nameZh": "木吉他",
+      "nameEn": "Guitar",
+      "archetype": "melody_15key_nonsustain",
+      "keyCount": 15,
+      "baseOctave": 3,
+      "minMidiC": 48,
+      "maxMidiC": 72,
+      "supportsSustain": false,
+      "recommendedRoles": ["harmony", "melody"],
+      "synthTimbre": "plucked_warm",
+      "verifiedOnSteam": false,
+      "iconAsset": "guitar_acoustic.webp"
+    },
+    {
+      "id": "guitar_rhythm",
+      "nameZh": "节奏吉他",
+      "nameEn": "Rhythm Guitar",
+      "archetype": "melody_15key_nonsustain",
+      "keyCount": 15,
+      "baseOctave": 3,
+      "minMidiC": 48,
+      "maxMidiC": 72,
+      "supportsSustain": false,
+      "recommendedRoles": ["harmony", "melody"],
+      "synthTimbre": "plucked_warm",
+      "verifiedOnSteam": false,
+      "iconAsset": "guitar_rhythm.webp"
     },
     {
       "id": "lute",
       "nameZh": "琵琶",
-      "nameEn": "Lute / Pipa",
+      "nameEn": "Lute",
       "archetype": "melody_15key_nonsustain",
       "keyCount": 15,
       "baseOctave": 3,
@@ -83,7 +133,8 @@
       "supportsSustain": false,
       "recommendedRoles": ["melody", "harmony"],
       "synthTimbre": "plucked_warm",
-      "verifiedOnSteam": false
+      "verifiedOnSteam": false,
+      "iconAsset": "lute.webp"
     },
     {
       "id": "ukulele",
@@ -97,7 +148,8 @@
       "supportsSustain": false,
       "recommendedRoles": ["harmony"],
       "synthTimbre": "plucked_warm",
-      "verifiedOnSteam": false
+      "verifiedOnSteam": false,
+      "iconAsset": "ukulele.webp"
     },
     {
       "id": "guitar_electric",
@@ -111,7 +163,23 @@
       "supportsSustain": true,
       "recommendedRoles": ["melody", "harmony"],
       "synthTimbre": "electric_guitar",
-      "verifiedOnSteam": false
+      "verifiedOnSteam": false,
+      "iconAsset": "guitar_electric.webp"
+    },
+    {
+      "id": "guitar_blue_electric",
+      "nameZh": "蓝电吉他",
+      "nameEn": "Blue Electric Guitar",
+      "archetype": "melody_15key_sustain",
+      "keyCount": 15,
+      "baseOctave": 3,
+      "minMidiC": 48,
+      "maxMidiC": 72,
+      "supportsSustain": true,
+      "recommendedRoles": ["melody", "harmony"],
+      "synthTimbre": "electric_guitar",
+      "verifiedOnSteam": false,
+      "iconAsset": "guitar_blue_electric.webp"
     },
     {
       "id": "saxophone_triumph",
@@ -125,12 +193,13 @@
       "supportsSustain": true,
       "recommendedRoles": ["melody"],
       "synthTimbre": "reed_sustain",
-      "verifiedOnSteam": false
+      "verifiedOnSteam": false,
+      "iconAsset": "saxophone_triumph.webp"
     },
     {
       "id": "piano_standard",
       "nameZh": "常规钢琴",
-      "nameEn": "Piano",
+      "nameEn": "Piano Keyboard",
       "archetype": "melody_15key_nonsustain",
       "keyCount": 15,
       "baseOctave": 4,
@@ -139,7 +208,8 @@
       "supportsSustain": false,
       "recommendedRoles": ["melody", "harmony", "solo"],
       "synthTimbre": "piano",
-      "verifiedOnSteam": false
+      "verifiedOnSteam": false,
+      "iconAsset": "piano_standard.webp"
     },
     {
       "id": "piano_grand",
@@ -153,7 +223,38 @@
       "supportsSustain": false,
       "recommendedRoles": ["melody", "harmony", "solo"],
       "synthTimbre": "piano",
-      "verifiedOnSteam": false
+      "verifiedOnSteam": false,
+      "iconAsset": "piano_grand.webp"
+    },
+    {
+      "id": "piano_duets_grand",
+      "nameZh": "二重奏大钢琴",
+      "nameEn": "Duets Grand Piano",
+      "archetype": "melody_15key_nonsustain",
+      "keyCount": 15,
+      "baseOctave": 4,
+      "minMidiC": 60,
+      "maxMidiC": 84,
+      "supportsSustain": false,
+      "recommendedRoles": ["melody", "harmony", "solo"],
+      "synthTimbre": "piano",
+      "verifiedOnSteam": false,
+      "iconAsset": "piano_duets_grand.webp"
+    },
+    {
+      "id": "piano_upright",
+      "nameZh": "雏鸟立式钢琴",
+      "nameEn": "Fledgling Upright Piano",
+      "archetype": "melody_15key_nonsustain",
+      "keyCount": 15,
+      "baseOctave": 4,
+      "minMidiC": 60,
+      "maxMidiC": 84,
+      "supportsSustain": false,
+      "recommendedRoles": ["melody", "harmony", "solo"],
+      "synthTimbre": "piano",
+      "verifiedOnSteam": false,
+      "iconAsset": "piano_upright.webp"
     },
     {
       "id": "kalimba",
@@ -167,7 +268,8 @@
       "supportsSustain": false,
       "recommendedRoles": ["melody", "harmony"],
       "synthTimbre": "bell_soft",
-      "verifiedOnSteam": false
+      "verifiedOnSteam": false,
+      "iconAsset": "kalimba.webp"
     },
     {
       "id": "violin_triumph",
@@ -181,7 +283,8 @@
       "supportsSustain": true,
       "recommendedRoles": ["melody"],
       "synthTimbre": "bowed_high",
-      "verifiedOnSteam": false
+      "verifiedOnSteam": false,
+      "iconAsset": "violin_triumph.webp"
     },
     {
       "id": "voice_aurora",
@@ -195,7 +298,8 @@
       "supportsSustain": true,
       "recommendedRoles": ["melody"],
       "synthTimbre": "vocal_pad",
-      "verifiedOnSteam": false
+      "verifiedOnSteam": false,
+      "iconAsset": "voice_aurora.webp"
     },
     {
       "id": "flute",
@@ -209,7 +313,8 @@
       "supportsSustain": false,
       "recommendedRoles": ["melody"],
       "synthTimbre": "flute",
-      "verifiedOnSteam": false
+      "verifiedOnSteam": false,
+      "iconAsset": "flute.webp"
     },
     {
       "id": "panflute",
@@ -223,7 +328,83 @@
       "supportsSustain": false,
       "recommendedRoles": ["melody"],
       "synthTimbre": "flute",
-      "verifiedOnSteam": false
+      "verifiedOnSteam": false,
+      "iconAsset": "panflute.webp"
+    },
+    {
+      "id": "bugle",
+      "nameZh": "军号",
+      "nameEn": "Bugle",
+      "archetype": "melody_15key_nonsustain",
+      "keyCount": 15,
+      "baseOctave": 4,
+      "minMidiC": 60,
+      "maxMidiC": 84,
+      "supportsSustain": false,
+      "recommendedRoles": ["melody", "harmony"],
+      "synthTimbre": "brass",
+      "verifiedOnSteam": false,
+      "iconAsset": "bugle.webp"
+    },
+    {
+      "id": "harmonica",
+      "nameZh": "口琴",
+      "nameEn": "Harmonica",
+      "archetype": "melody_15key_sustain",
+      "keyCount": 15,
+      "baseOctave": 4,
+      "minMidiC": 60,
+      "maxMidiC": 84,
+      "supportsSustain": true,
+      "recommendedRoles": ["melody"],
+      "synthTimbre": "reed_sustain",
+      "verifiedOnSteam": false,
+      "iconAsset": "harmonica.webp"
+    },
+    {
+      "id": "ocarina",
+      "nameZh": "陶笛",
+      "nameEn": "Vessel Flute (Ocarina)",
+      "archetype": "melody_15key_sustain",
+      "keyCount": 15,
+      "baseOctave": 4,
+      "minMidiC": 60,
+      "maxMidiC": 84,
+      "supportsSustain": true,
+      "recommendedRoles": ["melody"],
+      "synthTimbre": "flute",
+      "verifiedOnSteam": false,
+      "iconAsset": "ocarina.webp"
+    },
+    {
+      "id": "ocarina_manta",
+      "nameZh": "鳐鲲陶笛",
+      "nameEn": "Manta Ocarina",
+      "archetype": "melody_15key_sustain",
+      "keyCount": 15,
+      "baseOctave": 4,
+      "minMidiC": 60,
+      "maxMidiC": 84,
+      "supportsSustain": true,
+      "recommendedRoles": ["melody"],
+      "synthTimbre": "flute",
+      "verifiedOnSteam": false,
+      "iconAsset": "ocarina_manta.webp"
+    },
+    {
+      "id": "flute_transverse",
+      "nameZh": "横笛",
+      "nameEn": "Transverse Flute",
+      "archetype": "melody_15key_sustain",
+      "keyCount": 15,
+      "baseOctave": 4,
+      "minMidiC": 60,
+      "maxMidiC": 84,
+      "supportsSustain": true,
+      "recommendedRoles": ["melody"],
+      "synthTimbre": "flute",
+      "verifiedOnSteam": false,
+      "iconAsset": "flute_transverse.webp"
     },
     {
       "id": "piano_winter",
@@ -237,7 +418,8 @@
       "supportsSustain": false,
       "recommendedRoles": ["melody", "ornament"],
       "synthTimbre": "piano_bright",
-      "verifiedOnSteam": false
+      "verifiedOnSteam": false,
+      "iconAsset": "piano_winter.webp"
     },
     {
       "id": "xylophone",
@@ -251,7 +433,40 @@
       "supportsSustain": false,
       "recommendedRoles": ["melody", "ornament"],
       "synthTimbre": "bell_soft",
-      "verifiedOnSteam": false
+      "verifiedOnSteam": false,
+      "iconAsset": "xylophone.webp"
+    },
+    {
+      "id": "bell_small",
+      "nameZh": "小铃铛",
+      "nameEn": "Small Bell",
+      "archetype": "pitched_8key",
+      "keyCount": 8,
+      "baseOctave": 5,
+      "minMidiC": 72,
+      "maxMidiC": 81,
+      "customPitchesC": [72, 74, 76, 77, 79, 81, 83, 84],
+      "supportsSustain": false,
+      "recommendedRoles": ["melody", "ornament"],
+      "synthTimbre": "bell_soft",
+      "verifiedOnSteam": false,
+      "iconAsset": "bell_small.webp"
+    },
+    {
+      "id": "bell_large",
+      "nameZh": "大铃铛",
+      "nameEn": "Large Bell",
+      "archetype": "pitched_8key",
+      "keyCount": 8,
+      "baseOctave": 5,
+      "minMidiC": 72,
+      "maxMidiC": 81,
+      "customPitchesC": [72, 74, 76, 77, 79, 81, 83, 84],
+      "supportsSustain": false,
+      "recommendedRoles": ["melody", "ornament"],
+      "synthTimbre": "bell_soft",
+      "verifiedOnSteam": false,
+      "iconAsset": "bell_large.webp"
     },
     {
       "id": "handpan_sanctuary",
@@ -266,161 +481,8 @@
       "supportsSustain": false,
       "recommendedRoles": ["harmony", "ambient"],
       "synthTimbre": "handpan",
-      "verifiedOnSteam": false
-    },
-    {
-      "id": "drum_prophecy",
-      "nameZh": "预言鼓",
-      "nameEn": "Prophecy Drum",
-      "archetype": "unpitched_8key_percussion",
-      "keyCount": 8,
-      "baseOctave": 0,
-      "minMidiC": 0,
-      "maxMidiC": 0,
-      "supportsSustain": false,
-      "recommendedRoles": ["percussion"],
-      "synthTimbre": "drum_kit",
-      "verifiedOnSteam": false
-    },
-    {
-      "id": "drum_standard",
-      "nameZh": "常规手鼓",
-      "nameEn": "Standard Drum",
-      "archetype": "unpitched_8key_percussion",
-      "keyCount": 8,
-      "baseOctave": 0,
-      "minMidiC": 0,
-      "maxMidiC": 0,
-      "supportsSustain": false,
-      "recommendedRoles": ["percussion"],
-      "synthTimbre": "drum_kit",
-      "verifiedOnSteam": false
-    },
-    {
-      "id": "harp_bass",
-      "nameZh": "贝斯竖琴",
-      "nameEn": "Bass Harp",
-      "archetype": "melody_15key_nonsustain",
-      "keyCount": 15,
-      "baseOctave": 2,
-      "minMidiC": 36,
-      "maxMidiC": 60,
-      "supportsSustain": false,
-      "recommendedRoles": ["bass", "harmony"],
-      "synthTimbre": "bass_pluck",
-      "verifiedOnSteam": false
-    },
-    {
-      "id": "cello_duets",
-      "nameZh": "二重奏大提琴",
-      "nameEn": "Duets Cello",
-      "archetype": "melody_15key_sustain",
-      "keyCount": 15,
-      "baseOctave": 2,
-      "minMidiC": 36,
-      "maxMidiC": 60,
-      "supportsSustain": true,
-      "recommendedRoles": ["bass", "harmony", "melody"],
-      "synthTimbre": "bowed_low",
-      "verifiedOnSteam": false
-    },
-    {
-      "id": "piano_upright",
-      "nameZh": "竖式钢琴",
-      "nameEn": "Upright Piano",
-      "archetype": "melody_15key_nonsustain",
-      "keyCount": 15,
-      "baseOctave": 4,
-      "minMidiC": 60,
-      "maxMidiC": 84,
-      "supportsSustain": false,
-      "recommendedRoles": ["melody", "harmony", "solo"],
-      "synthTimbre": "piano",
-      "verifiedOnSteam": false
-    },
-    {
-      "id": "piano_rhythm",
-      "nameZh": "节奏钢琴",
-      "nameEn": "Rhythm Piano",
-      "archetype": "melody_15key_nonsustain",
-      "keyCount": 15,
-      "baseOctave": 4,
-      "minMidiC": 60,
-      "maxMidiC": 84,
-      "supportsSustain": false,
-      "recommendedRoles": ["melody", "harmony", "solo"],
-      "synthTimbre": "piano_bright",
-      "verifiedOnSteam": false
-    },
-    {
-      "id": "synth_keyboard",
-      "nameZh": "电钢琴 / 电子琴",
-      "nameEn": "Synth Keyboard",
-      "archetype": "melody_15key_nonsustain",
-      "keyCount": 15,
-      "baseOctave": 4,
-      "minMidiC": 60,
-      "maxMidiC": 84,
-      "supportsSustain": false,
-      "recommendedRoles": ["melody", "harmony"],
-      "synthTimbre": "piano_bright",
-      "verifiedOnSteam": false
-    },
-    {
-      "id": "harmonica",
-      "nameZh": "口琴",
-      "nameEn": "Harmonica",
-      "archetype": "melody_15key_sustain",
-      "keyCount": 15,
-      "baseOctave": 4,
-      "minMidiC": 60,
-      "maxMidiC": 84,
-      "supportsSustain": true,
-      "recommendedRoles": ["melody"],
-      "synthTimbre": "reed_sustain",
-      "verifiedOnSteam": false
-    },
-    {
-      "id": "oboe",
-      "nameZh": "双簧管",
-      "nameEn": "Oboe",
-      "archetype": "melody_15key_sustain",
-      "keyCount": 15,
-      "baseOctave": 4,
-      "minMidiC": 60,
-      "maxMidiC": 84,
-      "supportsSustain": true,
-      "recommendedRoles": ["melody"],
-      "synthTimbre": "reed_sustain",
-      "verifiedOnSteam": false
-    },
-    {
-      "id": "ocarina",
-      "nameZh": "陶笛",
-      "nameEn": "Ocarina",
-      "archetype": "melody_15key_sustain",
-      "keyCount": 15,
-      "baseOctave": 4,
-      "minMidiC": 60,
-      "maxMidiC": 84,
-      "supportsSustain": true,
-      "recommendedRoles": ["melody"],
-      "synthTimbre": "flute",
-      "verifiedOnSteam": false
-    },
-    {
-      "id": "bell_small",
-      "nameZh": "风铃 / 手铃",
-      "nameEn": "Small Bell",
-      "archetype": "melody_15key_nonsustain",
-      "keyCount": 15,
-      "baseOctave": 5,
-      "minMidiC": 72,
-      "maxMidiC": 96,
-      "supportsSustain": false,
-      "recommendedRoles": ["melody", "ornament"],
-      "synthTimbre": "bell_soft",
-      "verifiedOnSteam": false
+      "verifiedOnSteam": false,
+      "iconAsset": "handpan_sanctuary.webp"
     },
     {
       "id": "handpan_triumph",
@@ -435,12 +497,13 @@
       "supportsSustain": false,
       "recommendedRoles": ["harmony", "ambient"],
       "synthTimbre": "handpan",
-      "verifiedOnSteam": false
+      "verifiedOnSteam": false,
+      "iconAsset": "handpan_triumph.webp"
     },
     {
-      "id": "drum_large",
-      "nameZh": "大鼓 / 战鼓",
-      "nameEn": "Large Drum",
+      "id": "drum_prophecy",
+      "nameZh": "预言鼓",
+      "nameEn": "Prophecy Drum",
       "archetype": "unpitched_8key_percussion",
       "keyCount": 8,
       "baseOctave": 0,
@@ -449,7 +512,53 @@
       "supportsSustain": false,
       "recommendedRoles": ["percussion"],
       "synthTimbre": "drum_kit",
-      "verifiedOnSteam": false
+      "verifiedOnSteam": false,
+      "iconAsset": "drum_prophecy.webp"
+    },
+    {
+      "id": "drum_standard",
+      "nameZh": "常规手鼓",
+      "nameEn": "Drum",
+      "archetype": "unpitched_8key_percussion",
+      "keyCount": 8,
+      "baseOctave": 0,
+      "minMidiC": 0,
+      "maxMidiC": 0,
+      "supportsSustain": false,
+      "recommendedRoles": ["percussion"],
+      "synthTimbre": "drum_kit",
+      "verifiedOnSteam": false,
+      "iconAsset": "drum_standard.webp"
+    },
+    {
+      "id": "drum_fortune",
+      "nameZh": "幸运鼓",
+      "nameEn": "Fortune Drum",
+      "archetype": "unpitched_8key_percussion",
+      "keyCount": 8,
+      "baseOctave": 0,
+      "minMidiC": 0,
+      "maxMidiC": 0,
+      "supportsSustain": false,
+      "recommendedRoles": ["percussion"],
+      "synthTimbre": "drum_kit",
+      "verifiedOnSteam": false,
+      "iconAsset": "drum_fortune.webp"
+    },
+    {
+      "id": "cymbals",
+      "nameZh": "铜钹",
+      "nameEn": "Cymbals",
+      "archetype": "unpitched_8key_percussion",
+      "keyCount": 8,
+      "baseOctave": 0,
+      "minMidiC": 0,
+      "maxMidiC": 0,
+      "supportsSustain": false,
+      "recommendedRoles": ["percussion"],
+      "synthTimbre": "drum_kit",
+      "verifiedOnSteam": false,
+      "iconAsset": "cymbals.webp"
     }
   ]
 }

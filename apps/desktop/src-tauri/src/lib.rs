@@ -30,8 +30,8 @@ use skyduet_platform::scheduler::{
     build_action_timeline, run_timeline_blocking, PlaybackSnapshot, PlaybackState,
 };
 use skyduet_platform::storage::{
-    AppLogger, CustomRealmSpot, DrumInstrumentProfile, DrumProfileStore, ProjectStore,
-    RealmSpotStore, SavedProjectMeta,
+    AppLogger, CustomRealmSpot, DrumInstrumentProfile, DrumProfileStore, InstrumentIconStore,
+    ProjectStore, RealmSpotStore, SavedProjectMeta,
 };
 use skyduet_platform::transcriber::{
     install_runtime, is_supported_audio_ext, probe_status, run_transcribe_audio, AiInstallOptions,
@@ -43,7 +43,7 @@ use skyduet_platform::updater::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -77,6 +77,7 @@ pub struct SharedAppState {
     pub project_store: ProjectStore,
     pub drum_profile_store: DrumProfileStore,
     pub realm_spot_store: RealmSpotStore,
+    pub instrument_icon_store: InstrumentIconStore,
 }
 
 impl SharedAppState {
@@ -86,6 +87,7 @@ impl SharedAppState {
         let project_store = ProjectStore::new(&data_dir);
         let drum_profile_store = DrumProfileStore::new(&data_dir);
         let realm_spot_store = RealmSpotStore::new(&data_dir);
+        let instrument_icon_store = InstrumentIconStore::new(&data_dir);
 
         let settings_path = data_dir.join("settings.json");
         let settings = fs::read_to_string(&settings_path)
@@ -136,6 +138,7 @@ impl SharedAppState {
             project_store,
             drum_profile_store,
             realm_spot_store,
+            instrument_icon_store,
         }
     }
 
@@ -208,6 +211,74 @@ fn register_custom_instrument(
         .logger
         .info(&format!("Registered custom instrument: {}", inst_id));
     Ok(all)
+}
+
+fn decode_icon_base64(data_base64: &str) -> Result<Vec<u8>, String> {
+    let trimmed = data_base64.trim();
+    let payload = if trimmed.starts_with("data:") {
+        let Some(marker_idx) = trimmed.find(";base64,") else {
+            return Err("无效的 Data URL：缺少 ;base64, 标记".to_string());
+        };
+        &trimmed[marker_idx + 8..]
+    } else {
+        trimmed
+    };
+    let compact: String = payload
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(compact)
+        .map_err(|e| format!("图标 base64 解码失败: {}", e))
+}
+
+#[tauri::command]
+fn list_custom_instrument_icons(
+    state: State<'_, SharedAppState>,
+) -> Result<BTreeMap<String, String>, String> {
+    state.instrument_icon_store.list_icon_data_urls()
+}
+
+#[tauri::command]
+fn save_custom_instrument_icon(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+    instrument_id: String,
+    file_name: String,
+    data_base64: String,
+) -> Result<String, String> {
+    let ext = Path::new(&file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.trim().is_empty())
+        .ok_or_else(|| format!("图标文件名 '{}' 缺少有效扩展名", file_name))?;
+    let bytes = decode_icon_base64(&data_base64)?;
+    let data_url = state
+        .instrument_icon_store
+        .save_icon(&instrument_id, ext, &bytes)?;
+    state.logger.info(&format!(
+        "Saved custom instrument icon for '{}' ({}, {} bytes)",
+        instrument_id,
+        ext.to_ascii_lowercase(),
+        bytes.len()
+    ));
+    let _ = app.emit("skyduet://instrument-icons-updated", &instrument_id);
+    Ok(data_url)
+}
+
+#[tauri::command]
+fn delete_custom_instrument_icon(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+    instrument_id: String,
+) -> Result<(), String> {
+    state.instrument_icon_store.remove_icon(&instrument_id)?;
+    state.logger.info(&format!(
+        "Deleted custom instrument icon for '{}'",
+        instrument_id
+    ));
+    let _ = app.emit("skyduet://instrument-icons-updated", &instrument_id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -2192,6 +2263,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_instruments,
             register_custom_instrument,
+            list_custom_instrument_icons,
+            save_custom_instrument_icon,
+            delete_custom_instrument_icon,
             list_sampled_instruments,
             read_sample_wav_base64,
             get_settings,
@@ -2420,6 +2494,42 @@ mod tests {
         assert!(!draft.body_markdown.contains("tester"));
         assert!(!draft.body_markdown.contains("ghp_SecretToken"));
         assert!(PathBuf::from(&draft.saved_report_path).is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_decode_icon_base64_and_state_icon_store_roundtrip() {
+        let raw = b"\x89PNG\r\n\x1a\ntest-icon";
+        let bare = base64::engine::general_purpose::STANDARD.encode(raw);
+        let data_url = format!("data:image/png;base64,{}", bare);
+
+        assert_eq!(decode_icon_base64(&bare).unwrap(), raw);
+        assert_eq!(decode_icon_base64(&data_url).unwrap(), raw);
+        assert!(decode_icon_base64("data:image/png,not-base64").is_err());
+
+        let dir =
+            std::env::temp_dir().join(format!("skyduet_desktop_icon_test_{}", now_epoch_millis()));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+
+        let saved = state
+            .instrument_icon_store
+            .save_icon("piano_standard", "png", raw)
+            .unwrap();
+        assert_eq!(saved, data_url);
+        let listed = state.instrument_icon_store.list_icon_data_urls().unwrap();
+        assert_eq!(listed.get("piano_standard"), Some(&data_url));
+
+        state
+            .instrument_icon_store
+            .remove_icon("piano_standard")
+            .unwrap();
+        assert!(state
+            .instrument_icon_store
+            .list_icon_data_urls()
+            .unwrap()
+            .is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

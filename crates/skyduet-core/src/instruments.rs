@@ -46,8 +46,21 @@ impl InstrumentRegistry {
         self.by_id.insert(profile.id.clone(), profile);
     }
 
+    fn legacy_alias(id: &str) -> Option<&'static str> {
+        match id {
+            "piano_rhythm" => Some("guitar_rhythm"),
+            "harp_bass" => Some("harp_fledgling"),
+            "drum_large" => Some("drum_fortune"),
+            "synth_keyboard" => Some("piano_standard"),
+            "oboe" => Some("flute_transverse"),
+            _ => None,
+        }
+    }
+
     pub fn get(&self, id: &str) -> Option<&InstrumentProfile> {
-        self.by_id.get(id)
+        self.by_id
+            .get(id)
+            .or_else(|| Self::legacy_alias(id).and_then(|alias| self.by_id.get(alias)))
     }
 
     pub fn list(&self) -> Vec<&InstrumentProfile> {
