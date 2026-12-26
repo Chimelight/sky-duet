@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import builtins
 import io
 import json
 import math
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
 import wave
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 if str(PLUGIN_DIR) not in sys.path:
@@ -22,11 +26,15 @@ from transcribe import (  # noqa: E402
     MidiTrackSpec,
     NoteEvent,
     build_arg_parser,
+    configure_utf8_stdio,
+    decode_audio_to_wav,
     detect_drums_from_pcm,
     estimate_bpm_from_pcm,
     extract_drums_to_events,
     filter_sky_notes,
     run_self_check,
+    run_transcription_pipeline,
+    separate_stems_demucs,
     write_multitrack_midi,
 )
 
@@ -248,6 +256,375 @@ class TestMidiWriterAndCli(unittest.TestCase):
         ):
             self.assertIn(key, report)
         self.assertEqual(report["pythonVersion"], run_self_check()["pythonVersion"])
+
+
+class TestUtf8EncodingAndSubprocessResilience(unittest.TestCase):
+    """P1: Cross-platform UTF-8 stdio & subprocess decoding with invalid/0x8a byte sequences."""
+
+    def test_configure_utf8_stdio_handles_reconfigurable_and_mock_streams(self) -> None:
+        reconfig_calls = []
+
+        class FakeStdStream:
+            def reconfigure(self, **kwargs):
+                reconfig_calls.append(kwargs)
+
+        with mock.patch.object(sys, "stdout", FakeStdStream()), mock.patch.object(
+            sys, "stderr", io.StringIO()
+        ):
+            configure_utf8_stdio()
+
+        self.assertEqual(
+            reconfig_calls,
+            [{"encoding": "utf-8", "errors": "replace"}],
+        )
+
+    def test_p1_decode_audio_to_wav_handles_utf8_and_0x8a_bytes(self) -> None:
+        real_run = subprocess.run
+        captured_kwargs = {}
+        payload_script = (
+            "import sys; "
+            "sys.stderr.buffer.write("
+            "b'FFmpeg error: \\xe4\\xb8\\xad\\xe6\\x96\\x87\\x8a\\xff "
+            "\\xe8\\xa7\\xa3\\xe7\\xa0\\x81\\xe5\\xa4\\xb1\\xe8\\xb4\\xa5\\n'"
+            "); "
+            "sys.stderr.buffer.flush(); "
+            "sys.exit(1)"
+        )
+
+        def wrapped_run(cmd, *args, **kwargs):
+            captured_kwargs.update(kwargs)
+            return real_run([sys.executable, "-c", payload_script], *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            in_file = Path(tmp) / "测试音频_0x8a.mp3"
+            in_file.write_bytes(b"fake-mp3-data")
+            out_wav = Path(tmp) / "input_audio.wav"
+
+            with mock.patch.object(
+                transcribe, "resolve_ffmpeg_exe", return_value="fake-ffmpeg"
+            ), mock.patch.object(transcribe.subprocess, "run", side_effect=wrapped_run):
+                with self.assertRaises(RuntimeError) as ctx:
+                    decode_audio_to_wav(in_file, out_wav)
+
+        self.assertEqual(captured_kwargs.get("encoding"), "utf-8")
+        self.assertEqual(captured_kwargs.get("errors"), "replace")
+        self.assertEqual(captured_kwargs.get("env", {}).get("PYTHONUTF8"), "1")
+        self.assertEqual(captured_kwargs.get("env", {}).get("PYTHONIOENCODING"), "utf-8")
+
+        err_msg = str(ctx.exception)
+        self.assertIn("FFmpeg 音频解码失败", err_msg)
+        self.assertIn("中文", err_msg)
+        self.assertIn("解码失败", err_msg)
+        self.assertIn("\ufffd", err_msg)
+
+    def test_p1_separate_stems_demucs_streams_progress_and_errors_with_0x8a_bytes(self) -> None:
+        real_popen = subprocess.Popen
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            wav_path = tmp_root / "中文 路径" / "测试歌曲 晴天.wav"
+            wav_path.parent.mkdir(parents=True, exist_ok=True)
+            wav_path.write_bytes(b"RIFF0000WAVE")
+            out_root = tmp_root / "输出 分轨"
+
+            # 1) Success path: real child process emits Chinese UTF-8 + 0x8a + 0xff bytes & tqdm %
+            captured_success = {}
+            stem_dir = out_root / "htdemucs" / wav_path.stem
+            success_script = (
+                "import pathlib, sys\n"
+                f"d = pathlib.Path({str(stem_dir)!r})\n"
+                "d.mkdir(parents=True, exist_ok=True)\n"
+                "for s in ('vocals', 'other', 'bass', 'drums'):\n"
+                "    (d / f'{s}.wav').write_bytes(b'RIFF0000WAVE')\n"
+                "sys.stdout.buffer.write("
+                "b'Separating \\xe4\\xb8\\xad\\xe6\\x96\\x87\\x8a\\xff 25%\\n'"
+                "b' 50%|#####     | \\xe4\\xb8\\xad\\xe6\\x96\\x87\\x8a\\xff\\n'"
+                "b'100%|##########| \\xe5\\xae\\x8c\\xe6\\x88\\x90\\n'"
+                ")\n"
+                "sys.stdout.buffer.flush()\n"
+            )
+
+            def wrapped_popen_success(cmd, *args, **kwargs):
+                captured_success["cmd"] = cmd
+                captured_success["kwargs"] = dict(kwargs)
+                return real_popen([sys.executable, "-c", success_script], *args, **kwargs)
+
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with mock.patch.object(
+                transcribe, "resolve_torch_device", return_value="cpu"
+            ), mock.patch.object(
+                transcribe.subprocess, "Popen", side_effect=wrapped_popen_success
+            ), redirect_stdout(out_buf), redirect_stderr(err_buf):
+                stems = separate_stems_demucs(wav_path, out_root, device="cpu")
+
+            self.assertIn(str(wav_path), captured_success["cmd"])
+            self.assertEqual(captured_success["kwargs"].get("encoding"), "utf-8")
+            self.assertEqual(captured_success["kwargs"].get("errors"), "replace")
+            self.assertEqual(
+                captured_success["kwargs"].get("env", {}).get("PYTHONUTF8"), "1"
+            )
+            self.assertEqual(
+                captured_success["kwargs"].get("env", {}).get("PYTHONIOENCODING"), "utf-8"
+            )
+            self.assertEqual(set(stems.keys()), {"vocals", "other", "bass", "drums"})
+            for p in stems.values():
+                self.assertTrue(p.is_file())
+
+            progress_events = [
+                json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()
+            ]
+            self.assertGreaterEqual(len(progress_events), 3)
+            self.assertTrue(all(ev["stage"] == "separating" for ev in progress_events))
+            self.assertEqual(progress_events[-1]["progress"], 52)
+            self.assertIn("中文", err_buf.getvalue())
+            self.assertIn("\ufffd", err_buf.getvalue())
+
+            # 2) Failure path: real child process emits Chinese UTF-8 + 0x8a + 0xff error bytes
+            fail_script = (
+                "import sys\n"
+                "sys.stdout.buffer.write("
+                "b'Demucs \\xe4\\xb8\\xad\\xe6\\x96\\x87\\x8a\\xff OOM error\\n'"
+                ")\n"
+                "sys.stdout.buffer.flush()\n"
+                "sys.exit(2)\n"
+            )
+
+            def wrapped_popen_fail(cmd, *args, **kwargs):
+                return real_popen([sys.executable, "-c", fail_script], *args, **kwargs)
+
+            with mock.patch.object(
+                transcribe, "resolve_torch_device", return_value="cpu"
+            ), mock.patch.object(
+                transcribe.subprocess, "Popen", side_effect=wrapped_popen_fail
+            ), redirect_stderr(io.StringIO()):
+                with self.assertRaises(RuntimeError) as err_ctx:
+                    separate_stems_demucs(wav_path, out_root, device="cpu")
+
+            err_text = str(err_ctx.exception)
+            self.assertIn("exit=2", err_text)
+            self.assertIn("中文", err_text)
+            self.assertIn("OOM error", err_text)
+            self.assertIn("\ufffd", err_text)
+
+
+class TestChinesePathEndToEndPipeline(unittest.TestCase):
+    """P2: Full pipeline under Chinese directories/filenames with lightweight local stubs."""
+
+    def test_p2_multitrack_and_fast_pipeline_with_chinese_paths(self) -> None:
+        sr = 22050
+        samples = _synthesize_drum_pattern_pcm(sample_rate=sr, duration_sec=2.4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cn_root = Path(tmp) / "中文音频目录 测试"
+            in_wav = cn_root / "测试歌曲_晴天.wav"
+            out_mid = cn_root / "导出结果 晴天" / "测试歌曲_晴天.mid"
+            out_fast_mid = cn_root / "导出结果 晴天" / "测试歌曲_晴天_快速.mid"
+            cn_root.mkdir(parents=True, exist_ok=True)
+            _write_mono_wav(in_wav, samples, sr)
+
+            seen_demucs_inputs = []
+
+            def stub_demucs(wav_path: Path, output_root: Path, device: str):
+                seen_demucs_inputs.append(Path(wav_path).name)
+                stem_dir = Path(output_root) / "htdemucs" / Path(wav_path).stem
+                stem_dir.mkdir(parents=True, exist_ok=True)
+                stems = {}
+                for name in ("vocals", "other", "bass", "drums"):
+                    dst = stem_dir / f"{name}.wav"
+                    shutil.copyfile(wav_path, dst)
+                    stems[name] = dst
+                return stems
+
+            def stub_basic_pitch(wav_path: str | Path):
+                stem = Path(wav_path).stem
+                if stem == "vocals":
+                    return [
+                        NoteEvent(0.00, 0.02, 72, 90),  # 20ms ghost -> filtered
+                        NoteEvent(0.10, 0.50, 72, 96),
+                        NoteEvent(0.60, 1.10, 76, 92),
+                    ]
+                if stem == "bass":
+                    return [
+                        NoteEvent(0.10, 0.60, 40, 88),
+                        NoteEvent(0.70, 1.20, 45, 90),
+                    ]
+                return [
+                    NoteEvent(0.10, 0.55, 60, 84),
+                    NoteEvent(0.10, 0.55, 64, 82),
+                    NoteEvent(0.60, 1.15, 67, 86),
+                ]
+
+            stdout_buf = io.StringIO()
+            with mock.patch.object(
+                transcribe, "resolve_ffmpeg_exe", return_value=None
+            ), mock.patch.object(
+                transcribe, "separate_stems_demucs", side_effect=stub_demucs
+            ), mock.patch.object(
+                transcribe, "transcribe_stem_basic_pitch", side_effect=stub_basic_pitch
+            ), redirect_stdout(stdout_buf):
+                summary = run_transcription_pipeline(
+                    input_path=in_wav,
+                    output_path=out_mid,
+                    mode="multitrack",
+                    min_note_ms=65.0,
+                    min_vel=32,
+                    device="cpu",
+                )
+
+            # Verify ASCII staging filename was passed to Demucs while output MIDI kept Chinese path
+            self.assertEqual(seen_demucs_inputs, ["input_audio.wav"])
+            self.assertTrue(out_mid.is_file())
+            self.assertEqual(summary["midiPath"], str(out_mid))
+            self.assertEqual(summary["trackCount"], 4)
+            self.assertGreaterEqual(summary["filteredShortNotes"], 1)
+
+            raw_midi = out_mid.read_bytes()
+            self.assertEqual(raw_midi[:4], b"MThd")
+            header_len, fmt, n_tracks, _tpb = struct.unpack(">IHHH", raw_midi[4:14])
+            self.assertEqual(header_len, 6)
+            self.assertEqual(fmt, 1)
+            self.assertEqual(n_tracks, 4)
+            for track_label in (b"Vocals Melody", b"Accompaniment", b"Bass", b"Drums"):
+                self.assertIn(track_label, raw_midi)
+
+            events = [
+                json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()
+            ]
+            self.assertTrue(events)
+            self.assertEqual(events[-1]["stage"], "done")
+            self.assertEqual(events[-1]["progress"], 100)
+            self.assertEqual(events[-1]["midiPath"], str(out_mid))
+
+            # Also verify fast mode end-to-end with Chinese paths
+            fast_buf = io.StringIO()
+            with mock.patch.object(
+                transcribe, "resolve_ffmpeg_exe", return_value=None
+            ), mock.patch.object(
+                transcribe, "transcribe_stem_basic_pitch", side_effect=stub_basic_pitch
+            ), redirect_stdout(fast_buf):
+                fast_summary = run_transcription_pipeline(
+                    input_path=in_wav,
+                    output_path=out_fast_mid,
+                    mode="fast",
+                    min_note_ms=65.0,
+                    min_vel=32,
+                    device="cpu",
+                )
+
+            self.assertTrue(out_fast_mid.is_file())
+            self.assertEqual(fast_summary["trackCount"], 1)
+            self.assertEqual(out_fast_mid.read_bytes()[:4], b"MThd")
+
+
+class TestFastSelfCheck(unittest.TestCase):
+    """P3: Fast self-check mode (--self-check --fast) outputs standard JSON without importing torch."""
+
+    def test_p3_run_self_check_fast_skips_torch_and_onnxruntime_imports(self) -> None:
+        real_import = builtins.__import__
+        imported_heavy = []
+
+        def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+            root = name.split(".")[0]
+            if root in ("torch", "onnxruntime"):
+                imported_heavy.append(name)
+                raise AssertionError(f"Fast self-check must not import {name}")
+            return real_import(name, globals, locals, fromlist, level)
+
+        expected_modules = {
+            "onnxruntime",
+            "basic_pitch",
+            "demucs",
+            "mido",
+            "scipy",
+            "soundfile",
+            "imageio_ffmpeg",
+            "torch",
+        }
+
+        def fake_find_spec(mod_name: str):
+            return object() if mod_name in expected_modules else None
+
+        with mock.patch.object(
+            transcribe.importlib.util, "find_spec", side_effect=fake_find_spec
+        ), mock.patch.object(builtins, "__import__", side_effect=guarded_import):
+            report = run_self_check(fast=True)
+
+        self.assertEqual(imported_heavy, [])
+        self.assertTrue(report["ok"])
+        self.assertTrue(report["fast"])
+        self.assertTrue(report["onnxruntime"])
+        self.assertTrue(report["basicPitch"])
+        self.assertTrue(report["demucs"])
+        self.assertTrue(report["mido"])
+        self.assertTrue(report["scipy"])
+        self.assertTrue(report["soundfile"])
+        self.assertTrue(report["imageioFfmpeg"])
+        self.assertTrue(report["torch"])
+        self.assertTrue(report["ffmpegAvailable"])
+        self.assertFalse(report["gpuAvailable"])
+        self.assertIsNone(report["gpuBackend"])
+        self.assertIsInstance(report["pythonVersion"], str)
+
+    def test_p3_cli_self_check_fast_flag_and_json_output(self) -> None:
+        parser = build_arg_parser()
+        args = parser.parse_args(["--self-check", "--fast"])
+        self.assertTrue(args.self_check)
+        self.assertTrue(args.fast)
+
+        real_import = builtins.__import__
+
+        def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name.split(".")[0] in ("torch", "onnxruntime"):
+                raise AssertionError(f"CLI --self-check --fast must not import {name}")
+            return real_import(name, globals, locals, fromlist, level)
+
+        buf = io.StringIO()
+        with mock.patch.object(
+            transcribe.importlib.util, "find_spec", return_value=object()
+        ), mock.patch.object(
+            builtins, "__import__", side_effect=guarded_import
+        ), redirect_stdout(buf):
+            rc = transcribe.main(["--self-check", "--fast"])
+
+        self.assertEqual(rc, 0)
+        report = json.loads(buf.getvalue().strip())
+        for key in (
+            "ok",
+            "fast",
+            "pythonVersion",
+            "onnxruntime",
+            "basicPitch",
+            "demucs",
+            "mido",
+            "scipy",
+            "soundfile",
+            "imageioFfmpeg",
+            "torch",
+            "ffmpegAvailable",
+            "ffmpegPath",
+            "gpuAvailable",
+            "gpuBackend",
+        ):
+            self.assertIn(key, report)
+        self.assertTrue(report["fast"])
+        self.assertFalse(report["gpuAvailable"])
+
+        # Also verify real subprocess CLI execution returns valid UTF-8 JSON
+        script_path = PLUGIN_DIR / "transcribe.py"
+        proc = subprocess.run(
+            [sys.executable, str(script_path), "--self-check", "--fast"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        cli_report = json.loads(proc.stdout.strip())
+        self.assertTrue(cli_report["fast"])
+        self.assertFalse(cli_report["gpuAvailable"])
 
 
 if __name__ == "__main__":

@@ -31,6 +31,31 @@ SUPPORTED_AUDIO_EXTS = {".mp3", ".wav", ".flac", ".m4a", ".ogg"}
 DEFAULT_SAMPLE_RATE = 44100
 
 
+def configure_utf8_stdio() -> None:
+    """Force UTF-8 encoding with replacement error handling on stdout/stderr.
+
+    Safely skips mock or redirected streams that do not implement ``reconfigure``.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfig = getattr(stream, "reconfigure", None)
+        if callable(reconfig):
+            try:
+                reconfig(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _utf8_subprocess_env() -> Dict[str, str]:
+    """Return a copy of the process environment with UTF-8 enforced for Python children."""
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
+configure_utf8_stdio()
+
+
 @dataclass
 class NoteEvent:
     """Normalized MIDI note event in seconds."""
@@ -90,8 +115,8 @@ def resolve_ffmpeg_exe() -> Optional[str]:
     return shutil.which("ffmpeg")
 
 
-def run_self_check() -> Dict[str, Any]:
-    """Inspect runtime dependencies and GPU availability without mutating state."""
+def run_self_check(fast: bool = False) -> Dict[str, Any]:
+    """Inspect runtime dependencies and (unless fast=True) GPU availability without mutating state."""
     has_onnx = _has_module("onnxruntime")
     has_basic_pitch = _has_module("basic_pitch")
     has_demucs = _has_module("demucs")
@@ -99,40 +124,49 @@ def run_self_check() -> Dict[str, Any]:
     has_scipy = _has_module("scipy")
     has_soundfile = _has_module("soundfile")
     has_imageio_ffmpeg = _has_module("imageio_ffmpeg")
-    ffmpeg_path = resolve_ffmpeg_exe()
-    has_ffmpeg = ffmpeg_path is not None
+    has_torch = _has_module("torch")
+
+    if fast:
+        # Fast startup probe: use importlib.util.find_spec only; skip heavy imports.
+        ffmpeg_path = shutil.which("ffmpeg")
+        has_ffmpeg = has_imageio_ffmpeg or (ffmpeg_path is not None)
+    else:
+        ffmpeg_path = resolve_ffmpeg_exe()
+        has_ffmpeg = ffmpeg_path is not None
 
     gpu_available = False
     gpu_backend: Optional[str] = None
 
-    if _has_module("torch"):
-        try:
-            import torch  # type: ignore
+    if not fast:
+        if has_torch:
+            try:
+                import torch  # type: ignore
 
-            if torch.cuda.is_available():
-                gpu_available = True
-                gpu_backend = "cuda"
-        except Exception:
-            pass
-
-    if not gpu_available and has_onnx:
-        try:
-            import onnxruntime as ort  # type: ignore
-
-            providers = ort.get_available_providers()
-            for candidate in ("CUDAExecutionProvider", "DmlExecutionProvider"):
-                if candidate in providers:
+                if torch.cuda.is_available():
                     gpu_available = True
-                    gpu_backend = candidate
-                    break
-        except Exception:
-            pass
+                    gpu_backend = "cuda"
+            except Exception:
+                pass
+
+        if not gpu_available and has_onnx:
+            try:
+                import onnxruntime as ort  # type: ignore
+
+                providers = ort.get_available_providers()
+                for candidate in ("CUDAExecutionProvider", "DmlExecutionProvider"):
+                    if candidate in providers:
+                        gpu_available = True
+                        gpu_backend = candidate
+                        break
+            except Exception:
+                pass
 
     core_ready = (
         has_onnx and has_basic_pitch and has_mido and has_scipy and has_ffmpeg
     )
     return {
         "ok": core_ready,
+        "fast": bool(fast),
         "pythonVersion": sys.version.split()[0],
         "onnxruntime": has_onnx,
         "basicPitch": has_basic_pitch,
@@ -141,6 +175,7 @@ def run_self_check() -> Dict[str, Any]:
         "scipy": has_scipy,
         "soundfile": has_soundfile,
         "imageioFfmpeg": has_imageio_ffmpeg,
+        "torch": has_torch,
         "ffmpegAvailable": has_ffmpeg,
         "ffmpegPath": ffmpeg_path,
         "gpuAvailable": gpu_available,
@@ -184,6 +219,9 @@ def decode_audio_to_wav(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_utf8_subprocess_env(),
             check=False,
         )
         if proc.returncode != 0:
@@ -950,9 +988,12 @@ def resolve_torch_device(requested: str) -> str:
 
 
 def separate_stems_demucs(
-    wav_path: Path, output_root: Path, device: str
+    wav_path: str | Path, output_root: str | Path, device: str
 ) -> Dict[str, Path]:
     """Run Demucs htdemucs 4-stem separation and stream progress updates."""
+    wav_file = Path(wav_path)
+    out_root = Path(output_root)
+    out_root.mkdir(parents=True, exist_ok=True)
     torch_device = resolve_torch_device(device)
     cmd = [
         sys.executable,
@@ -961,16 +1002,19 @@ def separate_stems_demucs(
         "-n",
         "htdemucs",
         "-o",
-        str(output_root),
+        str(out_root),
         "-d",
         torch_device,
-        str(wav_path),
+        str(wav_file),
     ]
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=_utf8_subprocess_env(),
         bufsize=1,
     )
 
@@ -979,32 +1023,35 @@ def separate_stems_demucs(
     tail_lines: List[str] = []
 
     assert proc.stdout is not None
-    for raw_line in proc.stdout:
-        line = raw_line.strip()
-        if line:
-            sys.stderr.write(line + "\n")
-            sys.stderr.flush()
-            tail_lines.append(line)
-            if len(tail_lines) > 20:
-                tail_lines.pop(0)
-            m = pct_re.search(line)
-            if m:
-                pct = max(0, min(100, int(m.group(1))))
-                mapped = 16 + int(round(pct * 0.36))  # 16% -> 52%
-                if mapped > last_reported:
-                    last_reported = mapped
-                    emit_progress(
-                        "separating",
-                        mapped,
-                        f"AI 正在四轨分离音频（Demucs {pct}%，设备: {torch_device.upper()}）...",
-                    )
+    try:
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if line:
+                sys.stderr.write(line + "\n")
+                sys.stderr.flush()
+                tail_lines.append(line)
+                if len(tail_lines) > 20:
+                    tail_lines.pop(0)
+                m = pct_re.search(line)
+                if m:
+                    pct = max(0, min(100, int(m.group(1))))
+                    mapped = 16 + int(round(pct * 0.36))  # 16% -> 52%
+                    if mapped > last_reported:
+                        last_reported = mapped
+                        emit_progress(
+                            "separating",
+                            mapped,
+                            f"AI 正在四轨分离音频（Demucs {pct}%，设备: {torch_device.upper()}）...",
+                        )
+    finally:
+        proc.stdout.close()
 
     ret = proc.wait()
     if ret != 0:
         err_tail = " | ".join(tail_lines[-4:])
         raise RuntimeError(f"Demucs 分轨失败 (exit={ret}): {err_tail}")
 
-    stem_dir = output_root / "htdemucs" / wav_path.stem
+    stem_dir = out_root / "htdemucs" / wav_file.stem
     stems: Dict[str, Path] = {}
     for stem_name in ("vocals", "other", "bass", "drums"):
         candidate = stem_dir / f"{stem_name}.wav"
@@ -1033,7 +1080,9 @@ def run_transcription_pipeline(
 
     with tempfile.TemporaryDirectory(prefix="skyduet_ai_") as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
-        decoded_wav = tmp_dir / "source_44k.wav"
+        # Always use an ASCII staging filename so external tools (e.g. Demucs on Windows)
+        # never choke on non-ASCII source stems while final MIDI writes to out_path as-is.
+        decoded_wav = tmp_dir / "input_audio.wav"
 
         emit_progress("decoding", 6, f"正在解码音频并标准化至 44.1kHz WAV: {in_path.name}")
         decode_audio_to_wav(in_path, decoded_wav, sample_rate=DEFAULT_SAMPLE_RATE, channels=2)
@@ -1222,15 +1271,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Check Python AI dependencies and GPU availability, output JSON and exit",
     )
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help="Fast self-check mode (use with --self-check): skip heavy torch/onnxruntime GPU imports",
+    )
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    configure_utf8_stdio()
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
     if args.self_check:
-        report = run_self_check()
+        report = run_self_check(fast=bool(args.fast))
         sys.stdout.write(json.dumps(report, ensure_ascii=False) + "\n")
         sys.stdout.flush()
         return 0
