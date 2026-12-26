@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub theme: ThemeMode,
+    #[serde(default)]
+    pub locale: LocaleMode,
     pub overlay_opacity: f32,
     pub keybind_preset_name: String,
     pub keys_15: [String; 15],
@@ -21,6 +23,17 @@ pub enum ThemeMode {
     System,
     Light,
     Dark,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum LocaleMode {
+    #[default]
+    #[serde(rename = "system")]
+    System,
+    #[serde(rename = "zh-CN")]
+    ZhCn,
+    #[serde(rename = "en-US")]
+    EnUs,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -66,6 +79,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::System,
+            locale: LocaleMode::System,
             overlay_opacity: 0.84,
             keybind_preset_name: "standard_right_hand".to_string(),
             keys_15: preset_standard_right_hand(),
@@ -122,4 +136,59 @@ pub fn preset_number_row_hybrid() -> [String; 15] {
 
 pub fn preset_8key_default() -> [String; 8] {
     ["Y", "U", "I", "O", "H", "J", "K", "L"].map(String::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_app_settings_locale_backward_compat_and_serde() {
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.locale, LocaleMode::System);
+
+        // Simulate a legacy settings.json that does not contain the `locale` field
+        let mut legacy_val = serde_json::to_value(&defaults).expect("serialize defaults");
+        legacy_val
+            .as_object_mut()
+            .expect("settings JSON object")
+            .remove("locale");
+        let legacy_json = serde_json::to_string(&legacy_val).expect("stringify legacy json");
+
+        let parsed_legacy: AppSettings =
+            serde_json::from_str(&legacy_json).expect("deserialize legacy settings without locale");
+        assert_eq!(parsed_legacy.locale, LocaleMode::System);
+
+        // Verify exact serde wire representations for all LocaleMode variants
+        assert_eq!(
+            serde_json::to_string(&LocaleMode::System).unwrap(),
+            "\"system\""
+        );
+        assert_eq!(
+            serde_json::to_string(&LocaleMode::ZhCn).unwrap(),
+            "\"zh-CN\""
+        );
+        assert_eq!(
+            serde_json::to_string(&LocaleMode::EnUs).unwrap(),
+            "\"en-US\""
+        );
+
+        let zh_settings = AppSettings {
+            locale: LocaleMode::ZhCn,
+            ..Default::default()
+        };
+        let zh_json = serde_json::to_string(&zh_settings).unwrap();
+        assert!(zh_json.contains("\"locale\":\"zh-CN\""));
+        let zh_roundtrip: AppSettings = serde_json::from_str(&zh_json).unwrap();
+        assert_eq!(zh_roundtrip.locale, LocaleMode::ZhCn);
+
+        let en_settings = AppSettings {
+            locale: LocaleMode::EnUs,
+            ..Default::default()
+        };
+        let en_json = serde_json::to_string(&en_settings).unwrap();
+        assert!(en_json.contains("\"locale\":\"en-US\""));
+        let en_roundtrip: AppSettings = serde_json::from_str(&en_json).unwrap();
+        assert_eq!(en_roundtrip.locale, LocaleMode::EnUs);
+    }
 }

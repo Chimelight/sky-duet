@@ -1,4 +1,5 @@
 pub mod config;
+pub mod diagnostics;
 pub mod driver;
 pub mod sampler;
 pub mod scheduler;

@@ -191,8 +191,27 @@ impl ProjectStore {
         self.projects_dir.join("index.json")
     }
 
-    fn project_file_path(&self, safe_id: &str) -> PathBuf {
+    fn raw_project_file_path(&self, safe_id: &str) -> PathBuf {
         self.projects_dir.join(format!("{}.skyduet", safe_id))
+    }
+
+    /// Returns the canonical absolute path of `projects/<id>.skyduet` if the ID is valid and the file exists.
+    pub fn project_file_path(&self, project_id: &str) -> Option<PathBuf> {
+        let _guard = self.lock.lock().ok()?;
+        let safe_id = sanitize_id(project_id).ok()?;
+        let path = self.raw_project_file_path(&safe_id);
+        if !path.is_file() {
+            return None;
+        }
+        let canonical = fs::canonicalize(&path).unwrap_or(path);
+        #[cfg(target_os = "windows")]
+        {
+            let s = canonical.to_string_lossy();
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                return Some(PathBuf::from(stripped));
+            }
+        }
+        Some(canonical)
     }
 
     fn read_index_unlocked(&self) -> ProjectIndexFile {
@@ -239,7 +258,7 @@ impl ProjectStore {
         };
 
         let proj_json = serde_json::to_string_pretty(project)?;
-        fs::write(self.project_file_path(&safe_id), proj_json)?;
+        fs::write(self.raw_project_file_path(&safe_id), proj_json)?;
 
         let mut index = self.read_index_unlocked();
         let existing_favorite = index
@@ -280,7 +299,7 @@ impl ProjectStore {
         let mut index = self.read_index_unlocked();
         index
             .projects
-            .retain(|m| self.project_file_path(&m.id).exists());
+            .retain(|m| self.raw_project_file_path(&m.id).exists());
         Self::sort_metas(&mut index.projects);
         Ok(index.projects)
     }
@@ -291,7 +310,7 @@ impl ProjectStore {
             .lock()
             .map_err(|e| PlatformError::Storage(e.to_string()))?;
         let safe_id = sanitize_id(project_id)?;
-        let path = self.project_file_path(&safe_id);
+        let path = self.raw_project_file_path(&safe_id);
         let raw = fs::read_to_string(&path).map_err(|e| {
             PlatformError::Storage(format!("failed to read project '{}': {}", safe_id, e))
         })?;
@@ -305,7 +324,7 @@ impl ProjectStore {
             .lock()
             .map_err(|e| PlatformError::Storage(e.to_string()))?;
         let safe_id = sanitize_id(project_id)?;
-        let path = self.project_file_path(&safe_id);
+        let path = self.raw_project_file_path(&safe_id);
         if path.exists() {
             fs::remove_file(path)?;
         }
@@ -616,6 +635,38 @@ mod tests {
         let after_del = store.delete_project("song_a").unwrap();
         assert_eq!(after_del.len(), 1);
         assert_eq!(after_del[0].id, "song_b");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_project_store_project_file_path_validation_and_lookup() {
+        let dir = unique_tmp_dir("project_path");
+        let store = ProjectStore::new(&dir);
+
+        assert!(store.project_file_path("nonexistent").is_none());
+        assert!(store.project_file_path("").is_none());
+        assert!(store.project_file_path("///...!!!").is_none());
+
+        let p1 = make_sample_project("Path Test Song");
+        store.save_project(Some("path_song_1"), &p1, "C").unwrap();
+
+        let resolved = store
+            .project_file_path("path_song_1")
+            .expect("saved project file path should resolve");
+        assert!(resolved.is_absolute());
+        assert!(resolved.is_file());
+        assert_eq!(
+            resolved.file_name().and_then(|n| n.to_str()),
+            Some("path_song_1.skyduet")
+        );
+
+        // Same ID sanitization rule as load_project
+        let sanitized_lookup = store.project_file_path("../path_song_1");
+        assert_eq!(sanitized_lookup, Some(resolved));
+
+        store.delete_project("path_song_1").unwrap();
+        assert!(store.project_file_path("path_song_1").is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
