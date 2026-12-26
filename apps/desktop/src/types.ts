@@ -10,6 +10,8 @@ export type AccidentalPolicy = "nearest_diatonic" | "skip" | "highlight_only";
 export type DrumSimplifyLevel = "full" | "medium" | "backbone";
 export type MelodyToDrumStrategy = "pitch_buckets" | "beat_accent";
 export type ThemeMode = "system" | "light" | "dark";
+export type LocaleMode = "system" | "zh-CN" | "en-US";
+export type QuietnessLevel = "high" | "medium_high" | "medium" | "low";
 export type KeyAdaptMode = "local_harmonious" | "original_key_match";
 export type PlaybackState = "idle" | "calibrating" | "armed" | "playing" | "paused";
 export type HotkeyAction =
@@ -104,16 +106,37 @@ export const DEFAULT_GM_DRUM_MAP: Record<number, number> = {
   50: 7,
 };
 
+const ROLE_ENGLISH_MATCHERS: Array<{ role: (typeof DRUM_ROLE_PRESETS)[number]; keywords: string[] }> = [
+  { role: "底鼓", keywords: ["kick", "bass drum", "bd"] },
+  { role: "军鼓", keywords: ["snare", "sd"] },
+  { role: "鼓边", keywords: ["rim", "sidestick", "clap"] },
+  { role: "低通鼓", keywords: ["low tom", "floor tom"] },
+  { role: "闭镲", keywords: ["closed hat", "closed hi-hat", "hi-hat", "chh"] },
+  { role: "开镲", keywords: ["open hat", "open hi-hat", "crash", "cymbal", "ohh"] },
+  { role: "中通鼓", keywords: ["mid tom", "middle tom"] },
+  { role: "高通鼓", keywords: ["high tom", "hi tom"] },
+];
+
 export function deriveGmDrumMapFromPadLabels(
   padLabels: readonly string[]
 ): Record<number, number> {
   const roleToPad = new Map<string, number>();
   padLabels.forEach((rawLabel, idx) => {
     const label = rawLabel.trim();
+    const lower = label.toLowerCase();
     for (const role of DRUM_ROLE_PRESETS) {
       if ((label === role || label.includes(role)) && !roleToPad.has(role)) {
         roleToPad.set(role, idx);
-        break;
+        return;
+      }
+    }
+    for (const { role, keywords } of ROLE_ENGLISH_MATCHERS) {
+      if (
+        !roleToPad.has(role) &&
+        keywords.some((kw) => lower === kw || lower.includes(kw))
+      ) {
+        roleToPad.set(role, idx);
+        return;
       }
     }
   });
@@ -293,6 +316,7 @@ export interface InstrumentProfile {
 
 export interface AppSettings {
   theme: ThemeMode;
+  locale: LocaleMode;
   overlayOpacity: number;
   keybindPresetName: string;
   keys15: string[];
@@ -363,25 +387,123 @@ export interface PlaybackSnapshot {
 export interface RealmSpot {
   keyIndex: number;
   keyName: string;
-  location: string;
-  quietness: "高" | "中高" | "中" | "低";
-  tip: string;
+  locationZh: string;
+  locationEn: string;
+  quietness: QuietnessLevel;
+  tipZh: string;
+  tipEn: string;
   isCustom?: boolean;
 }
 
 export const DEFAULT_REALM_SPOTS: RealmSpot[] = [
-  { keyIndex: 0, keyName: "C", location: "遇境 / 云巢基础区 / 晨岛初始区", quietness: "高", tip: "无 BGM 默认调性，最适合留影录制与采音" },
-  { keyIndex: 1, keyName: "Db", location: "云野八人门隐藏房间", quietness: "中", tip: "需开门进入，实机核验 BGM 稳定后起弹" },
-  { keyIndex: 2, keyName: "D", location: "云巢特定入口过渡区", quietness: "中", tip: "进图等待环境音稳定" },
-  { keyIndex: 3, keyName: "Eb", location: "雨林二图 / 林间空地", quietness: "中", tip: "注意避开雨声较重区域" },
-  { keyIndex: 4, keyName: "E", location: "官方乐谱锁调推荐（伊甸过渡法偏繁琐）", quietness: "低", tip: "建议优先用官方乐谱或就地和谐模式" },
-  { keyIndex: 5, keyName: "F", location: "晨岛神庙内小房间 / 云野终点神庙", quietness: "高", tip: "晨岛神庙内非常安静，推荐 F 大调首选" },
-  { keyIndex: 6, keyName: "Gb", location: "官方乐谱锁调推荐", quietness: "低", tip: "地图触发繁琐，建议官方乐谱锁调" },
-  { keyIndex: 7, keyName: "G", location: "雨林大厅进入一图（等 BGM 播完稳定）", quietness: "中", tip: "先按 F7 确认基频已切至 G" },
-  { keyIndex: 8, keyName: "Ab", location: "霞谷终点竞技场", quietness: "中", tip: "找角落避开大厅路人" },
-  { keyIndex: 9, keyName: "A", location: "霞谷冰道走廊", quietness: "中", tip: "等待走廊 BGM 触发" },
-  { keyIndex: 10, keyName: "Bb", location: "雨林终点粉花林 / 墓土终点蓝色大殿", quietness: "中高", tip: "墓土蓝殿宽阔安静，适合留影" },
-  { keyIndex: 11, keyName: "B", location: "无稳定常驻点（建议官方乐谱锁调）", quietness: "低", tip: "推荐切就地和谐模式直接演奏" },
+  {
+    keyIndex: 0,
+    keyName: "C",
+    locationZh: "遇境 / 云巢基础区 / 晨岛初始区",
+    locationEn: "Home / Aviary Village Base / Isle of Dawn Start",
+    quietness: "high",
+    tipZh: "无 BGM 默认调性，最适合留影录制与采音",
+    tipEn: "Default key with no BGM; ideal for Shared Memory recording and auto-sampling.",
+  },
+  {
+    keyIndex: 1,
+    keyName: "Db",
+    locationZh: "云野八人门隐藏房间",
+    locationEn: "Daylight Prairie — 8-Player Puzzle Room",
+    quietness: "medium",
+    tipZh: "需开门进入，实机核验 BGM 稳定后起弹",
+    tipEn: "Requires opening the 8-player door; confirm BGM settles before playing.",
+  },
+  {
+    keyIndex: 2,
+    keyName: "D",
+    locationZh: "云巢特定入口过渡区",
+    locationEn: "Aviary Village — Portal Transition Area",
+    quietness: "medium",
+    tipZh: "进图等待环境音稳定",
+    tipEn: "Wait for ambient music to stabilize after entering.",
+  },
+  {
+    keyIndex: 3,
+    keyName: "Eb",
+    locationZh: "雨林二图 / 林间空地",
+    locationEn: "Hidden Forest — Brook / Forest Clearing",
+    quietness: "medium",
+    tipZh: "注意避开雨声较重区域",
+    tipEn: "Pick a sheltered spot away from heavy rain noise.",
+  },
+  {
+    keyIndex: 4,
+    keyName: "E",
+    locationZh: "官方乐谱锁调推荐（伊甸过渡法偏繁琐）",
+    locationEn: "In-game Music Sheet key lock recommended (Eden transition is cumbersome)",
+    quietness: "low",
+    tipZh: "建议优先用官方乐谱或就地和谐模式",
+    tipEn: "Prefer an in-game Music Sheet or Local Harmonious mode.",
+  },
+  {
+    keyIndex: 5,
+    keyName: "F",
+    locationZh: "晨岛神庙内小房间 / 云野终点神庙",
+    locationEn: "Isle of Dawn Temple Side Room / Prairie Temple",
+    quietness: "high",
+    tipZh: "晨岛神庙内非常安静，推荐 F 大调首选",
+    tipEn: "Isle Temple interior is very quiet; top choice for F major.",
+  },
+  {
+    keyIndex: 6,
+    keyName: "Gb",
+    locationZh: "官方乐谱锁调推荐",
+    locationEn: "In-game Music Sheet key lock recommended",
+    quietness: "low",
+    tipZh: "地图触发繁琐，建议官方乐谱锁调",
+    tipEn: "Realm trigger is complex; use an in-game Music Sheet to lock the key.",
+  },
+  {
+    keyIndex: 7,
+    keyName: "G",
+    locationZh: "雨林大厅进入一图（等 BGM 播完稳定）",
+    locationEn: "Hidden Forest — Entering Area 1 from Social Space (wait for BGM)",
+    quietness: "medium",
+    tipZh: "先按 F7 确认基频已切至 G",
+    tipEn: "Press F7 first to confirm pitch calibration reads G.",
+  },
+  {
+    keyIndex: 8,
+    keyName: "Ab",
+    locationZh: "霞谷终点竞技场",
+    locationEn: "Valley of Triumph — Coliseum",
+    quietness: "medium",
+    tipZh: "找角落避开大厅路人",
+    tipEn: "Find a quiet corner away from other players.",
+  },
+  {
+    keyIndex: 9,
+    keyName: "A",
+    locationZh: "霞谷冰道走廊",
+    locationEn: "Valley of Triumph — Ice Slide Corridor",
+    quietness: "medium",
+    tipZh: "等待走廊 BGM 触发",
+    tipEn: "Wait for the corridor BGM to trigger.",
+  },
+  {
+    keyIndex: 10,
+    keyName: "Bb",
+    locationZh: "雨林终点粉花林 / 墓土终点蓝色大殿",
+    locationEn: "Hidden Forest End / Golden Wasteland Temple",
+    quietness: "medium_high",
+    tipZh: "墓土蓝殿宽阔安静，适合留影",
+    tipEn: "Wasteland Temple is spacious and quiet; great for Shared Memories.",
+  },
+  {
+    keyIndex: 11,
+    keyName: "B",
+    locationZh: "无稳定常驻点（建议官方乐谱锁调）",
+    locationEn: "No stable realm spot (use in-game Music Sheet)",
+    quietness: "low",
+    tipZh: "推荐切就地和谐模式直接演奏",
+    tipEn: "Switch to Local Harmonious mode to play directly.",
+  },
 ];
 
 export function formatTimeMs(ms: number): string {
@@ -437,4 +559,30 @@ export interface AiProgressEvent {
   message: string;
   done: boolean;
   error?: string | null;
+}
+
+export interface GithubTokenStatus {
+  configured: boolean;
+  maskedPreview: string | null;
+}
+
+export interface DiagnosticIssueInput {
+  title: string;
+  category: "bug" | "enhancement";
+  module: string;
+  description: string;
+}
+
+export interface DiagnosticDraft {
+  title: string;
+  bodyMarkdown: string;
+  labels: string[];
+  githubNewIssueUrl: string;
+  savedReportPath: string;
+  redactedLogLines: number;
+}
+
+export interface SubmittedIssueResult {
+  number: number;
+  htmlUrl: string;
 }

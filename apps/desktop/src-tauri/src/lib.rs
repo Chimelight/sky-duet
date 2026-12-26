@@ -16,6 +16,12 @@ use skyduet_core::splitter::{
     duplicate_track, merge_tracks, solo_mixdown, split_single_track_piano,
 };
 use skyduet_platform::config::AppSettings;
+use skyduet_platform::diagnostics::{
+    build_diagnostic_markdown, get_github_token_status as load_github_token_status,
+    load_github_token, save_github_token, submit_github_issue, DiagnosticContext, DiagnosticDraft,
+    DiagnosticIssueInput, GithubTokenStatus, SubmittedIssueResult, DEFAULT_GITHUB_OWNER,
+    DEFAULT_GITHUB_REPO,
+};
 use skyduet_platform::driver::{
     create_default_audio_source, create_default_key_driver, AudioDeviceInfo, SafeKeyGuard,
 };
@@ -472,6 +478,215 @@ fn export_active_project_json(state: State<'_, SharedAppState>) -> Result<String
         .project_store
         .export_project_json(project)
         .map_err(|e| e.to_string())
+}
+
+fn parse_and_validate_skyduet_json(raw: &str) -> Result<SkyDuetProject, String> {
+    let project = serde_json::from_str::<SkyDuetProject>(raw).map_err(|e| {
+        format!(
+            "外部编辑的 .skyduet JSON 解析失败（当前内存工程已保留未受破坏）: {}",
+            e
+        )
+    })?;
+    if project.schema_version.trim().is_empty() {
+        return Err(
+            "外部编辑的 .skyduet 缺少有效的 schemaVersion 字段（当前内存工程已保留未受破坏）"
+                .to_string(),
+        );
+    }
+    if project.tracks.is_empty() {
+        return Err(
+            "外部编辑的 .skyduet 未包含任何轨道 tracks（当前内存工程已保留未受破坏）".to_string(),
+        );
+    }
+    Ok(project)
+}
+
+fn load_validated_active_project_from_disk(
+    state: &SharedAppState,
+) -> Result<(String, PathBuf, SkyDuetProject), String> {
+    let project_id = state
+        .active_project_id
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone()
+        .ok_or_else(|| "当前没有已保存的活跃工程，请先导入或打开工程".to_string())?;
+    let disk_path = state
+        .project_store
+        .project_file_path(&project_id)
+        .ok_or_else(|| {
+            format!(
+                "磁盘上未找到当前工程对应的 .skyduet 文件 (id={})",
+                project_id
+            )
+        })?;
+    let raw = fs::read_to_string(&disk_path).map_err(|e| {
+        format!(
+            "读取磁盘 .skyduet 文件失败（当前内存工程已保留未受破坏）: {}",
+            e
+        )
+    })?;
+    let project = parse_and_validate_skyduet_json(&raw)?;
+    Ok((project_id, disk_path, project))
+}
+
+#[tauri::command]
+fn get_active_project_path(state: State<'_, SharedAppState>) -> Result<Option<String>, String> {
+    let active_id = state
+        .active_project_id
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone();
+    let Some(project_id) = active_id else {
+        return Ok(None);
+    };
+    Ok(state
+        .project_store
+        .project_file_path(&project_id)
+        .map(|p| p.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+fn reload_active_project_from_disk(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+) -> Result<ProjectAnalysisResponse, String> {
+    let (project_id, disk_path, project) = load_validated_active_project_from_disk(&state)?;
+    state.logger.info(&format!(
+        "Reloaded active project '{}' from disk ({})",
+        project_id,
+        disk_path.display()
+    ));
+    analyze_and_store(&app, project, Some(project_id), &state)
+}
+
+fn build_diagnostic_draft_for_state(
+    input: &DiagnosticIssueInput,
+    state: &SharedAppState,
+) -> Result<DiagnosticDraft, String> {
+    let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
+    let mut ai_status = probe_status(&state.data_dir);
+    ai_status.installing = state.ai_installing.load(Ordering::SeqCst);
+    ai_status.busy = state.ai_busy.load(Ordering::SeqCst);
+    let recent_logs = state.logger.read_recent_lines(150);
+
+    let ctx = DiagnosticContext {
+        data_dir: &state.data_dir,
+        app_version: env!("CARGO_PKG_VERSION"),
+        settings: &settings,
+        ai_status: &ai_status,
+        recent_logs: &recent_logs,
+    };
+    build_diagnostic_markdown(input, &ctx).map_err(|e| e.to_string())
+}
+
+fn validate_external_github_url(url: &str) -> Result<&str, String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://github.com/") {
+        return Err("出于安全限制，仅允许打开 https://github.com/ 开头的链接".to_string());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '"' | '\'' | '`' | '|' | ';' | '<' | '>' | '^' | '\\')
+    }) {
+        return Err("外部链接包含非法或不受支持的字符".to_string());
+    }
+    Ok(trimmed)
+}
+
+#[tauri::command]
+fn get_github_token_status(state: State<'_, SharedAppState>) -> Result<GithubTokenStatus, String> {
+    Ok(load_github_token_status(&state.data_dir))
+}
+
+#[tauri::command]
+fn save_github_token_cmd(
+    token: String,
+    state: State<'_, SharedAppState>,
+) -> Result<GithubTokenStatus, String> {
+    let status = save_github_token(&state.data_dir, &token).map_err(|e| e.to_string())?;
+    state.logger.info(&format!(
+        "Updated GitHub token configuration (configured={})",
+        status.configured
+    ));
+    Ok(status)
+}
+
+#[tauri::command]
+fn prepare_diagnostic_issue_draft(
+    input: DiagnosticIssueInput,
+    state: State<'_, SharedAppState>,
+) -> Result<DiagnosticDraft, String> {
+    let draft = build_diagnostic_draft_for_state(&input, &state)?;
+    state.logger.info(&format!(
+        "Prepared redacted diagnostic report ({} log lines, saved={})",
+        draft.redacted_log_lines, draft.saved_report_path
+    ));
+    Ok(draft)
+}
+
+#[tauri::command]
+async fn submit_diagnostic_issue(
+    input: DiagnosticIssueInput,
+    state: State<'_, SharedAppState>,
+) -> Result<SubmittedIssueResult, String> {
+    if input.title.trim().is_empty() {
+        return Err("请填写反馈标题后再提交".to_string());
+    }
+    let token = load_github_token(&state.data_dir).ok_or_else(|| {
+        "尚未配置 GitHub Token，请先保存 Token 或使用浏览器预填链接提交".to_string()
+    })?;
+    let draft = build_diagnostic_draft_for_state(&input, &state)?;
+    let draft_for_submit = draft.clone();
+
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        submit_github_issue(
+            &token,
+            DEFAULT_GITHUB_OWNER,
+            DEFAULT_GITHUB_REPO,
+            &draft_for_submit,
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("提交任务执行异常: {}", e))??;
+
+    state.logger.info(&format!(
+        "Submitted diagnostic GitHub issue #{} ({})",
+        result.number, result.html_url
+    ));
+    Ok(result)
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let validated = validate_external_github_url(&url)?;
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("start")
+            .raw_arg("\"\"")
+            .raw_arg(format!("\"{}\"", validated))
+            .spawn()
+            .map_err(|e| format!("无法打开外部链接: {}", e))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(validated)
+            .spawn()
+            .map_err(|e| format!("无法打开外部链接: {}", e))?;
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(validated)
+            .spawn()
+            .map_err(|e| format!("无法打开外部链接: {}", e))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1779,6 +1994,13 @@ pub fn run() {
             delete_saved_project,
             toggle_project_favorite,
             export_active_project_json,
+            get_active_project_path,
+            reload_active_project_from_disk,
+            get_github_token_status,
+            save_github_token_cmd,
+            prepare_diagnostic_issue_draft,
+            submit_diagnostic_issue,
+            open_external_url,
             get_drum_profiles,
             save_drum_profile,
             get_custom_realm_spots,
@@ -1846,5 +2068,131 @@ mod tests {
             sanitize_cache_filename("光遇合奏曲.flac"),
             "光遇合奏曲.flac"
         );
+    }
+
+    #[test]
+    fn test_validate_external_github_url_allowlist_and_injection_guard() {
+        assert!(validate_external_github_url(
+            "https://github.com/Chimelight/sky-duet/issues/new?title=Bug&labels=bug&body=hello%20world"
+        )
+        .is_ok());
+        assert!(validate_external_github_url("http://github.com/Chimelight/sky-duet").is_err());
+        assert!(validate_external_github_url("https://github.com.evil.com/phish").is_err());
+        assert!(validate_external_github_url("https://example.com/foo").is_err());
+        assert!(validate_external_github_url("https://github.com/a/b\" && calc.exe").is_err());
+        assert!(validate_external_github_url("https://github.com/a/b\ncalc").is_err());
+    }
+
+    #[test]
+    fn test_reload_active_project_from_disk_preserves_memory_on_corrupted_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_reload_test_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+
+        let demo_bytes = build_demo_midi_bytes();
+        let original = MidiImporter
+            .import_bytes("Original Safe Song", &demo_bytes)
+            .unwrap();
+        let meta = state
+            .project_store
+            .save_project(Some("reload_case"), &original, "F")
+            .unwrap();
+        *state.active_project_id.lock().unwrap() = Some(meta.id.clone());
+        *state.active_project.lock().unwrap() = Some(original.clone());
+
+        let disk_path = state
+            .project_store
+            .project_file_path(&meta.id)
+            .expect("disk path must exist");
+
+        // 1. Corrupt JSON externally -> reload must error AND leave active_project untouched
+        fs::write(&disk_path, "{ broken json !!!").unwrap();
+        let err = load_validated_active_project_from_disk(&state).unwrap_err();
+        assert!(err.contains("JSON"));
+        assert_eq!(
+            state
+                .active_project
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .meta
+                .title,
+            "Original Safe Song"
+        );
+
+        // 2. Valid JSON but empty tracks -> must reject and preserve memory
+        let mut empty_tracks = original.clone();
+        empty_tracks.tracks.clear();
+        fs::write(
+            &disk_path,
+            serde_json::to_string_pretty(&empty_tracks).unwrap(),
+        )
+        .unwrap();
+        let err = load_validated_active_project_from_disk(&state).unwrap_err();
+        assert!(err.contains("tracks"));
+        assert_eq!(
+            state
+                .active_project
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .tracks
+                .len(),
+            original.tracks.len()
+        );
+
+        // 3. Valid JSON with empty schemaVersion -> must reject
+        let mut empty_schema = original.clone();
+        empty_schema.schema_version = "   ".to_string();
+        fs::write(
+            &disk_path,
+            serde_json::to_string_pretty(&empty_schema).unwrap(),
+        )
+        .unwrap();
+        let err = load_validated_active_project_from_disk(&state).unwrap_err();
+        assert!(err.contains("schemaVersion"));
+
+        // 4. Valid externally edited JSON -> loads updated title cleanly
+        let mut edited = original.clone();
+        edited.meta.title = "Externally Edited Song".to_string();
+        fs::write(&disk_path, serde_json::to_string_pretty(&edited).unwrap()).unwrap();
+        let (reloaded_id, resolved_path, reloaded_project) =
+            load_validated_active_project_from_disk(&state).unwrap();
+        assert_eq!(reloaded_id, "reload_case");
+        assert_eq!(resolved_path, disk_path);
+        assert_eq!(reloaded_project.meta.title, "Externally Edited Song");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_build_diagnostic_draft_for_state_roundtrip() {
+        let dir =
+            std::env::temp_dir().join(format!("skyduet_desktop_diag_test_{}", now_epoch_millis()));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+        state
+            .logger
+            .info("Simulated log with /Users/tester/secret.mid and ghp_SecretToken123456");
+
+        let input = DiagnosticIssueInput {
+            title: "Test feedback".to_string(),
+            category: "enhancement".to_string(),
+            module: "Settings".to_string(),
+            description: "Please add more presets".to_string(),
+        };
+        let draft = build_diagnostic_draft_for_state(&input, &state).unwrap();
+        assert_eq!(draft.labels, vec!["enhancement".to_string()]);
+        assert!(draft.redacted_log_lines >= 2);
+        assert!(!draft.body_markdown.contains("tester"));
+        assert!(!draft.body_markdown.contains("ghp_SecretToken"));
+        assert!(PathBuf::from(&draft.saved_report_path).is_file());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

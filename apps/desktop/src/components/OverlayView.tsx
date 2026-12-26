@@ -20,6 +20,7 @@ import {
   type ProjectAnalysisResponse,
 } from "../types";
 import { onHotkey, setOverlayClickThrough } from "../lib/bridge";
+import { useI18n } from "../lib/i18n";
 
 interface OverlayViewProps {
   analysis: ProjectAnalysisResponse | null;
@@ -56,6 +57,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   onChangeOffset,
   onRefreshSnapshot,
 }) => {
+  const { t, instrumentName } = useI18n();
   const [expanded, setExpanded] = useState(true);
   const [showGuide, setShowGuide] = useState(false);
   const [selectedTrackId, setSelectedTrackId] = useState<string>("");
@@ -96,7 +98,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   const project = analysis?.project ?? null;
   const tracks = project?.tracks ?? [];
   const activeTrack =
-    tracks.find((t) => t.id === selectedTrackId) ?? tracks[0] ?? null;
+    tracks.find((tr) => tr.id === selectedTrackId) ?? tracks[0] ?? null;
   const instMap = new Map(instruments.map((i) => [i.id, i]));
   const activeInst = activeTrack
     ? instMap.get(activeTrack.mapping.targetInstrumentId)
@@ -108,7 +110,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       if (selectedTrackId) setSelectedTrackId("");
       return;
     }
-    const stillExists = tracks.some((t) => t.id === selectedTrackId);
+    const stillExists = tracks.some((tr) => tr.id === selectedTrackId);
     if (!stillExists) {
       setSelectedTrackId(tracks[0].id);
     }
@@ -140,14 +142,14 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 
   const statusLabel =
     snapshot.state === "playing"
-      ? "演奏中"
+      ? t("overlay.status.playing")
       : snapshot.state === "armed"
-        ? "待命监听"
+        ? t("overlay.status.armed")
         : snapshot.state === "paused"
-          ? "已暂停"
+          ? t("overlay.status.paused")
           : snapshot.state === "calibrating"
-            ? "识调中"
-            : "待机";
+            ? t("overlay.status.calibrating")
+            : t("overlay.status.idle");
 
   const is8Key =
     activeTrack?.mapping.mode === "gm_drum_8key" ||
@@ -159,9 +161,17 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     setCalibrating(true);
     try {
       const res = await onCalibrateKey();
-      flashNotice(`已校准：${res.keyName} 大调（第 ${res.octave} 八度）`);
+      flashNotice(
+        t("overlay.notice.calibrated", {
+          key: res.keyName,
+          octave: res.octave,
+        })
+      );
     } catch (err) {
-      flashNotice(`听音校 Key 失败：${String(err)}`, "danger");
+      flashNotice(
+        t("overlay.notice.calibrateFailed", { error: String(err) }),
+        "danger"
+      );
     } finally {
       setCalibrating(false);
     }
@@ -173,7 +183,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       return;
     }
     if (!activeTrack) {
-      flashNotice("尚未加载工程，请先在主窗选择曲目", "danger");
+      flashNotice(t("overlay.notice.noProject"), "danger");
       return;
     }
     const isDuetOverdub =
@@ -185,9 +195,9 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     });
     if (isDuetOverdub) {
       setExpanded(false);
-      flashNotice(`已进入对拍待命：${activeTrack.name}`);
+      flashNotice(t("overlay.notice.armed", { track: activeTrack.name }));
     } else {
-      flashNotice(`开始演奏：${activeTrack.name}`);
+      flashNotice(t("overlay.notice.started", { track: activeTrack.name }));
     }
     setRecordedIds((prev) => new Set(prev).add(activeTrack.id));
   };
@@ -200,6 +210,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     handlePrimaryAction,
     onRefreshSnapshot,
     flashNotice,
+    t,
   });
   latestRef.current = {
     tracks,
@@ -208,6 +219,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     handlePrimaryAction,
     onRefreshSnapshot,
     flashNotice,
+    t,
   };
 
   useEffect(() => {
@@ -228,32 +240,35 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
           void cur.handlePrimaryAction();
           break;
         case "emergency_stop":
-          cur.flashNotice("已触发全局急停 (F10)，所有按键已释放", "danger");
+          cur.flashNotice(cur.t("overlay.notice.emergencyStop"), "danger");
           if (cur.onRefreshSnapshot) {
             void cur.onRefreshSnapshot();
           }
           break;
         case "prev_track": {
           if (cur.tracks.length === 0) break;
-          const idx = cur.tracks.findIndex((t) => t.id === cur.activeTrack?.id);
-          const nextIdx =
-            idx <= 0 ? cur.tracks.length - 1 : idx - 1;
+          const idx = cur.tracks.findIndex((tr) => tr.id === cur.activeTrack?.id);
+          const nextIdx = idx <= 0 ? cur.tracks.length - 1 : idx - 1;
           const nextTrack = cur.tracks[nextIdx];
           if (nextTrack) {
             setSelectedTrackId(nextTrack.id);
-            cur.flashNotice(`已切至上一轴：${nextTrack.name}`);
+            cur.flashNotice(
+              cur.t("overlay.notice.prevTrack", { track: nextTrack.name })
+            );
           }
           break;
         }
         case "next_track": {
           if (cur.tracks.length === 0) break;
-          const idx = cur.tracks.findIndex((t) => t.id === cur.activeTrack?.id);
+          const idx = cur.tracks.findIndex((tr) => tr.id === cur.activeTrack?.id);
           const nextIdx =
             idx < 0 || idx >= cur.tracks.length - 1 ? 0 : idx + 1;
           const nextTrack = cur.tracks[nextIdx];
           if (nextTrack) {
             setSelectedTrackId(nextTrack.id);
-            cur.flashNotice(`已切至下一轴：${nextTrack.name}`);
+            cur.flashNotice(
+              cur.t("overlay.notice.nextTrack", { track: nextTrack.name })
+            );
           }
           break;
         }
@@ -296,11 +311,11 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
           <span className="font-medium shrink-0">{statusLabel}</span>
           <span className="text-white/40">|</span>
           <span className="truncate font-medium">
-            {project?.meta.title ?? "未加载曲目"}
+            {project?.meta.title ?? t("overlay.noProject")}
           </span>
           {activeTrack && (
             <span className="shrink-0 text-[11px] px-1.5 py-0.5 rounded bg-white/10 text-slate-200">
-              {activeTrack.name} · {activeInst?.nameZh ?? ""}
+              {activeTrack.name} · {instrumentName(activeInst)}
             </span>
           )}
         </div>
@@ -310,12 +325,14 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
             {formatTimeMs(snapshot.currentMs)}/{formatTimeMs(snapshot.totalMs)}
           </span>
           <span className="text-[11px] px-1.5 py-0.5 rounded bg-white/10">
-            Key:{KEY_NAMES[settings.sync.detectedSceneKey]}
+            {t("overlay.keyTag", {
+              key: KEY_NAMES[settings.sync.detectedSceneKey],
+            })}
           </span>
           <button
             onClick={() => setExpanded((v) => !v)}
             className="p-1 rounded hover:bg-white/10 cursor-pointer"
-            title="展开/收起控制台 (F8)"
+            title={t("overlay.toggleConsoleTooltip")}
           >
             {expanded ? (
               <ChevronUp className="w-3.5 h-3.5" />
@@ -326,7 +343,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
           <button
             onClick={onCloseOverlay}
             className="p-1 rounded hover:bg-white/10 cursor-pointer"
-            title="关闭悬浮窗"
+            title={t("overlay.closeTooltip")}
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -355,10 +372,14 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
           {/* Scene Key Row */}
           <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-white/10">
             <div className="flex items-center gap-2">
-              <span className="text-slate-400">当前场景 Key:</span>
+              <span className="text-slate-400">
+                {t("overlay.sceneKeyLabel")}
+              </span>
               <span className="font-mono-num font-semibold text-white">
-                {KEY_NAMES[settings.sync.detectedSceneKey]} 大调 · 第{" "}
-                {settings.sync.detectedSceneOctave} 八度
+                {t("overlay.sceneKeyValue", {
+                  key: KEY_NAMES[settings.sync.detectedSceneKey],
+                  octave: settings.sync.detectedSceneOctave,
+                })}
               </span>
             </div>
             <button
@@ -367,7 +388,9 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
               className="inline-flex items-center gap-1 rounded bg-white/10 hover:bg-white/15 px-2.5 py-1 font-medium cursor-pointer disabled:opacity-50"
             >
               <Mic className="w-3.5 h-3.5 text-blue-400" />
-              {calibrating ? "识调中..." : "一键听音校准 (F7)"}
+              {calibrating
+                ? t("overlay.calibrating")
+                : t("overlay.calibrateBtn")}
             </button>
           </div>
 
@@ -376,11 +399,11 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
             <div className="flex items-center justify-between text-[11px] text-slate-400">
               <span>
                 {project?.playMode === "duet"
-                  ? "选择当前留影录制轴（先录基准第 1 轨，再叠录后续轴）:"
-                  : "当前为公共现场完整独奏模式:"}
+                  ? t("overlay.trackHintDuet")
+                  : t("overlay.trackHintSolo")}
               </span>
               <span className="font-mono-num text-[10px] opacity-80">
-                Alt+[ / Alt+] 切轴
+                {t("overlay.switchTrackHotkey")}
               </span>
             </div>
             <div className="space-y-1 max-h-36 overflow-y-auto">
@@ -400,15 +423,23 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                   >
                     <div className="flex items-center gap-2 min-w-0">
                       <span className="font-mono-num text-[11px] text-blue-300">
-                        {tr.isAnchorTrack ? "[基准1]" : `[录${tr.recordOrder}]`}
+                        {tr.isAnchorTrack
+                          ? t("overlay.trackAnchorTag")
+                          : t("overlay.trackOrderTag", {
+                              order: tr.recordOrder,
+                            })}
                       </span>
                       <span className="truncate font-medium">{tr.name}</span>
                       <span className="text-[11px] text-slate-400">
-                        {inst?.nameZh}
+                        {instrumentName(inst)}
                       </span>
                     </div>
                     <span className="text-[11px] text-emerald-400 shrink-0">
-                      {done ? "已录 ✓" : tr.isAnchorTrack ? "首轨" : "音频对拍"}
+                      {done
+                        ? t("overlay.trackDone")
+                        : tr.isAnchorTrack
+                          ? t("overlay.trackFirst")
+                          : t("overlay.trackAudioSync")}
                     </span>
                   </button>
                 );
@@ -424,11 +455,11 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                 checked={useAudioSync}
                 onChange={(e) => setUseAudioSync(e.target.checked)}
               />
-              叠录轴启用音频回环自动对拍（Armed）
+              {t("overlay.armCheckbox")}
             </label>
 
             <div className="flex items-center gap-1 font-mono-num">
-              <span className="text-slate-400">偏移:</span>
+              <span className="text-slate-400">{t("overlay.offsetLabel")}</span>
               <button
                 onClick={() => void onChangeOffset(-5)}
                 className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 cursor-pointer"
@@ -459,12 +490,12 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                 {snapshot.state === "playing" ? (
                   <>
                     <Pause className="w-3.5 h-3.5" />
-                    暂停 (F9)
+                    {t("overlay.btnPause")}
                   </>
                 ) : snapshot.state === "paused" ? (
                   <>
                     <Play className="w-3.5 h-3.5" />
-                    继续 (F9)
+                    {t("overlay.btnResume")}
                   </>
                 ) : project?.playMode === "duet" &&
                   activeTrack &&
@@ -472,12 +503,12 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                   useAudioSync ? (
                   <>
                     <Radio className="w-3.5 h-3.5" />
-                    开启对拍待命 (F9)
+                    {t("overlay.btnArm")}
                   </>
                 ) : (
                   <>
                     <Play className="w-3.5 h-3.5" />
-                    开始演奏 (F9)
+                    {t("overlay.btnPlay")}
                   </>
                 )}
               </button>
@@ -485,12 +516,12 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
               <button
                 onClick={() => {
                   void onEmergencyStop();
-                  flashNotice("已急停并释放全部按键 (F10)", "danger");
+                  flashNotice(t("overlay.notice.stoppedManual"), "danger");
                 }}
                 className="inline-flex items-center gap-1 rounded-md bg-red-500/20 hover:bg-red-500/30 border border-red-500/40 text-red-300 px-2.5 py-1.5 font-medium cursor-pointer"
               >
                 <Square className="w-3 h-3" />
-                急停 (F10)
+                {t("overlay.btnStop")}
               </button>
             </div>
 
@@ -514,16 +545,18 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                     ? "border-blue-400 bg-blue-500/20 text-blue-300"
                     : "border-white/15 bg-white/5 text-slate-300"
                 }`}
-                title="半透明落键可视化跟练网格 (Alt+V)"
+                title={t("overlay.guideTooltip")}
               >
                 <Grid className="w-3.5 h-3.5" />
-                跟练
+                {t("overlay.guideBtn")}
               </button>
             </div>
           </div>
 
           <div className="text-[11px] text-slate-400 truncate">
-            状态：{snapshot.statusMessage}
+            {t("overlay.statusLine", {
+              message: snapshot.statusMessage || statusLabel,
+            })}
           </div>
         </div>
       )}
@@ -535,7 +568,11 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
           className="mt-1.5 rounded-lg border border-white/15 backdrop-blur-md p-3 shadow-lg"
         >
           <div className="text-[11px] text-slate-400 mb-2">
-            实时落键提示（{is8Key ? "8 键 2×4" : "15 键 3×5"}）
+            {t("overlay.guideHeader", {
+              layout: is8Key
+                ? t("overlay.guideLayout8")
+                : t("overlay.guideLayout15"),
+            })}
           </div>
           <div
             className={`grid gap-1.5 ${is8Key ? "grid-cols-4" : "grid-cols-5"}`}

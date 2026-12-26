@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Compass,
   Layers,
   Library,
+  MessageSquarePlus,
   Settings as SettingsIcon,
   Sliders,
 } from "lucide-react";
@@ -16,11 +17,14 @@ import {
   type AudioDeviceInfo,
   type CustomRealmSpot,
   type DrumInstrumentProfile,
+  type GithubTokenStatus,
   type InstrumentProfile,
+  type LocaleMode,
   type PlaybackSnapshot,
   type ProjectAnalysisResponse,
   type SavedProjectMeta,
   type SkyDuetProject,
+  type SubmittedIssueResult,
 } from "./types";
 import {
   analyzeProject,
@@ -31,9 +35,11 @@ import {
   emergencyStop,
   exportActiveProjectJson,
   getActiveAnalysis,
+  getActiveProjectPath,
   getAiTranscriberStatus,
   getCustomRealmSpots,
   getDrumProfiles,
+  getGithubTokenStatus,
   getPlaybackSnapshot,
   getSettings,
   importAudioBase64,
@@ -52,9 +58,11 @@ import {
   onProjectUpdated,
   onSettingsUpdated,
   registerCustomInstrument,
+  reloadActiveProjectFromDisk,
   runAutoSampler,
   saveCustomRealmSpots,
   saveDrumProfile,
+  saveGithubToken,
   saveSettings,
   setOverlayVisibility,
   splitTrack,
@@ -63,16 +71,19 @@ import {
   toggleProjectFavorite,
 } from "./lib/bridge";
 import { auditionEngine } from "./lib/audioEngine";
+import { I18nProvider, useI18n } from "./lib/i18n";
 import { LibraryPage } from "./components/LibraryPage";
 import { StudioPage } from "./components/StudioPage";
 import { AtlasPage } from "./components/AtlasPage";
 import { SettingsPage } from "./components/SettingsPage";
 import { OverlayView } from "./components/OverlayView";
+import { FeedbackModal } from "./components/FeedbackModal";
 
 type NavTab = "library" | "studio" | "atlas" | "settings";
 
 const FALLBACK_SETTINGS: AppSettings = {
   theme: "system",
+  locale: "system",
   overlayOpacity: 0.86,
   keybindPresetName: "standard_right_hand",
   keys15: [
@@ -127,7 +138,7 @@ const INITIAL_SNAPSHOT: PlaybackSnapshot = {
   totalMs: 0,
   speed: 1.0,
   activeKeys: [],
-  statusMessage: "待机中",
+  statusMessage: "",
 };
 
 function fileToBase64(file: File): Promise<string> {
@@ -147,7 +158,15 @@ function sanitizeFilename(name: string): string {
   return name.replace(/[\\/:*?"<>|]+/g, "_").trim() || "project";
 }
 
-export const App: React.FC = () => {
+interface AppContentProps {
+  onLocaleChange: (locale: LocaleMode) => void;
+}
+
+const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
+  const { t, instrumentName } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
+
   const isOverlayWindow = useMemo(() => {
     return (
       new URLSearchParams(window.location.search).get("window") === "overlay"
@@ -187,6 +206,17 @@ export const App: React.FC = () => {
     useChinaMirror: true,
     enableCuda: false,
   });
+  const [githubTokenStatus, setGithubTokenStatus] = useState<GithubTokenStatus>(
+    {
+      configured: false,
+      maskedPreview: null,
+    }
+  );
+  const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
+
+  useEffect(() => {
+    onLocaleChange(settings.locale ?? "system");
+  }, [settings.locale, onLocaleChange]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -257,7 +287,7 @@ export const App: React.FC = () => {
             getActiveAnalysis(),
           ]);
           setInstruments(insts);
-          setSettings(cfg);
+          setSettings({ ...cfg, locale: cfg.locale ?? "system" });
           if (active) setActiveAnalysis(active);
         } else {
           const [
@@ -269,6 +299,7 @@ export const App: React.FC = () => {
             drums,
             spots,
             active,
+            ghStatus,
           ] = await Promise.all([
             listInstruments(),
             listSampledInstruments(),
@@ -278,19 +309,24 @@ export const App: React.FC = () => {
             getDrumProfiles(),
             getCustomRealmSpots(),
             getActiveAnalysis(),
+            getGithubTokenStatus().catch(() => ({
+              configured: false,
+              maskedPreview: null,
+            })),
           ]);
           setInstruments(insts);
           setSampledIds(new Set(sampled));
-          setSettings(cfg);
+          setSettings({ ...cfg, locale: cfg.locale ?? "system" });
           setAudioDevices(devs);
           setSavedProjects(projects);
           setDrumProfiles(drums);
           setCustomSpots(spots);
           if (active) setActiveAnalysis(active);
+          setGithubTokenStatus(ghStatus);
           void refreshAiStatus();
         }
       } catch (e) {
-        showToast(`初始化失败: ${String(e)}`);
+        showToast(tRef.current("toast.initFailed", { error: String(e) }));
       }
     })();
   }, [isOverlayWindow, refreshAiStatus, showToast]);
@@ -319,7 +355,7 @@ export const App: React.FC = () => {
       }
 
       const uSettings = await onSettingsUpdated((cfg) => {
-        setSettings(cfg);
+        setSettings({ ...cfg, locale: cfg.locale ?? "system" });
       });
       if (cancelled) {
         uSettings();
@@ -330,7 +366,7 @@ export const App: React.FC = () => {
       if (!isOverlayWindow) {
         const uHotkey = await onHotkey((action) => {
           if (action === "emergency_stop") {
-            showToast("已触发全局急停 (F10)，所有按键已释放");
+            showToast(tRef.current("toast.emergencyStop"));
             void refreshSnapshot();
           } else if (action === "toggle_overlay") {
             setStandaloneOverlayOpen((v) => !v);
@@ -353,19 +389,21 @@ export const App: React.FC = () => {
             void refreshAiStatus();
             if (ev.error) {
               setAiLastError(ev.error);
-              showToast(`离线 AI 安装未完成: ${ev.error}`);
+              showToast(
+                tRef.current("toast.aiInstallFailed", { error: ev.error })
+              );
             } else {
               setAiLastError(null);
               setAiInstallPrompt(null);
-              showToast(
-                ev.message || "离线 AI 音频扒谱环境安装完成，现在可直接拖入 MP3"
-              );
+              showToast(ev.message || tRef.current("toast.aiInstallDone"));
             }
           } else if (ev.task === "transcribe") {
             void refreshAiStatus();
             if (ev.error) {
               setAiLastError(ev.error);
-              showToast(`AI 音频扒谱未完成: ${ev.error}`);
+              showToast(
+                tRef.current("toast.aiTranscribeFailed", { error: ev.error })
+              );
             } else {
               setAiLastError(null);
               void (async () => {
@@ -378,9 +416,7 @@ export const App: React.FC = () => {
                 }
                 setTab("studio");
               })();
-              showToast(
-                ev.message || "AI 音频转谱完成，已自动打开多轨编配台"
-              );
+              showToast(ev.message || tRef.current("toast.aiTranscribeDone"));
             }
           }
         });
@@ -419,7 +455,7 @@ export const App: React.FC = () => {
 
   const handleLoadDemo = async () => {
     if (!isTauriRuntime()) {
-      showToast("请在 Tauri 桌面客户端中运行以使用 Rust 核心引擎");
+      showToast(t("toast.tauriRequiredCore"));
       return;
     }
     setLoading(true);
@@ -428,11 +464,9 @@ export const App: React.FC = () => {
       setActiveAnalysis(res);
       await refreshSavedProjects();
       setTab("studio");
-      showToast(
-        `已加载演示曲，自动命中 ${res.bestKeyName} 大调与 55s Highlight`
-      );
+      showToast(t("toast.demoLoaded", { key: res.bestKeyName }));
     } catch (e) {
-      showToast(`加载演示曲失败: ${String(e)}`);
+      showToast(t("toast.demoLoadFailed", { error: String(e) }));
     } finally {
       setLoading(false);
     }
@@ -440,7 +474,7 @@ export const App: React.FC = () => {
 
   const handleInstallAi = async (optionsOverride?: AiInstallOptions) => {
     if (!isTauriRuntime()) {
-      showToast("请在 Tauri 桌面客户端中初始化离线 AI 扩展");
+      showToast(t("toast.tauriRequiredAi"));
       return;
     }
     const opts = optionsOverride ?? aiInstallOptions;
@@ -450,7 +484,7 @@ export const App: React.FC = () => {
       task: "install",
       stage: "starting",
       progress: 0,
-      message: "正在启动离线 AI 扒谱环境后台安装...",
+      message: t("toast.aiInstallStarting"),
       done: false,
       error: null,
     });
@@ -462,7 +496,7 @@ export const App: React.FC = () => {
       const errText = String(e);
       setAiProgress(null);
       setAiLastError(errText);
-      showToast(`启动安装失败: ${errText}`);
+      showToast(t("toast.aiInstallStartFailed", { error: errText }));
       void refreshAiStatus();
     }
   };
@@ -471,21 +505,21 @@ export const App: React.FC = () => {
     if (!isTauriRuntime()) return;
     try {
       await cancelAiTask();
-      showToast("已请求取消当前 AI 任务，正在安全停止...");
+      showToast(t("toast.aiCancelRequested"));
     } catch (e) {
-      showToast(`取消任务失败: ${String(e)}`);
+      showToast(t("toast.aiCancelFailed", { error: String(e) }));
     }
   };
 
   const handleImportFile = async (file: File) => {
     if (!isTauriRuntime()) {
-      showToast("请在 Tauri 桌面客户端中导入音频或曲谱");
+      showToast(t("toast.tauriRequiredImport"));
       return;
     }
 
     if (isSupportedAudioFile(file.name)) {
       if ((aiProgress && !aiProgress.done) || aiStatus?.installing || aiStatus?.busy) {
-        showToast("当前已有离线 AI 任务进行中，请等待完成或先取消");
+        showToast(t("toast.aiTaskBusy"));
         return;
       }
 
@@ -495,7 +529,7 @@ export const App: React.FC = () => {
 
       if (!currentStatus?.installed) {
         setAiInstallPrompt({ filename: file.name });
-        showToast("尚未初始化本地离线 AI 模型，请点击上方按钮一键启用");
+        showToast(t("toast.aiNotInstalledPrompt"));
         return;
       }
 
@@ -508,7 +542,7 @@ export const App: React.FC = () => {
           task: "transcribe",
           stage: "decoding",
           progress: 2,
-          message: `正在提交音频至本地离线 AI 引擎：${file.name}`,
+          message: t("toast.aiSubmittingAudio", { filename: file.name }),
           done: false,
           error: null,
         });
@@ -523,7 +557,7 @@ export const App: React.FC = () => {
         const errText = String(e);
         setAiProgress(null);
         setAiLastError(errText);
-        showToast(`音频转谱启动失败: ${errText}`);
+        showToast(t("toast.aiTranscribeStartFailed", { error: errText }));
       } finally {
         setLoading(false);
       }
@@ -538,10 +572,13 @@ export const App: React.FC = () => {
       await refreshSavedProjects();
       setTab("studio");
       showToast(
-        `已导入 ${res.project.meta.title}（${res.project.tracks.length} 轨）并存入曲库`
+        t("toast.scoreImported", {
+          title: res.project.meta.title,
+          count: res.project.tracks.length,
+        })
       );
     } catch (e) {
-      showToast(`导入失败: ${String(e)}`);
+      showToast(t("toast.importFailed", { error: String(e) }));
     } finally {
       setLoading(false);
     }
@@ -555,7 +592,7 @@ export const App: React.FC = () => {
       await refreshSavedProjects();
       setTab("studio");
     } catch (e) {
-      showToast(`打开工程失败: ${String(e)}`);
+      showToast(t("toast.openProjectFailed", { error: String(e) }));
     } finally {
       setLoading(false);
     }
@@ -569,7 +606,7 @@ export const App: React.FC = () => {
       await refreshSavedProjects();
       handleOpenOverlay();
     } catch (e) {
-      showToast(`加载工程失败: ${String(e)}`);
+      showToast(t("toast.loadProjectFailed", { error: String(e) }));
     } finally {
       setLoading(false);
     }
@@ -580,7 +617,7 @@ export const App: React.FC = () => {
       const updated = await toggleProjectFavorite(projectId);
       setSavedProjects(updated);
     } catch (e) {
-      showToast(`切换收藏失败: ${String(e)}`);
+      showToast(t("toast.favoriteFailed", { error: String(e) }));
     }
   };
 
@@ -588,9 +625,9 @@ export const App: React.FC = () => {
     try {
       const remaining = await deleteSavedProject(projectId);
       setSavedProjects(remaining);
-      showToast("已从本地曲库删除工程");
+      showToast(t("toast.projectDeleted"));
     } catch (e) {
-      showToast(`删除工程失败: ${String(e)}`);
+      showToast(t("toast.deleteProjectFailed", { error: String(e) }));
     }
   };
 
@@ -616,10 +653,76 @@ export const App: React.FC = () => {
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
-      showToast(`已导出工程文件：${filename}`);
+      showToast(t("toast.projectExported", { filename }));
     } catch (e) {
-      showToast(`导出失败: ${String(e)}`);
+      showToast(t("toast.exportFailed", { error: String(e) }));
     }
+  };
+
+  const handleCopyProjectPath = async () => {
+    if (!isTauriRuntime()) {
+      showToast(t("toast.tauriRequiredProjectPath"));
+      return;
+    }
+    try {
+      const path = await getActiveProjectPath();
+      if (!path) {
+        showToast(t("toast.projectPathUnavailable"));
+        return;
+      }
+      await navigator.clipboard.writeText(path);
+      showToast(t("toast.projectPathCopied"));
+    } catch (e) {
+      showToast(t("toast.projectPathCopyFailed", { error: String(e) }));
+    }
+  };
+
+  const handleReloadFromDisk = async () => {
+    if (!isTauriRuntime()) {
+      showToast(t("toast.tauriRequiredReload"));
+      return;
+    }
+    try {
+      const reloaded = await reloadActiveProjectFromDisk();
+      setActiveAnalysis(reloaded);
+      await refreshSavedProjects();
+      showToast(
+        t("toast.projectReloaded", {
+          title: reloaded.project.meta.title,
+          count: reloaded.project.tracks.length,
+        })
+      );
+    } catch (e) {
+      showToast(t("toast.projectReloadFailed", { error: String(e) }));
+    }
+  };
+
+  const handleSaveGithubToken = async (token: string): Promise<boolean> => {
+    if (!isTauriRuntime()) {
+      showToast(t("toast.tauriRequiredGithubToken"));
+      return false;
+    }
+    try {
+      const status = await saveGithubToken(token);
+      setGithubTokenStatus(status);
+      if (status.configured) {
+        showToast(
+          t("toast.githubTokenSaved", {
+            preview: status.maskedPreview ?? "****",
+          })
+        );
+      } else {
+        showToast(t("toast.githubTokenCleared"));
+      }
+      return true;
+    } catch (e) {
+      showToast(t("toast.githubTokenSaveFailed", { error: String(e) }));
+      return false;
+    }
+  };
+
+  const handleFeedbackSubmitted = (result: SubmittedIssueResult) => {
+    showToast(t("toast.feedbackSubmitted", { number: result.number }));
   };
 
   const handleSaveDrumProfile = async (profile: DrumInstrumentProfile) => {
@@ -638,7 +741,7 @@ export const App: React.FC = () => {
     } else {
       setDrumProfiles((prev) => ({ ...prev, [profile.instrumentId]: profile }));
     }
-    showToast("已保存 8 键鼓听感档案与默认 GM 映射");
+    showToast(t("toast.drumProfileSaved"));
   };
 
   const handleSaveCustomSpots = async (spots: CustomRealmSpot[]) => {
@@ -648,7 +751,7 @@ export const App: React.FC = () => {
     } else {
       setCustomSpots(spots);
     }
-    showToast("已同步保存自定义场景打卡点");
+    showToast(t("toast.customSpotsSaved"));
   };
 
   const handleSaveSettings = async (next: AppSettings) => {
@@ -661,8 +764,10 @@ export const App: React.FC = () => {
   const handleCalibrateKey = async () => {
     const res = await calibrateSceneKey();
     const refreshed = await getSettings();
-    setSettings(refreshed);
-    showToast(`场景 Key 校准为 ${res.keyName} 大调（第 ${res.octave} 八度）`);
+    setSettings({ ...refreshed, locale: refreshed.locale ?? "system" });
+    showToast(
+      t("toast.sceneKeyCalibrated", { key: res.keyName, octave: res.octave })
+    );
     return res;
   };
 
@@ -676,7 +781,12 @@ export const App: React.FC = () => {
     setInstruments(insts);
     setSampledIds(new Set(sampled));
     showToast(
-      `采音完成：${inst.nameZh}（${res.keyCount} 键，${Math.round(res.totalBytes / 1024)} KB，延音：${res.detectedSupportsSustain ? "是" : "否"}）`
+      t("toast.autoSampleDone", {
+        name: instrumentName(inst),
+        keyCount: res.keyCount,
+        kb: Math.round(res.totalBytes / 1024),
+        sustain: res.detectedSupportsSustain ? t("common.yes") : t("common.no"),
+      })
     );
   };
 
@@ -763,10 +873,10 @@ export const App: React.FC = () => {
 
         {(
           [
-            { id: "library", label: "曲库", Icon: Library },
-            { id: "studio", label: "编配", Icon: Sliders },
-            { id: "atlas", label: "导航", Icon: Compass },
-            { id: "settings", label: "设置", Icon: SettingsIcon },
+            { id: "library", label: t("nav.library"), Icon: Library },
+            { id: "studio", label: t("nav.studio"), Icon: Sliders },
+            { id: "atlas", label: t("nav.atlas"), Icon: Compass },
+            { id: "settings", label: t("nav.settings"), Icon: SettingsIcon },
           ] as Array<{
             id: NavTab;
             label: string;
@@ -787,14 +897,23 @@ export const App: React.FC = () => {
           </button>
         ))}
 
-        <div className="mt-auto">
+        <div className="mt-auto flex flex-col items-center gap-1.5">
+          <button
+            onClick={() => setFeedbackModalOpen(true)}
+            className="w-14 py-2 rounded-md flex flex-col items-center gap-1 text-[10px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
+            title={t("nav.feedbackTooltip")}
+          >
+            <MessageSquarePlus className="w-4 h-4" />
+            <span>{t("nav.feedback")}</span>
+          </button>
+
           <button
             onClick={handleOpenOverlay}
             className="w-14 py-2 rounded-md flex flex-col items-center gap-1 text-[10px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
-            title="打开游戏内三态悬浮窗"
+            title={t("nav.overlayTooltip")}
           >
             <Layers className="w-4 h-4" />
-            <span>悬浮窗</span>
+            <span>{t("nav.overlay")}</span>
           </button>
         </div>
       </nav>
@@ -839,25 +958,25 @@ export const App: React.FC = () => {
               const res = await splitTrack(activeAnalysis.project, trackId);
               setActiveAnalysis(res);
               await refreshSavedProjects();
-              showToast("已按主旋律 / 低音 / 和声智能拆轴");
+              showToast(t("toast.trackSplit"));
             }}
             onDuplicateTrack={async (trackId) => {
               if (!activeAnalysis) return;
               const res = await duplicateTrack(activeAnalysis.project, trackId);
               setActiveAnalysis(res);
               await refreshSavedProjects();
-              showToast(
-                "已无损复制轨道，可在右侧检查器改绑任意乐器（含 8 键鼓）"
-              );
+              showToast(t("toast.trackDuplicated"));
             }}
             onMergeTracks={async (trackIds) => {
               if (!activeAnalysis) return;
               const res = await mergeTracks(activeAnalysis.project, trackIds);
               setActiveAnalysis(res);
               await refreshSavedProjects();
-              showToast("已合并选中轨道");
+              showToast(t("toast.tracksMerged"));
             }}
             onExportProject={handleExportProject}
+            onCopyProjectPath={handleCopyProjectPath}
+            onReloadFromDisk={handleReloadFromDisk}
             onSaveDrumProfile={handleSaveDrumProfile}
             onOpenOverlay={handleOpenOverlay}
           />
@@ -873,7 +992,9 @@ export const App: React.FC = () => {
             onRegisterInstrument={async (profile) => {
               const all = await registerCustomInstrument(profile);
               setInstruments(all);
-              showToast(`已新增乐器：${profile.nameZh}`);
+              showToast(
+                t("toast.instrumentAdded", { name: instrumentName(profile) })
+              );
             }}
             onAutoSampleInstrument={handleAutoSampleInstrument}
             onSaveDrumProfile={handleSaveDrumProfile}
@@ -899,14 +1020,17 @@ export const App: React.FC = () => {
               if (status) {
                 showToast(
                   status.installed
-                    ? "离线 AI 环境检测正常，已就绪"
-                    : `已刷新状态：${status.message}`
+                    ? t("toast.aiStatusReady")
+                    : t("toast.aiStatusRefreshed", { message: status.message })
                 );
               }
             }}
             onDismissAiError={() => setAiLastError(null)}
             onSaveSettings={handleSaveSettings}
             onCalibrateKey={handleCalibrateKey}
+            githubTokenStatus={githubTokenStatus}
+            onSaveGithubToken={handleSaveGithubToken}
+            onOpenFeedback={() => setFeedbackModalOpen(true)}
           />
         )}
 
@@ -953,6 +1077,15 @@ export const App: React.FC = () => {
           </div>
         )}
 
+        {/* Redacted Diagnostics / GitHub Issue Feedback Modal */}
+        <FeedbackModal
+          open={feedbackModalOpen}
+          githubTokenStatus={githubTokenStatus}
+          onClose={() => setFeedbackModalOpen(false)}
+          onOpenSettings={() => setTab("settings")}
+          onSubmitted={handleFeedbackSubmitted}
+        />
+
         {/* Toast Notification */}
         {toast && (
           <div className="fixed top-4 right-4 z-50 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-3.5 py-2 text-xs shadow-lg">
@@ -961,5 +1094,15 @@ export const App: React.FC = () => {
         )}
       </main>
     </div>
+  );
+};
+
+export const App: React.FC = () => {
+  const [localeMode, setLocaleMode] = useState<LocaleMode>("system");
+
+  return (
+    <I18nProvider localeMode={localeMode}>
+      <AppContent onLocaleChange={setLocaleMode} />
+    </I18nProvider>
   );
 };

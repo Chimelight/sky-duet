@@ -20,8 +20,10 @@ import {
   type CustomRealmSpot,
   type DrumInstrumentProfile,
   type InstrumentProfile,
+  type QuietnessLevel,
 } from "../types";
 import { auditionEngine } from "../lib/audioEngine";
+import { useI18n, type TranslationKey } from "../lib/i18n";
 
 type InstrumentFilter = "all" | "15key" | "8key" | "sustain" | "sampled";
 
@@ -39,6 +41,24 @@ interface AtlasPageProps {
 
 const PRESET_ROLE_SET = new Set<string>(DRUM_ROLE_PRESETS);
 
+const QUIETNESS_OPTIONS: QuietnessLevel[] = [
+  "high",
+  "medium_high",
+  "medium",
+  "low",
+];
+
+const GM_PREVIEW_ITEMS: Array<{ gm: number; roleKey: TranslationKey }> = [
+  { gm: 36, roleKey: "drum.role.kick" },
+  { gm: 38, roleKey: "drum.role.snare" },
+  { gm: 37, roleKey: "drum.role.rim" },
+  { gm: 41, roleKey: "drum.role.lowTom" },
+  { gm: 42, roleKey: "drum.role.closedHat" },
+  { gm: 46, roleKey: "drum.role.openHat" },
+  { gm: 45, roleKey: "drum.role.midTom" },
+  { gm: 48, roleKey: "drum.role.highTom" },
+];
+
 export const AtlasPage: React.FC<AtlasPageProps> = ({
   instruments,
   sampledIds,
@@ -50,14 +70,16 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
   onSaveDrumProfile,
   onSaveCustomSpots,
 }) => {
+  const { lang, t, instrumentName, drumPadLabel, quietnessLabel } = useI18n();
   const [instFilter, setInstFilter] = useState<InstrumentFilter>("all");
   const [instQuery, setInstQuery] = useState("");
   const [selectedKey, setSelectedKey] = useState(0);
   const [newSpotLoc, setNewSpotLoc] = useState("");
-  const [newSpotQuietness, setNewSpotQuietness] = useState("高");
+  const [newSpotQuietness, setNewSpotQuietness] =
+    useState<QuietnessLevel>("high");
   const [newSpotTip, setNewSpotTip] = useState("");
   const [showAddInst, setShowAddInst] = useState(false);
-  const [newNameZh, setNewNameZh] = useState("");
+  const [newName, setNewName] = useState("");
   const [newKeyCount, setNewKeyCount] = useState<15 | 8>(15);
   const [newOctave, setNewOctave] = useState(4);
   const [newSustain, setNewSustain] = useState(false);
@@ -140,13 +162,13 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
 
   const handleAddInstrument = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newNameZh.trim()) return;
+    if (!newName.trim()) return;
     const id = `custom_${Date.now()}`;
     const minMidiC = newKeyCount === 15 ? (newOctave + 1) * 12 : 0;
     const profile: InstrumentProfile = {
       id,
-      nameZh: newNameZh.trim(),
-      nameEn: newNameZh.trim(),
+      nameZh: newName.trim(),
+      nameEn: newName.trim(),
       archetype:
         newKeyCount === 8
           ? "unpitched_8key_percussion"
@@ -164,7 +186,7 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
       verifiedOnSteam: false,
     };
     await onRegisterInstrument(profile);
-    setNewNameZh("");
+    setNewName("");
     setShowAddInst(false);
   };
 
@@ -176,7 +198,7 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
       keyName: KEY_NAMES[selectedKey],
       location: newSpotLoc.trim(),
       quietness: newSpotQuietness,
-      tip: newSpotTip.trim() || "玩家实测收藏",
+      tip: newSpotTip.trim() || t("atlas.realm.defaultCustomTip"),
       isCustom: true,
     };
     await onSaveCustomSpots([...customSpots, nextSpot]);
@@ -195,11 +217,10 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="text-xl font-semibold tracking-tight">
-              乐器库与场景 Key 导航
+              {t("atlas.title")}
             </h1>
             <p className="text-xs text-[var(--text-muted)] mt-0.5">
-              内置 {instruments.length}{" "}
-              款乐器基线；支持分类筛选、一键自动采音及 8 键鼓逐键听感标定
+              {t("atlas.subtitle", { count: instruments.length })}
             </p>
           </div>
           <button
@@ -207,7 +228,7 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
             className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3 py-1.5 text-xs font-medium cursor-pointer"
           >
             <Plus className="w-4 h-4" />
-            新增季节新乐器
+            {t("atlas.addInstrument")}
           </button>
         </div>
 
@@ -216,13 +237,33 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
           <div className="flex flex-wrap items-center gap-1.5">
             {(
               [
-                { id: "all", label: `全部 (${filterCounts.all})` },
-                { id: "15key", label: `15 键 (${filterCounts["15key"]})` },
-                { id: "8key", label: `8 键 (${filterCounts["8key"]})` },
-                { id: "sustain", label: `支持延音 (${filterCounts.sustain})` },
+                {
+                  id: "all",
+                  label: t("atlas.filter.all", { count: filterCounts.all }),
+                },
+                {
+                  id: "15key",
+                  label: t("atlas.filter.key15", {
+                    count: filterCounts["15key"],
+                  }),
+                },
+                {
+                  id: "8key",
+                  label: t("atlas.filter.key8", {
+                    count: filterCounts["8key"],
+                  }),
+                },
+                {
+                  id: "sustain",
+                  label: t("atlas.filter.sustain", {
+                    count: filterCounts.sustain,
+                  }),
+                },
                 {
                   id: "sampled",
-                  label: `已采真实音色 (${filterCounts.sampled})`,
+                  label: t("atlas.filter.sampled", {
+                    count: filterCounts.sampled,
+                  }),
                 },
               ] as Array<{ id: InstrumentFilter; label: string }>
             ).map((pill) => (
@@ -245,7 +286,7 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
             <input
               value={instQuery}
               onChange={(e) => setInstQuery(e.target.value)}
-              placeholder="搜索乐器中英文名..."
+              placeholder={t("atlas.searchPlaceholder")}
               className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] pl-8 pr-3 py-1.5 text-xs outline-none focus:border-[var(--accent-primary)]"
             />
           </div>
@@ -258,17 +299,19 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
           >
             <div className="flex-1 min-w-[160px]">
               <label className="block text-[var(--text-muted)] mb-1">
-                乐器名称
+                {t("atlas.form.nameLabel")}
               </label>
               <input
-                value={newNameZh}
-                onChange={(e) => setNewNameZh(e.target.value)}
-                placeholder="例如：二重奏大钢琴 / 新季节竖琴"
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                placeholder={t("atlas.form.namePlaceholder")}
                 className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5"
               />
             </div>
             <div>
-              <label className="block text-[var(--text-muted)] mb-1">键数</label>
+              <label className="block text-[var(--text-muted)] mb-1">
+                {t("atlas.form.keyCountLabel")}
+              </label>
               <select
                 value={newKeyCount}
                 onChange={(e) =>
@@ -276,15 +319,15 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                 }
                 className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5"
               >
-                <option value={15}>15 键旋律</option>
-                <option value={8}>8 键打击乐</option>
+                <option value={15}>{t("atlas.form.key15Option")}</option>
+                <option value={8}>{t("atlas.form.key8Option")}</option>
               </select>
             </div>
             {newKeyCount === 15 && (
               <>
                 <div>
                   <label className="block text-[var(--text-muted)] mb-1">
-                    起始八度
+                    {t("atlas.form.baseOctaveLabel")}
                   </label>
                   <select
                     value={newOctave}
@@ -304,7 +347,7 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                     checked={newSustain}
                     onChange={(e) => setNewSustain(e.target.checked)}
                   />
-                  支持长按延音
+                  {t("atlas.form.sustainCheckbox")}
                 </label>
               </>
             )}
@@ -312,14 +355,14 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
               type="submit"
               className="rounded bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3 py-1.5 font-medium cursor-pointer"
             >
-              保存至乐器库
+              {t("atlas.form.submit")}
             </button>
           </form>
         )}
 
         {filteredInstruments.length === 0 ? (
           <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-8 text-center text-xs text-[var(--text-muted)]">
-            没有找到匹配的乐器，请切换筛选条件或清空搜索关键词。
+            {t("atlas.empty")}
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -329,6 +372,9 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
               const isUnpitchedDrum =
                 inst.archetype === "unpitched_8key_percussion";
               const hasDrumProfile = Boolean(drumProfiles[inst.id]);
+              const primaryName = instrumentName(inst);
+              const secondaryName =
+                lang === "zh-CN" ? inst.nameEn : inst.nameZh;
 
               return (
                 <div
@@ -338,10 +384,10 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <div className="font-medium text-sm truncate">
-                        {inst.nameZh}
+                        {primaryName}
                       </div>
                       <div className="text-[11px] text-[var(--text-muted)] truncate">
-                        {inst.nameEn}
+                        {secondaryName}
                       </div>
                     </div>
                     <span
@@ -351,13 +397,15 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                           : "bg-[var(--bg-muted)] text-[var(--text-muted)]"
                       }`}
                     >
-                      {isSampled ? "已采真实音色" : "内置合成兜底"}
+                      {isSampled
+                        ? t("atlas.card.sampled")
+                        : t("atlas.card.synthFallback")}
                     </span>
                   </div>
 
                   <div className="flex flex-wrap gap-1.5 text-[11px] font-mono-num text-[var(--text-muted)]">
                     <span className="px-1.5 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
-                      {inst.keyCount} 键
+                      {t("common.keyCount", { count: inst.keyCount })}
                     </span>
                     {inst.keyCount === 15 && (
                       <span className="px-1.5 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
@@ -366,12 +414,12 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                     )}
                     {inst.supportsSustain && (
                       <span className="px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-500">
-                        支持延音
+                        {t("atlas.card.sustainTag")}
                       </span>
                     )}
                     {isUnpitchedDrum && hasDrumProfile && (
                       <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
-                        已标定 8 键
+                        {t("atlas.card.drumCalibratedTag")}
                       </span>
                     )}
                   </div>
@@ -382,17 +430,17 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                       className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2 py-1 text-xs hover:bg-[var(--bg-muted)] cursor-pointer"
                     >
                       <Volume2 className="w-3.5 h-3.5" />
-                      试听
+                      {t("atlas.card.preview")}
                     </button>
 
                     {isUnpitchedDrum && (
                       <button
                         onClick={() => openDrumWizard(inst)}
                         className="inline-flex items-center gap-1 rounded border border-emerald-500/40 text-emerald-600 dark:text-emerald-400 px-2 py-1 text-xs hover:bg-emerald-500/10 cursor-pointer"
-                        title="逐键试听并标定 0..7 键鼓件角色"
+                        title={t("atlas.card.calibrateDrumTooltip")}
                       >
                         <Drum className="w-3.5 h-3.5" />
-                        标定 8 键
+                        {t("atlas.card.calibrateDrum")}
                       </button>
                     )}
 
@@ -413,10 +461,10 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                     >
                       <Mic className="w-3.5 h-3.5" />
                       {isSampling
-                        ? "采音中..."
+                        ? t("atlas.card.sampling")
                         : isSampled
-                          ? "重新采音"
-                          : "一键自动采音"}
+                          ? t("atlas.card.resample")
+                          : t("atlas.card.autoSample")}
                     </button>
                   </div>
                 </div>
@@ -430,9 +478,7 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
       <section className="space-y-3 pt-4 border-t border-[var(--border-subtle)]">
         <div className="flex items-center gap-2">
           <Compass className="w-4 h-4 text-[var(--accent-primary)]" />
-          <h2 className="text-base font-semibold">
-            12 大调场景打卡点导航（原调还原模式）
-          </h2>
+          <h2 className="text-base font-semibold">{t("atlas.realm.title")}</h2>
         </div>
 
         <div className="flex flex-wrap gap-1.5">
@@ -446,7 +492,7 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                   : "bg-[var(--bg-card)] border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               }`}
             >
-              {k} 大调
+              {t("common.majorKey", { key: k })}
             </button>
           ))}
         </div>
@@ -454,17 +500,21 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
         <div className="space-y-2">
           {builtInSpots.map((spot, i) => (
             <div
-              key={`builtin-${spot.location}-${i}`}
+              key={`builtin-${spot.keyIndex}-${i}`}
               className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-3.5 flex items-center justify-between gap-3"
             >
               <div>
-                <div className="text-sm font-medium">{spot.location}</div>
+                <div className="text-sm font-medium">
+                  {lang === "zh-CN" ? spot.locationZh : spot.locationEn}
+                </div>
                 <div className="text-xs text-[var(--text-muted)] mt-0.5">
-                  {spot.tip}
+                  {lang === "zh-CN" ? spot.tipZh : spot.tipEn}
                 </div>
               </div>
               <span className="shrink-0 text-xs px-2 py-0.5 rounded bg-[var(--bg-muted)] text-[var(--text-muted)]">
-                安静度: {spot.quietness}
+                {t("atlas.realm.quietness", {
+                  level: quietnessLabel(spot.quietness),
+                })}
               </span>
             </div>
           ))}
@@ -478,7 +528,7 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                 <div className="text-sm font-medium">
                   {spot.location}
                   <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-500">
-                    自藏点位
+                    {t("atlas.realm.customBadge")}
                   </span>
                 </div>
                 <div className="text-xs text-[var(--text-muted)] mt-0.5">
@@ -487,12 +537,14 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <span className="text-xs px-2 py-0.5 rounded bg-[var(--bg-muted)] text-[var(--text-muted)]">
-                  安静度: {spot.quietness}
+                  {t("atlas.realm.quietness", {
+                    level: quietnessLabel(spot.quietness),
+                  })}
                 </span>
                 <button
                   onClick={() => void handleDeleteCustomSpot(spot.id)}
                   className="p-1.5 rounded border border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-red-500 hover:border-red-500/40 transition cursor-pointer"
-                  title="删除自定义点位"
+                  title={t("atlas.realm.deleteSpotTooltip")}
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>
@@ -506,32 +558,36 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
           <input
             value={newSpotLoc}
             onChange={(e) => setNewSpotLoc(e.target.value)}
-            placeholder={`添加你的 ${KEY_NAMES[selectedKey]} 大调实测安静打卡点或官方乐谱编号...`}
+            placeholder={t("atlas.realm.addPlaceholder", {
+              key: KEY_NAMES[selectedKey],
+            })}
             className="flex-1 min-w-[220px] rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] px-3 py-1.5 text-xs"
           />
           <select
             value={newSpotQuietness}
-            onChange={(e) => setNewSpotQuietness(e.target.value)}
+            onChange={(e) =>
+              setNewSpotQuietness(e.target.value as QuietnessLevel)
+            }
             className="rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1.5 text-xs"
-            title="安静度"
+            title={t("atlas.realm.quietnessTooltip")}
           >
-            {["高", "中高", "中", "低"].map((q) => (
+            {QUIETNESS_OPTIONS.map((q) => (
               <option key={q} value={q}>
-                安静度: {q}
+                {t("atlas.realm.quietness", { level: quietnessLabel(q) })}
               </option>
             ))}
           </select>
           <input
             value={newSpotTip}
             onChange={(e) => setNewSpotTip(e.target.value)}
-            placeholder="备注（可选）"
+            placeholder={t("atlas.realm.tipPlaceholder")}
             className="w-44 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] px-3 py-1.5 text-xs"
           />
           <button
             onClick={() => void handleAddCustomSpot()}
             className="rounded bg-[var(--bg-muted)] hover:bg-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium cursor-pointer"
           >
-            + 收藏点位
+            {t("atlas.realm.addButton")}
           </button>
         </div>
       </section>
@@ -545,16 +601,19 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                 <Drum className="w-4 h-4 text-[var(--accent-primary)]" />
                 <div>
                   <h3 className="text-sm font-semibold">
-                    8 键鼓听感标定向导 · {calibratingDrum.nameZh}
+                    {t("atlas.drumWizard.title", {
+                      name: instrumentName(calibratingDrum),
+                    })}
                   </h3>
                   <p className="text-[11px] text-[var(--text-muted)]">
-                    逐键试听真实采音并指定鼓件角色，保存后自动生成专属 GM 鼓件映射并联动编配台
+                    {t("atlas.drumWizard.subtitle")}
                   </p>
                 </div>
               </div>
               <button
                 onClick={() => setCalibratingDrum(null)}
                 className="p-1.5 rounded hover:bg-[var(--bg-muted)] text-[var(--text-muted)] cursor-pointer"
+                title={t("common.close")}
               >
                 <X className="w-4 h-4" />
               </button>
@@ -576,7 +635,9 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                       }`}
                     >
                       <div className="flex items-center justify-between text-xs font-mono-num">
-                        <span className="font-semibold">键 #{idx}</span>
+                        <span className="font-semibold">
+                          {t("atlas.drumWizard.keyLabel", { index: idx })}
+                        </span>
                         <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-muted)] text-[var(--text-muted)]">
                           {keys8Labels[idx] ?? `K${idx}`}
                         </span>
@@ -604,7 +665,7 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                         className="w-full inline-flex items-center justify-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--bg-muted)] py-1 text-xs font-medium cursor-pointer"
                       >
                         <Volume2 className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
-                        试听该键
+                        {t("atlas.drumWizard.previewKey")}
                       </button>
 
                       <select
@@ -621,10 +682,12 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                       >
                         {DRUM_ROLE_PRESETS.map((role) => (
                           <option key={role} value={role}>
-                            {role}
+                            {drumPadLabel(role)}
                           </option>
                         ))}
-                        <option value="__custom__">自定义...</option>
+                        <option value="__custom__">
+                          {t("atlas.drumWizard.customOption")}
+                        </option>
                       </select>
 
                       {selectVal === "__custom__" && (
@@ -638,7 +701,7 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                               return next;
                             });
                           }}
-                          placeholder="输入自定义听感名"
+                          placeholder={t("atlas.drumWizard.customPlaceholder")}
                           className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2 py-1 text-xs outline-none focus:border-[var(--accent-primary)]"
                         />
                       )}
@@ -650,17 +713,18 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
               {/* Live Auto-Derived GM Drum Map Preview */}
               <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-[11px] text-[var(--text-muted)]">
                 <div className="font-medium text-[var(--text-primary)] mb-1">
-                  自动推导 GM 鼓件映射预览
+                  {t("atlas.drumWizard.previewMapTitle")}
                 </div>
                 <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono-num">
-                  <span>底鼓(36)→键{derivedWizardMap[36]}</span>
-                  <span>军鼓(38)→键{derivedWizardMap[38]}</span>
-                  <span>鼓边(37)→键{derivedWizardMap[37]}</span>
-                  <span>低通(41)→键{derivedWizardMap[41]}</span>
-                  <span>闭镲(42)→键{derivedWizardMap[42]}</span>
-                  <span>开镲(46)→键{derivedWizardMap[46]}</span>
-                  <span>中通(45)→键{derivedWizardMap[45]}</span>
-                  <span>高通(48)→键{derivedWizardMap[48]}</span>
+                  {GM_PREVIEW_ITEMS.map(({ gm, roleKey }) => (
+                    <span key={gm}>
+                      {t("atlas.drumWizard.previewItem", {
+                        role: t(roleKey),
+                        gm,
+                        pad: derivedWizardMap[gm] ?? 0,
+                      })}
+                    </span>
+                  ))}
                 </div>
               </div>
             </div>
@@ -671,7 +735,7 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                 className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
-                恢复默认标签
+                {t("atlas.drumWizard.resetDefaults")}
               </button>
 
               <div className="flex items-center gap-2">
@@ -679,7 +743,7 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                   onClick={() => setCalibratingDrum(null)}
                   className="rounded border border-[var(--border-subtle)] px-3 py-1.5 text-xs hover:bg-[var(--bg-muted)] cursor-pointer"
                 >
-                  取消
+                  {t("common.cancel")}
                 </button>
                 <button
                   disabled={savingWizard}
@@ -687,7 +751,9 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                   className="inline-flex items-center gap-1.5 rounded bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3.5 py-1.5 text-xs font-medium hover:opacity-90 cursor-pointer disabled:opacity-50"
                 >
                   <Check className="w-3.5 h-3.5" />
-                  {savingWizard ? "保存中..." : "保存并生成 GM 鼓件映射"}
+                  {savingWizard
+                    ? t("common.saving")
+                    : t("atlas.drumWizard.saveAndGenerate")}
                 </button>
               </div>
             </div>

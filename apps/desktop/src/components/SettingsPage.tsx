@@ -2,20 +2,24 @@ import React, { useEffect, useState } from "react";
 import {
   AlertTriangle,
   AudioLines,
+  Bug,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   CircleDashed,
   Download,
   FolderOpen,
+  KeyRound,
   Keyboard,
   Loader2,
   Mic,
   Play,
   RefreshCw,
+  ShieldCheck,
   Sliders,
   SunMoon,
   Terminal,
+  Trash2,
   X,
 } from "lucide-react";
 import {
@@ -27,6 +31,8 @@ import {
   type AppSettings,
   type AudioDeviceInfo,
   type CalibrationResponse,
+  type GithubTokenStatus,
+  type LocaleMode,
   type ThemeMode,
 } from "../types";
 import {
@@ -36,6 +42,7 @@ import {
   readRecentLogs,
   testKeySequence,
 } from "../lib/bridge";
+import { useI18n, type TranslationKey } from "../lib/i18n";
 
 interface SettingsPageProps {
   settings: AppSettings;
@@ -53,70 +60,74 @@ interface SettingsPageProps {
   onDismissAiError: () => void;
   onSaveSettings: (next: AppSettings) => Promise<void>;
   onCalibrateKey: () => Promise<CalibrationResponse>;
+  githubTokenStatus: GithubTokenStatus;
+  onSaveGithubToken: (token: string) => Promise<boolean>;
+  onOpenFeedback: () => void;
 }
 
-const PRESETS_15: Record<string, { label: string; keys: string[] }> = {
-  standard_right_hand: {
-    label: "标准右手区 (Y-P / H-; / N-/)",
-    keys: [
-      "Y",
-      "U",
-      "I",
-      "O",
-      "P",
-      "H",
-      "J",
-      "K",
-      "L",
-      ";",
-      "N",
-      "M",
-      ",",
-      ".",
-      "/",
-    ],
-  },
-  compact_left_hand: {
-    label: "紧凑左手区 (Q-T / A-G / Z-B)",
-    keys: [
-      "Q",
-      "W",
-      "E",
-      "R",
-      "T",
-      "A",
-      "S",
-      "D",
-      "F",
-      "G",
-      "Z",
-      "X",
-      "C",
-      "V",
-      "B",
-    ],
-  },
-  number_row_hybrid: {
-    label: "数字混排 (1-5 / Q-T / A-G)",
-    keys: [
-      "1",
-      "2",
-      "3",
-      "4",
-      "5",
-      "Q",
-      "W",
-      "E",
-      "R",
-      "T",
-      "A",
-      "S",
-      "D",
-      "F",
-      "G",
-    ],
-  },
-};
+const PRESETS_15: Record<string, { labelKey: TranslationKey; keys: string[] }> =
+  {
+    standard_right_hand: {
+      labelKey: "settings.keybinds.presetStandard",
+      keys: [
+        "Y",
+        "U",
+        "I",
+        "O",
+        "P",
+        "H",
+        "J",
+        "K",
+        "L",
+        ";",
+        "N",
+        "M",
+        ",",
+        ".",
+        "/",
+      ],
+    },
+    compact_left_hand: {
+      labelKey: "settings.keybinds.presetLeft",
+      keys: [
+        "Q",
+        "W",
+        "E",
+        "R",
+        "T",
+        "A",
+        "S",
+        "D",
+        "F",
+        "G",
+        "Z",
+        "X",
+        "C",
+        "V",
+        "B",
+      ],
+    },
+    number_row_hybrid: {
+      labelKey: "settings.keybinds.presetNumber",
+      keys: [
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "Q",
+        "W",
+        "E",
+        "R",
+        "T",
+        "A",
+        "S",
+        "D",
+        "F",
+        "G",
+      ],
+    },
+  };
 
 export const SettingsPage: React.FC<SettingsPageProps> = ({
   settings,
@@ -134,7 +145,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onDismissAiError,
   onSaveSettings,
   onCalibrateKey,
+  githubTokenStatus,
+  onSaveGithubToken,
+  onOpenFeedback,
 }) => {
+  const { t } = useI18n();
   const [rebinding, setRebinding] = useState<{
     grid: "15" | "8";
     idx: number;
@@ -156,6 +171,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [logsExpanded, setLogsExpanded] = useState(false);
   const [loadingLogs, setLoadingLogs] = useState(false);
   const [diagMsg, setDiagMsg] = useState<string | null>(null);
+  const [githubTokenInput, setGithubTokenInput] = useState("");
+  const [savingGithubToken, setSavingGithubToken] = useState(false);
 
   const aiInstalling = Boolean(
     aiStatus?.installing ||
@@ -208,18 +225,18 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
   const handleRunKeyTest = async (grid: "15" | "8") => {
     if (!isTauriRuntime()) {
-      setKeyTestMsg("请在 Tauri 桌面客户端中执行实机键位自检。");
+      setKeyTestMsg(t("settings.keybinds.testDesktopOnly"));
       return;
     }
     setTestingGrid(grid);
     setKeyTestMsg(null);
     try {
       const msg = await testKeySequence(grid, 3);
-      setKeyTestMsg(
-        `${msg} — 请立即切回光遇 Steam 窗口核对每个琴键是否依次亮起（随时可按 F10 急停）。`
-      );
+      setKeyTestMsg(t("settings.keybinds.testStarted", { msg }));
     } catch (err) {
-      setKeyTestMsg(`键位自检启动失败: ${String(err)}`);
+      setKeyTestMsg(
+        t("settings.keybinds.testFailed", { error: String(err) })
+      );
     } finally {
       setTestingGrid(null);
     }
@@ -227,7 +244,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
   const handleRefreshLogs = async () => {
     if (!isTauriRuntime()) {
-      setDiagMsg("当前处于浏览器预览环境，暂无本地运行时日志。");
+      setDiagMsg(t("settings.diag.logsDesktopOnly"));
       return;
     }
     setLoadingLogs(true);
@@ -237,7 +254,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       setLogs(lines);
       setLogsExpanded(true);
     } catch (err) {
-      setDiagMsg(`读取日志失败: ${String(err)}`);
+      setDiagMsg(t("settings.diag.logsReadFailed", { error: String(err) }));
     } finally {
       setLoadingLogs(false);
     }
@@ -245,14 +262,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
   const handleOpenDataDir = async () => {
     if (!isTauriRuntime()) {
-      setDiagMsg("请在 Tauri 桌面客户端中打开本地数据目录。");
+      setDiagMsg(t("settings.diag.openDirDesktopOnly"));
       return;
     }
     setDiagMsg(null);
     try {
       await openDataDir();
     } catch (err) {
-      setDiagMsg(`打开数据目录失败: ${String(err)}`);
+      setDiagMsg(t("settings.diag.openDirFailed", { error: String(err) }));
     }
   };
 
@@ -263,46 +280,81 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       onKeyDown={handleKeyCapture}
     >
       <div>
-        <h1 className="text-xl font-semibold tracking-tight">设置与实机校准</h1>
+        <h1 className="text-xl font-semibold tracking-tight">
+          {t("settings.title")}
+        </h1>
         <p className="text-xs text-[var(--text-muted)] mt-0.5">
-          配置 Steam 物理键位、WASAPI 音频回环与延迟偏移、拟人化演奏参数、界面主题及诊断日志
+          {t("settings.subtitle")}
         </p>
       </div>
 
-      {/* Section 1: Theme & Overlay Appearance */}
+      {/* Section 1: Theme, Language & Overlay Appearance */}
       <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 space-y-3">
         <div className="flex items-center gap-2 text-sm font-medium">
           <SunMoon className="w-4 h-4 text-[var(--accent-primary)]" />
-          外观与悬浮窗透明度
+          {t("settings.appearance.title")}
         </div>
         <div className="flex flex-wrap items-center justify-between gap-4 text-xs">
-          <div className="flex items-center gap-2">
-            <span className="text-[var(--text-muted)]">主工作台主题:</span>
-            <div className="inline-flex rounded border border-[var(--border-subtle)] p-0.5 bg-[var(--bg-surface)]">
-              {(
-                [
-                  { id: "system", label: "跟随系统" },
-                  { id: "light", label: "浅色" },
-                  { id: "dark", label: "深色" },
-                ] as Array<{ id: ThemeMode; label: string }>
-              ).map((t) => (
-                <button
-                  key={t.id}
-                  onClick={() => patchSettings((d) => (d.theme = t.id))}
-                  className={`px-2.5 py-1 rounded cursor-pointer ${
-                    settings.theme === t.id
-                      ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] font-medium"
-                      : "text-[var(--text-muted)]"
-                  }`}
-                >
-                  {t.label}
-                </button>
-              ))}
+          <div className="flex flex-wrap items-center gap-4">
+            <div className="flex items-center gap-2">
+              <span className="text-[var(--text-muted)]">
+                {t("settings.appearance.themeLabel")}
+              </span>
+              <div className="inline-flex rounded border border-[var(--border-subtle)] p-0.5 bg-[var(--bg-surface)]">
+                {(
+                  [
+                    { id: "system", label: t("settings.appearance.themeSystem") },
+                    { id: "light", label: t("settings.appearance.themeLight") },
+                    { id: "dark", label: t("settings.appearance.themeDark") },
+                  ] as Array<{ id: ThemeMode; label: string }>
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    onClick={() => patchSettings((d) => (d.theme = item.id))}
+                    className={`px-2.5 py-1 rounded cursor-pointer ${
+                      settings.theme === item.id
+                        ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] font-medium"
+                        : "text-[var(--text-muted)]"
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <span className="text-[var(--text-muted)]">
+                {t("settings.language.label")}
+              </span>
+              <div className="inline-flex rounded border border-[var(--border-subtle)] p-0.5 bg-[var(--bg-surface)]">
+                {(
+                  [
+                    { id: "system", label: t("settings.language.system") },
+                    { id: "zh-CN", label: t("settings.language.zhCN") },
+                    { id: "en-US", label: t("settings.language.enUS") },
+                  ] as Array<{ id: LocaleMode; label: string }>
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    onClick={() => patchSettings((d) => (d.locale = item.id))}
+                    className={`px-2.5 py-1 rounded cursor-pointer ${
+                      (settings.locale ?? "system") === item.id
+                        ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] font-medium"
+                        : "text-[var(--text-muted)]"
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
-            <span className="text-[var(--text-muted)]">悬浮窗底色不透明度:</span>
+            <span className="text-[var(--text-muted)]">
+              {t("settings.appearance.overlayOpacity")}
+            </span>
             <input
               type="range"
               min={0.45}
@@ -326,23 +378,25 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-medium">
             <AudioLines className="w-4 h-4 text-[var(--accent-primary)]" />
-            离线 AI 音频扒谱扩展（MP3 → 多轨乐谱）
+            {t("settings.ai.title")}
           </div>
 
           {aiRunning ? (
             <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent-primary)]/12 text-[var(--accent-primary)] border border-[var(--accent-primary)]/30 px-2.5 py-0.5 text-xs font-medium">
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              {aiInstalling ? "正在安装环境" : "正在执行音频扒谱"}
+              {aiInstalling
+                ? t("settings.ai.badgeInstalling")
+                : t("settings.ai.badgeTranscribing")}
             </span>
           ) : aiStatus?.installed ? (
             <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 px-2.5 py-0.5 text-xs font-medium">
               <CheckCircle2 className="w-3.5 h-3.5" />
-              已就绪（离线可用）
+              {t("settings.ai.badgeReady")}
             </span>
           ) : (
             <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/12 text-amber-600 dark:text-amber-400 border border-amber-500/35 px-2.5 py-0.5 text-xs font-medium">
               <AlertTriangle className="w-3.5 h-3.5" />
-              尚未初始化
+              {t("settings.ai.badgeNotInstalled")}
             </span>
           )}
         </div>
@@ -371,14 +425,16 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
           <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs space-y-1">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[var(--text-muted)] shrink-0">隔离目录:</span>
+              <span className="text-[var(--text-muted)] shrink-0">
+                {t("settings.ai.dirLabel")}
+              </span>
               <span className="font-mono-num truncate text-[var(--text-primary)]">
-                {aiStatus?.scriptDir || "（仅 Tauri 桌面运行时可探测）"}
+                {aiStatus?.scriptDir || t("settings.ai.dirDesktopOnly")}
               </span>
             </div>
             {aiStatus?.message && (
               <div className="text-[11px] text-[var(--text-muted)]">
-                状态说明：{aiStatus.message}
+                {t("settings.ai.statusNote", { message: aiStatus.message })}
               </div>
             )}
           </div>
@@ -388,7 +444,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs pt-2 border-t border-[var(--border-subtle)]">
           <div className="space-y-2.5">
             <div className="font-medium text-[var(--text-primary)]">
-              环境安装选项
+              {t("settings.ai.installOptionsTitle")}
             </div>
             <label className="flex items-center gap-2 cursor-pointer">
               <input
@@ -402,7 +458,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   })
                 }
               />
-              <span>使用国内清华镜像源加速（推荐）</span>
+              <span>{t("settings.ai.chinaMirror")}</span>
             </label>
             <label className="flex items-center gap-2 cursor-pointer">
               <input
@@ -417,28 +473,28 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 }
               />
               <span>
-                启用 NVIDIA CUDA 显卡加速
+                {t("settings.ai.enableCuda")}
                 {aiStatus?.gpuAvailable && (
                   <span className="ml-1.5 text-emerald-600 dark:text-emerald-400">
-                    （已检测到 GPU）
+                    {t("settings.ai.gpuDetected")}
                   </span>
                 )}
               </span>
             </label>
             <p className="text-[11px] text-[var(--text-muted)]">
-              扩展以独立 Python 虚拟环境安装至本地数据目录，不会污染系统环境；开启 CUDA 将下载更大的 GPU 推理包。
+              {t("settings.ai.installHint")}
             </p>
           </div>
 
           <div className="space-y-3">
             <div className="font-medium text-[var(--text-primary)]">
-              默认光遇碎音过滤参数
+              {t("settings.ai.filterTitle")}
             </div>
 
             <div className="space-y-1">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[var(--text-muted)]">
-                  最小音符时长 (minNoteMs)
+                  {t("settings.ai.minNoteMs")}
                 </span>
                 <div className="flex items-center gap-1">
                   <input
@@ -460,7 +516,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     }}
                     className="w-16 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-right font-mono-num"
                   />
-                  <span className="text-[var(--text-muted)] font-mono-num">ms</span>
+                  <span className="text-[var(--text-muted)] font-mono-num">
+                    ms
+                  </span>
                 </div>
               </div>
               <input
@@ -482,7 +540,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             <div className="space-y-1">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[var(--text-muted)]">
-                  最小力度阈值 (minVel)
+                  {t("settings.ai.minVel")}
                 </span>
                 <input
                   type="number"
@@ -535,7 +593,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               ) : (
                 <Download className="w-3.5 h-3.5" />
               )}
-              {aiStatus?.installed ? "重新安装" : "一键初始化安装"}
+              {aiStatus?.installed
+                ? t("settings.ai.reinstallBtn")
+                : t("settings.ai.installBtn")}
             </button>
 
             {aiRunning && (
@@ -552,7 +612,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 className="inline-flex items-center gap-1 rounded-md border border-red-500/40 bg-[var(--bg-surface)] px-3 py-1.5 font-medium text-red-500 hover:bg-red-500/10 transition cursor-pointer disabled:opacity-50"
               >
                 <X className="w-3.5 h-3.5" />
-                {cancellingAi ? "取消中..." : "取消任务"}
+                {cancellingAi
+                  ? t("common.cancelling")
+                  : t("settings.ai.cancelBtn")}
               </button>
             )}
           </div>
@@ -572,7 +634,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             <RefreshCw
               className={`w-3.5 h-3.5 ${refreshingAi ? "animate-spin" : ""}`}
             />
-            刷新检测状态
+            {t("settings.ai.refreshBtn")}
           </button>
         </div>
 
@@ -582,8 +644,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             <div className="flex items-center justify-between gap-2">
               <span className="font-medium text-[var(--text-primary)]">
                 {aiProgress.task === "install"
-                  ? "正在初始化离线 AI 环境..."
-                  : "正在执行离线 AI 分轨转谱..."}
+                  ? t("settings.ai.progressInstall")
+                  : t("settings.ai.progressTranscribe")}
               </span>
               <span className="font-mono-num font-semibold text-[var(--accent-primary)]">
                 {aiProgressPercent}%
@@ -607,13 +669,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             <div className="flex items-start gap-2 min-w-0">
               <AlertTriangle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
               <span className="text-red-600 dark:text-red-400 break-words">
-                最近错误：{aiLastError}
+                {t("settings.ai.lastError", { error: aiLastError })}
               </span>
             </div>
             <button
               onClick={onDismissAiError}
               className="p-0.5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
-              title="关闭错误提示"
+              title={t("settings.ai.dismissErrorTooltip")}
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -621,12 +683,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         )}
       </section>
 
-      {/* Section 2: Steam PC 15-Key & 8-Key Binding Matrix + Self-Test */}
+      {/* Section 3: Steam PC 15-Key & 8-Key Binding Matrix + Self-Test */}
       <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-medium">
             <Keyboard className="w-4 h-4 text-[var(--accent-primary)]" />
-            Steam PC 物理键位映射（点击任意格子后按键盘即可重绑）
+            {t("settings.keybinds.title")}
           </div>
           <select
             value={settings.keybindPresetName}
@@ -642,17 +704,19 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           >
             {Object.entries(PRESETS_15).map(([id, p]) => (
               <option key={id} value={id}>
-                {p.label}
+                {t(p.labelKey)}
               </option>
             ))}
-            <option value="custom">自定义键位</option>
+            <option value="custom">
+              {t("settings.keybinds.presetCustom")}
+            </option>
           </select>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <div>
             <div className="text-xs text-[var(--text-muted)] mb-2">
-              15 键旋律乐器网格（3 × 5）
+              {t("settings.keybinds.grid15Title")}
             </div>
             <div className="grid grid-cols-5 gap-1.5">
               {settings.keys15.map((k, idx) => {
@@ -672,7 +736,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       #{idx}
                     </span>
                     <span className="text-xs font-semibold font-mono-num">
-                      {active ? "按键..." : k}
+                      {active ? t("settings.keybinds.pressKey") : k}
                     </span>
                   </button>
                 );
@@ -682,7 +746,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
           <div>
             <div className="text-xs text-[var(--text-muted)] mb-2">
-              8 键打击乐 / 手碟网格（2 × 4）
+              {t("settings.keybinds.grid8Title")}
             </div>
             <div className="grid grid-cols-4 gap-1.5">
               {settings.keys8.map((k, idx) => {
@@ -698,10 +762,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     }`}
                   >
                     <span className="text-[10px] text-[var(--text-muted)] font-mono-num">
-                      鼓{idx}
+                      {t("settings.keybinds.drumCell", { index: idx })}
                     </span>
                     <span className="text-xs font-semibold font-mono-num">
-                      {active ? "按键..." : k}
+                      {active ? t("settings.keybinds.pressKey") : k}
                     </span>
                   </button>
                 );
@@ -714,7 +778,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="text-[var(--text-muted)]">
-              实机核对：点击后 3 秒内切回 Steam 光遇乐器界面，依次轻按各键验证映射无错位
+              {t("settings.keybinds.selfTestHint")}
             </span>
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -723,7 +787,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 className="inline-flex items-center gap-1.5 rounded border border-[var(--accent-primary)] text-[var(--accent-primary)] px-3 py-1.5 font-medium hover:bg-[var(--accent-primary)]/10 transition cursor-pointer disabled:opacity-50"
               >
                 <Play className="w-3.5 h-3.5" />
-                3 秒后向游戏发送 15 键自检
+                {t("settings.keybinds.test15Btn")}
               </button>
               <button
                 disabled={testingGrid !== null}
@@ -731,7 +795,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 className="inline-flex items-center gap-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
               >
                 <Play className="w-3.5 h-3.5" />
-                3 秒后向游戏发送 8 键自检
+                {t("settings.keybinds.test8Btn")}
               </button>
             </div>
           </div>
@@ -744,17 +808,17 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         </div>
       </section>
 
-      {/* Section 3: Audio Loopback, Offset & Humanize */}
+      {/* Section 4: Audio Loopback, Offset & Humanize */}
       <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 space-y-4">
         <div className="flex items-center gap-2 text-sm font-medium">
           <Sliders className="w-4 h-4 text-[var(--accent-primary)]" />
-          WASAPI 音频回环、延迟偏移与拟人化配置
+          {t("settings.audio.title")}
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
           <div className="space-y-1.5">
             <label className="text-[var(--text-muted)] block">
-              系统音频回环设备
+              {t("settings.audio.deviceLabel")}
             </label>
             <select
               value={settings.sync.audioDeviceId ?? ""}
@@ -765,10 +829,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               }
               className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5"
             >
-              <option value="">默认系统输出设备</option>
+              <option value="">{t("settings.audio.deviceDefault")}</option>
               {audioDevices.map((dev) => (
                 <option key={dev.id} value={dev.id}>
-                  {dev.name} {dev.isDefault ? "(默认)" : ""}
+                  {dev.name}{" "}
+                  {dev.isDefault ? t("settings.audio.deviceDefaultTag") : ""}
                 </option>
               ))}
             </select>
@@ -777,7 +842,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           <div className="space-y-1.5">
             <div className="flex justify-between">
               <span className="text-[var(--text-muted)]">
-                留影音频对拍延迟偏移 (Offset)
+                {t("settings.audio.offsetLabel")}
               </span>
               <span className="font-mono-num font-semibold">
                 {settings.sync.userOffsetMs > 0 ? "+" : ""}
@@ -798,7 +863,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               className="w-full accent-[var(--accent-primary)]"
             />
             <p className="text-[11px] text-[var(--text-muted)]">
-              负值代表提前发键以抵消游戏音频与输入缓冲延迟（默认 -35ms）。
+              {t("settings.audio.offsetHint")}
             </p>
           </div>
         </div>
@@ -813,8 +878,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   patchSettings((d) => (d.humanize.enabled = e.target.checked))
                 }
               />
-              开启拟人化微抖动（±{settings.humanize.onsetJitterMs}ms 起音 / ±
-              {settings.humanize.durationJitterMs}ms 时长）
+              {t("settings.audio.humanizeLabel", {
+                onset: settings.humanize.onsetJitterMs,
+                duration: settings.humanize.durationJitterMs,
+              })}
             </label>
             <label className="flex items-center gap-1.5 cursor-pointer">
               <input
@@ -826,7 +893,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   )
                 }
               />
-              仅在 {settings.targetProcessName} 前台激活时发键（防误打字）
+              {t("settings.audio.focusGuardLabel", {
+                process: settings.targetProcessName,
+              })}
             </label>
           </div>
 
@@ -838,7 +907,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               try {
                 const res = await onCalibrateKey();
                 setCalibMsg(
-                  `识别成功：${res.keyName} 大调 · 第 ${res.octave} 八度 (${res.f0Hz} Hz, 置信度 ${(res.confidence * 100).toFixed(1)}%)`
+                  t("settings.audio.calibrateResult", {
+                    key: res.keyName,
+                    octave: res.octave,
+                    hz: res.f0Hz,
+                    confidence: (res.confidence * 100).toFixed(1),
+                  })
                 );
               } catch (err) {
                 setCalibMsg(String(err));
@@ -850,8 +924,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           >
             <Mic className="w-3.5 h-3.5" />
             {calibrating
-              ? "听音检测中..."
-              : `测试听音校 Key (当前 ${KEY_NAMES[settings.sync.detectedSceneKey]})`}
+              ? t("settings.audio.calibrating")
+              : t("settings.audio.calibrateBtn", {
+                  key: KEY_NAMES[settings.sync.detectedSceneKey],
+                })}
           </button>
         </div>
 
@@ -862,24 +938,33 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         )}
       </section>
 
-      {/* Section 4: Global Hotkeys Reference */}
+      {/* Section 5: Global Hotkeys Reference */}
       <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 space-y-2">
-        <div className="text-sm font-medium">全局热键规划</div>
+        <div className="text-sm font-medium">{t("settings.hotkeys.title")}</div>
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
           {[
-            { label: "一键听音校 Key", key: settings.hotkeys.calibrateKey },
-            { label: "展开 / 收起悬浮窗", key: settings.hotkeys.toggleOverlay },
             {
-              label: "开始 / 暂停 / 待命监听",
+              label: t("settings.hotkeys.calibrateKey"),
+              key: settings.hotkeys.calibrateKey,
+            },
+            {
+              label: t("settings.hotkeys.toggleOverlay"),
+              key: settings.hotkeys.toggleOverlay,
+            },
+            {
+              label: t("settings.hotkeys.playOrArm"),
               key: settings.hotkeys.playOrArm,
             },
-            { label: "全局紧急停止", key: settings.hotkeys.emergencyStop },
             {
-              label: "上一轴 / 下一轴",
+              label: t("settings.hotkeys.emergencyStop"),
+              key: settings.hotkeys.emergencyStop,
+            },
+            {
+              label: t("settings.hotkeys.switchTrack"),
               key: `${settings.hotkeys.prevTrack} / ${settings.hotkeys.nextTrack}`,
             },
             {
-              label: "切换可视化跟练网格",
+              label: t("settings.hotkeys.toggleGuide"),
               key: settings.hotkeys.toggleGuide,
             },
           ].map((h) => (
@@ -896,12 +981,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         </div>
       </section>
 
-      {/* Section 5: Diagnostics Logs & Data Directory */}
+      {/* Section 6: Diagnostics Logs & Data Directory */}
       <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-medium">
             <Terminal className="w-4 h-4 text-[var(--accent-primary)]" />
-            诊断日志与数据目录
+            {t("settings.diag.title")}
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -910,7 +995,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               className="inline-flex items-center gap-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer"
             >
               <FolderOpen className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
-              打开数据目录（日志与采音）
+              {t("settings.diag.openDirBtn")}
             </button>
             <button
               disabled={loadingLogs}
@@ -920,7 +1005,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <RefreshCw
                 className={`w-3.5 h-3.5 ${loadingLogs ? "animate-spin" : ""}`}
               />
-              刷新最近日志
+              {t("settings.diag.refreshLogsBtn")}
             </button>
             <button
               onClick={() => {
@@ -934,12 +1019,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             >
               {logsExpanded ? (
                 <>
-                  收起日志
+                  {t("settings.diag.collapseLogs")}
                   <ChevronUp className="w-3.5 h-3.5" />
                 </>
               ) : (
                 <>
-                  展开日志
+                  {t("settings.diag.expandLogs")}
                   <ChevronDown className="w-3.5 h-3.5" />
                 </>
               )}
@@ -948,10 +1033,134 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         </div>
 
         <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs flex items-center justify-between gap-2">
-          <span className="text-[var(--text-muted)] shrink-0">本地数据目录:</span>
-          <span className="font-mono-num truncate text-[var(--text-primary)]">
-            {dataDirPath || "（仅 Tauri 桌面运行时可用）"}
+          <span className="text-[var(--text-muted)] shrink-0">
+            {t("settings.diag.dirLabel")}
           </span>
+          <span className="font-mono-num truncate text-[var(--text-primary)]">
+            {dataDirPath || t("settings.diag.dirDesktopOnly")}
+          </span>
+        </div>
+
+        {/* One-click Redacted GitHub Issue Entry */}
+        <div className="rounded-lg border border-[var(--accent-primary)]/30 bg-[var(--accent-primary)]/6 p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="space-y-0.5 min-w-0 flex-1">
+            <div className="font-medium text-[var(--text-primary)] flex items-center gap-1.5">
+              <Bug className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
+              <span>{t("settings.diag.reportIssueBtn")}</span>
+            </div>
+            <p className="text-[11px] text-[var(--text-muted)]">
+              {t("settings.diag.reportIssueHint")}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenFeedback}
+            className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3.5 py-1.5 font-medium hover:opacity-90 transition cursor-pointer shrink-0"
+          >
+            <Bug className="w-3.5 h-3.5" />
+            {t("settings.diag.reportIssueBtn")}
+          </button>
+        </div>
+
+        {/* Optional GitHub Fine-grained PAT Config Row */}
+        <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+              <KeyRound className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+              <span>{t("settings.diag.tokenTitle")}</span>
+            </div>
+            {githubTokenStatus.configured ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 px-2.5 py-0.5 text-[11px] font-mono-num font-medium">
+                <CheckCircle2 className="w-3 h-3" />
+                {t("settings.diag.tokenConfigured", {
+                  preview: githubTokenStatus.maskedPreview ?? "****",
+                })}
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-muted)] text-[var(--text-muted)] border border-[var(--border-subtle)] px-2.5 py-0.5 text-[11px]">
+                {t("settings.diag.tokenNotConfigured")}
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              disabled={savingGithubToken}
+              value={githubTokenInput}
+              onChange={(e) => setGithubTokenInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (
+                  e.key === "Enter" &&
+                  githubTokenInput.trim() &&
+                  !savingGithubToken
+                ) {
+                  e.preventDefault();
+                  void (async () => {
+                    setSavingGithubToken(true);
+                    try {
+                      const ok = await onSaveGithubToken(
+                        githubTokenInput.trim()
+                      );
+                      if (ok) setGithubTokenInput("");
+                    } finally {
+                      setSavingGithubToken(false);
+                    }
+                  })();
+                }
+              }}
+              placeholder={t("settings.diag.tokenPlaceholder")}
+              className="flex-1 min-w-[220px] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-3 py-1.5 text-xs font-mono-num outline-none focus:border-[var(--accent-primary)]"
+            />
+            <button
+              type="button"
+              disabled={savingGithubToken || !githubTokenInput.trim()}
+              onClick={async () => {
+                const trimmed = githubTokenInput.trim();
+                if (!trimmed) return;
+                setSavingGithubToken(true);
+                try {
+                  const ok = await onSaveGithubToken(trimmed);
+                  if (ok) setGithubTokenInput("");
+                } finally {
+                  setSavingGithubToken(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3 py-1.5 font-medium hover:opacity-90 transition cursor-pointer disabled:opacity-50"
+            >
+              {savingGithubToken && (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              )}
+              {t("settings.diag.tokenSaveBtn")}
+            </button>
+            <button
+              type="button"
+              disabled={
+                savingGithubToken ||
+                (!githubTokenStatus.configured && !githubTokenInput)
+              }
+              onClick={async () => {
+                setSavingGithubToken(true);
+                try {
+                  const ok = await onSaveGithubToken("");
+                  if (ok) setGithubTokenInput("");
+                } finally {
+                  setSavingGithubToken(false);
+                }
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1.5 font-medium text-[var(--text-muted)] hover:text-red-500 hover:border-red-500/40 transition cursor-pointer disabled:opacity-50"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              {t("settings.diag.tokenClearBtn")}
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+            <ShieldCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+            <span>{t("settings.diag.tokenPrivacyNote")}</span>
+          </div>
         </div>
 
         {diagMsg && (
@@ -964,7 +1173,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 max-h-64 overflow-y-auto font-mono-num text-[11px] leading-relaxed space-y-0.5">
             {logs.length === 0 ? (
               <div className="text-[var(--text-muted)]">
-                暂无日志记录，点击「刷新最近日志」拉取最近 60 条运行日志。
+                {t("settings.diag.emptyLogs")}
               </div>
             ) : (
               logs.map((line, i) => (

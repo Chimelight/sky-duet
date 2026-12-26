@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  ClipboardCopy,
   Copy,
   Download,
   Drum,
@@ -8,6 +9,7 @@ import {
   Layers,
   Merge,
   Play,
+  RefreshCw,
   Save,
   Scissors,
   Square,
@@ -31,6 +33,7 @@ import {
   type Track,
 } from "../types";
 import { auditionEngine } from "../lib/audioEngine";
+import { useI18n, type TranslationKey } from "../lib/i18n";
 
 interface StudioPageProps {
   analysis: ProjectAnalysisResponse | null;
@@ -42,19 +45,21 @@ interface StudioPageProps {
   onDuplicateTrack: (trackId: string) => Promise<void>;
   onMergeTracks: (trackIds: string[]) => Promise<void>;
   onExportProject: () => Promise<void>;
+  onCopyProjectPath: () => Promise<void>;
+  onReloadFromDisk: () => Promise<void>;
   onSaveDrumProfile: (profile: DrumInstrumentProfile) => Promise<void>;
   onOpenOverlay: () => void;
 }
 
-const GM_DRUM_LABELS: Array<{ gm: number; label: string }> = [
-  { gm: 36, label: "底鼓 (Kick)" },
-  { gm: 38, label: "军鼓 (Snare)" },
-  { gm: 37, label: "鼓边 (Rim)" },
-  { gm: 41, label: "低通鼓 (Low Tom)" },
-  { gm: 42, label: "闭镲 (Closed Hat)" },
-  { gm: 46, label: "开镲 / 吊镲" },
-  { gm: 45, label: "中通鼓 (Mid Tom)" },
-  { gm: 48, label: "高通鼓 (High Tom)" },
+const GM_DRUM_ITEMS: Array<{ gm: number; labelKey: TranslationKey }> = [
+  { gm: 36, labelKey: "drum.gm.kick" },
+  { gm: 38, labelKey: "drum.gm.snare" },
+  { gm: 37, labelKey: "drum.gm.rim" },
+  { gm: 41, labelKey: "drum.gm.lowTom" },
+  { gm: 42, labelKey: "drum.gm.closedHat" },
+  { gm: 46, labelKey: "drum.gm.openHat" },
+  { gm: 45, labelKey: "drum.gm.midTom" },
+  { gm: 48, labelKey: "drum.gm.highTom" },
 ];
 
 interface MiniPianoRollSvgProps {
@@ -150,9 +155,12 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   onDuplicateTrack,
   onMergeTracks,
   onExportProject,
+  onCopyProjectPath,
+  onReloadFromDisk,
   onSaveDrumProfile,
   onOpenOverlay,
 }) => {
+  const { t, instrumentName, drumPadLabel } = useI18n();
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
   const [checkedMergeIds, setCheckedMergeIds] = useState<string[]>([]);
   const [soloTrackId, setSoloTrackId] = useState<string | null>(null);
@@ -160,6 +168,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const [auditionMs, setAuditionMs] = useState(0);
   const [speed, setSpeed] = useState(1.0);
   const [exporting, setExporting] = useState(false);
+  const [copyingPath, setCopyingPath] = useState(false);
+  const [reloadingDisk, setReloadingDisk] = useState(false);
   const [savingDrumProfile, setSavingDrumProfile] = useState(false);
 
   const project = analysis?.project ?? null;
@@ -167,7 +177,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const activeTrack: Track | null = useMemo(() => {
     if (!project || project.tracks.length === 0) return null;
     return (
-      project.tracks.find((t) => t.id === selectedTrackId) ?? project.tracks[0]
+      project.tracks.find((tr) => tr.id === selectedTrackId) ?? project.tracks[0]
     );
   }, [project, selectedTrackId]);
 
@@ -189,11 +199,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       <div className="h-full flex flex-col items-center justify-center text-[var(--text-muted)] p-8 text-center">
         <Layers className="w-10 h-10 mb-3 opacity-40" />
         <p className="text-sm font-medium text-[var(--text-primary)]">
-          尚未打开工程
+          {t("studio.empty.title")}
         </p>
-        <p className="text-xs mt-1">
-          请先前往左侧「曲库」导入 MIDI/琴谱，或加载内置演示曲。
-        </p>
+        <p className="text-xs mt-1">{t("studio.empty.desc")}</p>
       </div>
     );
   }
@@ -239,7 +247,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     }
 
     const items = analysis.mappedTracks.map((rep) => {
-      const tr = project.tracks.find((t) => t.id === rep.trackId);
+      const tr = project.tracks.find((x) => x.id === rep.trackId);
       const inst = instMap.get(rep.instrumentId) ?? instruments[0];
       const muted = soloTrackId
         ? rep.trackId !== soloTrackId
@@ -261,7 +269,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const updateTrackMapping = (patch: Partial<Track["mapping"]>) => {
     if (!activeTrack) return;
     mutateProject((draft) => {
-      const tr = draft.tracks.find((t) => t.id === activeTrack.id);
+      const tr = draft.tracks.find((x) => x.id === activeTrack.id);
       if (!tr) return;
       tr.mapping = { ...tr.mapping, ...patch };
     });
@@ -346,7 +354,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       {/* Top Project Bar */}
       <header className="shrink-0 flex flex-wrap items-center justify-between gap-3 px-5 py-3 border-b border-[var(--border-subtle)] bg-[var(--bg-card)]">
         <div className="flex items-center gap-3 min-w-0">
-          <h2 className="font-semibold text-sm truncate">{project.meta.title}</h2>
+          <h2 className="font-semibold text-sm truncate">
+            {project.meta.title}
+          </h2>
           <span className="text-xs text-[var(--text-muted)] font-mono-num shrink-0">
             {project.meta.bpm} BPM · {formatTimeMs(project.meta.durationMs)}
           </span>
@@ -362,7 +372,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                 : "text-[var(--text-muted)]"
             }`}
           >
-            公共独奏（无时长上限）
+            {t("studio.mode.solo")}
           </button>
           <button
             onClick={() => mutateProject((d) => (d.playMode = "duet"))}
@@ -372,13 +382,17 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                 : "text-[var(--text-muted)]"
             }`}
           >
-            留影合奏（{Math.round(project.duetClip.maxLimitMs / 1000)}s 窗）
+            {t("studio.mode.duet", {
+              seconds: Math.round(project.duetClip.maxLimitMs / 1000),
+            })}
           </button>
         </div>
 
         {/* Key Tuning & Export */}
-        <div className="flex items-center gap-2 text-xs">
-          <span className="text-[var(--text-muted)]">目标大调:</span>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="text-[var(--text-muted)]">
+            {t("studio.targetKey")}
+          </span>
           <select
             value={project.tuning.targetKey}
             onChange={(e) =>
@@ -390,9 +404,11 @@ export const StudioPage: React.FC<StudioPageProps> = ({
           >
             {KEY_NAMES.map((k, idx) => (
               <option key={k} value={idx}>
-                {k} 大调
+                {t("common.majorKey", { key: k })}
                 {idx === analysis.bestKey
-                  ? ` (推荐 ${Math.round(analysis.bestHitRate * 100)}%)`
+                  ? ` ${t("studio.keyRecommended", {
+                      rate: Math.round(analysis.bestHitRate * 100),
+                    })}`
                   : ""}
               </option>
             ))}
@@ -409,10 +425,46 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               }
             }}
             className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
-            title="导出当前完整分轴与映射工程为 .skyduet 文件"
+            title={t("studio.exportTooltip")}
           >
             <Download className="w-3.5 h-3.5" />
-            导出 .skyduet
+            {t("studio.exportButton")}
+          </button>
+
+          <button
+            disabled={copyingPath}
+            onClick={async () => {
+              setCopyingPath(true);
+              try {
+                await onCopyProjectPath();
+              } finally {
+                setCopyingPath(false);
+              }
+            }}
+            className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
+            title={t("studio.copyPathTooltip")}
+          >
+            <ClipboardCopy className="w-3.5 h-3.5" />
+            {t("studio.copyPathButton")}
+          </button>
+
+          <button
+            disabled={reloadingDisk}
+            onClick={async () => {
+              setReloadingDisk(true);
+              try {
+                await onReloadFromDisk();
+              } finally {
+                setReloadingDisk(false);
+              }
+            }}
+            className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
+            title={t("studio.reloadDiskTooltip")}
+          >
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${reloadingDisk ? "animate-spin" : ""}`}
+            />
+            {t("studio.reloadDiskButton")}
           </button>
         </div>
       </header>
@@ -426,15 +478,20 @@ export const StudioPage: React.FC<StudioPageProps> = ({
             <div className="shrink-0 p-4 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-xs font-medium">
-                  <span>留影时间窗 & 自动 Highlight 推荐</span>
+                  <span>{t("studio.clip.title")}</span>
                   <span className="text-[var(--text-muted)] font-mono-num">
                     ({formatTimeMs(project.duetClip.startMs)} –{" "}
-                    {formatTimeMs(project.duetClip.endMs)}, 有效{" "}
-                    {Math.round(clipDuration / 1000)}s)
+                    {formatTimeMs(project.duetClip.endMs)},{" "}
+                    {t("studio.clip.effectiveDuration", {
+                      seconds: Math.round(clipDuration / 1000),
+                    })}
+                    )
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5 text-xs">
-                  <span className="text-[var(--text-muted)]">留影上限:</span>
+                  <span className="text-[var(--text-muted)]">
+                    {t("studio.clip.limitLabel")}
+                  </span>
                   {[60_000, 30_000].map((lim) => (
                     <button
                       key={lim}
@@ -488,7 +545,11 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                         #{h.rank} {formatTimeMs(h.startMs)}–
                         {formatTimeMs(h.endMs)}{" "}
                         <span className="text-[var(--accent-primary)]">
-                          ({Math.round(h.totalScore * 100)}分)
+                          (
+                          {t("studio.clip.score", {
+                            score: Math.round(h.totalScore * 100),
+                          })}
+                          )
                         </span>
                       </div>
                       <div className="text-[11px] text-[var(--text-muted)] line-clamp-1">
@@ -511,7 +572,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   />
                 </div>
                 <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] font-mono-num">
-                  <span>起点调整:</span>
+                  <span>{t("studio.clip.startOffset")}</span>
                   <input
                     type="range"
                     min={0}
@@ -540,13 +601,10 @@ export const StudioPage: React.FC<StudioPageProps> = ({
           ) : (
             <div className="shrink-0 px-4 py-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] flex items-center justify-between text-xs">
               <span>
-                <strong>公共现场完整独奏模式</strong>
-                ：已自动将选中的旋律轨按主旋律优先合并为单条 15 键独奏轨（上限 4
-                并发键，共{" "}
-                <span className="font-mono-num font-semibold">
-                  {analysis.soloMixdownReport?.mappedNotes ?? 0}
-                </span>{" "}
-                音符）。
+                <strong>{t("studio.soloBanner.title")}</strong>
+                {t("studio.soloBanner.desc", {
+                  notes: analysis.soloMixdownReport?.mappedNotes ?? 0,
+                })}
               </span>
             </div>
           )}
@@ -554,27 +612,27 @@ export const StudioPage: React.FC<StudioPageProps> = ({
           {/* Track List Toolbar */}
           <div className="shrink-0 flex items-center justify-between px-4 py-2 border-b border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs">
             <span className="font-medium">
-              演奏轴列表（共 {project.tracks.length} 轨，含迷你音符卷帘预览）
+              {t("studio.tracks.header", { count: project.tracks.length })}
             </span>
             <div className="flex items-center gap-1.5">
               {activeTrack && activeTrack.sourceKind === "pitched" && (
                 <button
                   onClick={() => void onSplitTrack(activeTrack.id)}
                   className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2 py-1 hover:bg-[var(--bg-muted)] cursor-pointer"
-                  title="将单轨钢琴谱智能拆为主旋律 / 低音 / 和声"
+                  title={t("studio.tracks.splitTooltip")}
                 >
                   <Scissors className="w-3.5 h-3.5" />
-                  智能拆轴
+                  {t("studio.tracks.split")}
                 </button>
               )}
               {activeTrack && (
                 <button
                   onClick={() => void onDuplicateTrack(activeTrack.id)}
                   className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2 py-1 hover:bg-[var(--bg-muted)] cursor-pointer"
-                  title="无损复制当前轨道（例如复制主旋律改绑鼓或小提琴）"
+                  title={t("studio.tracks.duplicateTooltip")}
                 >
                   <Copy className="w-3.5 h-3.5" />
-                  复制轴
+                  {t("studio.tracks.duplicate")}
                 </button>
               )}
               {checkedMergeIds.length >= 2 && (
@@ -586,7 +644,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   className="inline-flex items-center gap-1 rounded bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-2 py-1 cursor-pointer"
                 >
                   <Merge className="w-3.5 h-3.5" />
-                  合并已选 ({checkedMergeIds.length})
+                  {t("studio.tracks.mergeSelected", {
+                    count: checkedMergeIds.length,
+                  })}
                 </button>
               )}
             </div>
@@ -642,7 +702,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                       className="accent-[var(--accent-primary)]"
                     />
 
-                    <div className="w-16 shrink-0">
+                    <div className="w-20 shrink-0">
                       <span
                         className={`inline-block text-[11px] px-1.5 py-0.5 rounded font-mono-num font-medium ${
                           tr.isAnchorTrack
@@ -650,7 +710,11 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                             : "bg-[var(--bg-muted)] text-[var(--text-muted)]"
                         }`}
                       >
-                        {tr.isAnchorTrack ? "录1基准" : `录${tr.recordOrder}`}
+                        {tr.isAnchorTrack
+                          ? t("studio.track.anchorBadge")
+                          : t("studio.track.orderBadge", {
+                              order: tr.recordOrder,
+                            })}
                       </span>
                     </div>
 
@@ -660,31 +724,41 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                           {tr.name}
                         </span>
                         <span className="text-[11px] px-1.5 py-0.5 rounded border border-[var(--border-subtle)] text-[var(--text-muted)]">
-                          {inst?.nameZh ?? tr.mapping.targetInstrumentId}
+                          {instrumentName(inst, tr.mapping.targetInstrumentId)}
                         </span>
                         {isDrumMode && (
                           <span className="inline-flex items-center gap-0.5 text-[11px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
                             <Drum className="w-3 h-3" />
                             {tr.mapping.mode === "melody_to_drum_8key"
-                              ? "旋律转8键鼓"
-                              : "8键鼓"}
+                              ? t("studio.track.modeMelodyToDrum")
+                              : t("studio.track.modeDrum8")}
                           </span>
                         )}
                         {isSampled && (
                           <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-500">
-                            实机真音
+                            {t("studio.track.sampledBadge")}
                           </span>
                         )}
                       </div>
 
                       <div className="mt-1 flex items-center gap-3 text-[11px] text-[var(--text-muted)] font-mono-num">
-                        <span>有效音符: {rep?.mappedNotes ?? 0}</span>
+                        <span>
+                          {t("studio.track.mappedNotes", {
+                            count: rep?.mappedNotes ?? 0,
+                          })}
+                        </span>
                         {rep && rep.foldRatio > 0 && (
                           <span className="text-amber-500">
-                            折叠: {Math.round(rep.foldRatio * 100)}%
+                            {t("studio.track.foldedRatio", {
+                              percent: Math.round(rep.foldRatio * 100),
+                            })}
                           </span>
                         )}
-                        <span>首音: {rep?.firstNoteMs ?? 0}ms</span>
+                        <span>
+                          {t("studio.track.firstNote", {
+                            ms: rep?.firstNoteMs ?? 0,
+                          })}
+                        </span>
                       </div>
                     </div>
 
@@ -705,7 +779,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                             ? "border-red-500/40 bg-red-500/10 text-red-500"
                             : "border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                         }`}
-                        title="静音 (M)"
+                        title={t("studio.track.muteTooltip")}
                       >
                         {tr.muted ? (
                           <VolumeX className="w-3.5 h-3.5" />
@@ -715,14 +789,16 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                       </button>
                       <button
                         onClick={() =>
-                          setSoloTrackId((prev) => (prev === tr.id ? null : tr.id))
+                          setSoloTrackId((prev) =>
+                            prev === tr.id ? null : tr.id
+                          )
                         }
                         className={`px-2 py-1 rounded border text-xs font-mono-num cursor-pointer ${
                           soloTrackId === tr.id
                             ? "border-amber-500 bg-amber-500/15 text-amber-500 font-semibold"
                             : "border-[var(--border-subtle)] text-[var(--text-muted)]"
                         }`}
-                        title="独奏试听 (S)"
+                        title={t("studio.track.soloTooltip")}
                       >
                         S
                       </button>
@@ -734,7 +810,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                             })
                           }
                           className="p-1.5 rounded border border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-red-500 cursor-pointer"
-                          title="删除此轴"
+                          title={t("studio.track.deleteTooltip")}
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -755,8 +831,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     ) : (
                       <div className="h-full flex items-center justify-center text-[10px] text-[var(--text-muted)]">
                         {project.playMode === "duet"
-                          ? "当前留影切片内无音符"
-                          : "暂无已映射音符"}
+                          ? t("studio.track.emptyClip")
+                          : t("studio.track.emptyNotes")}
                       </div>
                     )}
 
@@ -771,7 +847,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
                     <span className="pointer-events-none absolute right-1.5 bottom-0.5 text-[9px] font-mono-num text-[var(--text-muted)]/75">
                       {project.playMode === "duet"
-                        ? `切片 ${formatTimeMs(clipDuration)}`
+                        ? t("studio.track.clipTag", {
+                            duration: formatTimeMs(clipDuration),
+                          })
                         : formatTimeMs(rowTotalMs)}
                     </span>
                   </div>
@@ -790,12 +868,12 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                 {auditionPlaying ? (
                   <>
                     <Square className="w-3.5 h-3.5" />
-                    停止试听
+                    {t("studio.footer.stopAudition")}
                   </>
                 ) : (
                   <>
                     <Play className="w-3.5 h-3.5" />
-                    本地混音试听
+                    {t("studio.footer.startAudition")}
                   </>
                 )}
               </button>
@@ -824,7 +902,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               onClick={onOpenOverlay}
               className="inline-flex items-center gap-1.5 rounded-md border border-[var(--accent-primary)] text-[var(--accent-primary)] px-3.5 py-1.5 text-xs font-medium hover:bg-[var(--accent-primary)]/10 cursor-pointer"
             >
-              切入游戏悬浮窗录制
+              {t("studio.footer.openOverlay")}
               <ExternalLink className="w-3.5 h-3.5" />
             </button>
           </footer>
@@ -836,7 +914,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
             <>
               <div>
                 <div className="text-xs text-[var(--text-muted)]">
-                  当前选中轴
+                  {t("studio.inspector.selectedTrack")}
                 </div>
                 <input
                   value={activeTrack.name}
@@ -854,7 +932,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               {/* Target Instrument Selector */}
               <div className="space-y-1.5">
                 <label className="text-xs font-medium block">
-                  绑定光遇乐器
+                  {t("studio.inspector.instrumentLabel")}
                 </label>
                 <select
                   value={activeTrack.mapping.targetInstrumentId}
@@ -863,14 +941,20 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                 >
                   {instruments.map((inst) => (
                     <option key={inst.id} value={inst.id}>
-                      {inst.nameZh} ({inst.keyCount}键
-                      {inst.supportsSustain ? "·延音" : ""}
-                      {sampledIds.has(inst.id) ? "·已自采" : ""})
+                      {instrumentName(inst)} (
+                      {t("common.keyCount", { count: inst.keyCount })}
+                      {inst.supportsSustain
+                        ? t("studio.inspector.instrumentSustainTag")
+                        : ""}
+                      {sampledIds.has(inst.id)
+                        ? t("studio.inspector.instrumentSampledTag")
+                        : ""}
+                      )
                     </option>
                   ))}
                 </select>
                 <p className="text-[11px] text-[var(--text-muted)]">
-                  可随时将任意主旋律轴改绑为「预言鼓 / 常规手鼓」实现全鼓敲主旋律，原始音符无损保留。
+                  {t("studio.inspector.instrumentHint")}
                 </p>
               </div>
 
@@ -881,9 +965,13 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   {/* Bound Drum 8-Key Pad Labels Preview */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-xs">
-                      <span className="font-medium">当前鼓 8 键听感档案</span>
+                      <span className="font-medium">
+                        {t("studio.inspector.drumProfileTitle")}
+                      </span>
                       <span className="text-[10px] text-[var(--text-muted)]">
-                        {activeDrumProfile ? "已标定" : "默认档案"}
+                        {activeDrumProfile
+                          ? t("studio.inspector.drumProfileCalibrated")
+                          : t("studio.inspector.drumProfileDefault")}
                       </span>
                     </div>
                     <div className="grid grid-cols-4 gap-1">
@@ -891,22 +979,32 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                         const drumInst = instMap.get(
                           activeTrack.mapping.targetInstrumentId
                         );
+                        const displayLbl = drumPadLabel(lbl);
                         return (
                           <button
                             key={idx}
                             onClick={() => {
                               if (drumInst) {
-                                void auditionEngine.previewKey(drumInst, idx, 0);
+                                void auditionEngine.previewKey(
+                                  drumInst,
+                                  idx,
+                                  0
+                                );
                               }
                             }}
                             className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-muted)] px-1 py-1 text-center cursor-pointer transition"
-                            title={`点击试听 键 ${idx}（${lbl}）`}
+                            title={t("studio.inspector.drumPadPreviewTooltip", {
+                              index: idx,
+                              label: displayLbl,
+                            })}
                           >
                             <div className="text-[9px] font-mono-num text-[var(--text-muted)]">
-                              键{idx}
+                              {t("studio.inspector.drumPadTitle", {
+                                index: idx,
+                              })}
                             </div>
                             <div className="text-[11px] font-medium truncate">
-                              {lbl}
+                              {displayLbl}
                             </div>
                           </button>
                         );
@@ -916,7 +1014,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
                   <div className="space-y-1.5">
                     <label className="text-xs font-medium block">
-                      8 键鼓映射模式
+                      {t("studio.inspector.drumModeLabel")}
                     </label>
                     <select
                       value={activeTrack.mapping.mode}
@@ -933,10 +1031,12 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                       className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs"
                     >
                       {activeTrack.sourceKind === "gm_percussion" && (
-                        <option value="gm_drum_8key">GM 标准鼓轨映射</option>
+                        <option value="gm_drum_8key">
+                          {t("studio.inspector.drumModeGm")}
+                        </option>
                       )}
                       <option value="melody_to_drum_8key">
-                        旋律转 8 键鼓（全鼓打主旋律）
+                        {t("studio.inspector.drumModeMelody")}
                       </option>
                     </select>
                   </div>
@@ -944,17 +1044,17 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   {activeTrack.mapping.mode === "melody_to_drum_8key" ? (
                     <div className="space-y-1.5">
                       <label className="text-xs font-medium block">
-                        旋律转鼓策略
+                        {t("studio.inspector.m2dStrategyLabel")}
                       </label>
                       {(
                         [
                           {
                             id: "pitch_buckets",
-                            label: "按音高轮廓分桶（低沉→清脆 0–7）",
+                            label: t("studio.inspector.m2dPitchBuckets"),
                           },
                           {
                             id: "beat_accent",
-                            label: "按节拍强弱（强拍底鼓 / 反拍军鼓）",
+                            label: t("studio.inspector.m2dBeatAccent"),
                           },
                         ] as Array<{ id: MelodyToDrumStrategy; label: string }>
                       ).map((opt) => (
@@ -983,14 +1083,25 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     <>
                       <div className="space-y-1.5">
                         <label className="text-xs font-medium block">
-                          节奏密度简化
+                          {t("studio.inspector.drumSimplifyLabel")}
                         </label>
                         <div className="grid grid-cols-3 gap-1.5 text-xs">
                           {(
                             [
-                              { id: "full", label: "完整" },
-                              { id: "medium", label: "适中" },
-                              { id: "backbone", label: "骨架" },
+                              {
+                                id: "full",
+                                label: t("studio.inspector.drumSimplifyFull"),
+                              },
+                              {
+                                id: "medium",
+                                label: t("studio.inspector.drumSimplifyMedium"),
+                              },
+                              {
+                                id: "backbone",
+                                label: t(
+                                  "studio.inspector.drumSimplifyBackbone"
+                                ),
+                              },
                             ] as Array<{ id: DrumSimplifyLevel; label: string }>
                           ).map((lvl) => (
                             <button
@@ -1015,10 +1126,10 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
                       <div className="space-y-1.5">
                         <label className="text-xs font-medium block">
-                          GM 鼓件 → 光遇 8 键
+                          {t("studio.inspector.gmMapLabel")}
                         </label>
                         <div className="space-y-1.5">
-                          {GM_DRUM_LABELS.map(({ gm, label }) => {
+                          {GM_DRUM_ITEMS.map(({ gm, labelKey }) => {
                             const effectiveMap =
                               resolveEffectiveDrumMap(activeTrack);
                             const currentPad = effectiveMap[gm] ?? 0;
@@ -1031,7 +1142,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                                 className="flex items-center justify-between text-xs gap-2"
                               >
                                 <span className="text-[var(--text-muted)] truncate">
-                                  {label}
+                                  {t(labelKey)}
                                 </span>
                                 <div className="flex items-center gap-1 shrink-0">
                                   <select
@@ -1047,7 +1158,10 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                                   >
                                     {[0, 1, 2, 3, 4, 5, 6, 7].map((k) => (
                                       <option key={k} value={k}>
-                                        键{k}·{activeDrumPadLabels[k]}
+                                        {t("studio.inspector.drumPadTitle", {
+                                          index: k,
+                                        })}
+                                        ·{drumPadLabel(activeDrumPadLabels[k])}
                                       </option>
                                     ))}
                                   </select>
@@ -1062,7 +1176,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                                       }
                                       className="px-1.5 py-0.5 rounded border border-[var(--border-subtle)] hover:bg-[var(--bg-muted)] cursor-pointer"
                                     >
-                                      听
+                                      {t("studio.inspector.previewBtn")}
                                     </button>
                                   )}
                                 </div>
@@ -1078,8 +1192,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                         >
                           <Save className="w-3.5 h-3.5" />
                           {savingDrumProfile
-                            ? "保存中..."
-                            : "保存为该鼓默认映射"}
+                            ? t("common.saving")
+                            : t("studio.inspector.saveDrumDefault")}
                         </button>
                       </div>
                     </>
@@ -1089,11 +1203,13 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                 <div className="space-y-3 pt-2 border-t border-[var(--border-subtle)]">
                   <div className="space-y-1.5">
                     <div className="flex justify-between text-xs">
-                      <span className="font-medium">八度微调</span>
+                      <span className="font-medium">
+                        {t("studio.inspector.octaveShiftLabel")}
+                      </span>
                       <span className="font-mono-num text-[var(--text-muted)]">
-                        当前生效:{" "}
-                        {activeReport.chosenOctaveShift >= 0 ? "+" : ""}
-                        {activeReport.chosenOctaveShift} 八度
+                        {t("studio.inspector.octaveEffective", {
+                          shift: `${activeReport.chosenOctaveShift >= 0 ? "+" : ""}${activeReport.chosenOctaveShift}`,
+                        })}
                       </span>
                     </div>
                     <div className="grid grid-cols-5 gap-1 text-xs font-mono-num">
@@ -1110,7 +1226,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                           }`}
                         >
                           {shift === 0
-                            ? "自动"
+                            ? t("studio.inspector.octaveAuto")
                             : shift > 0
                               ? `+${shift}`
                               : shift}
@@ -1121,19 +1237,23 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
                   <div className="rounded-md bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-2.5 text-xs space-y-1 font-mono-num">
                     <div className="flex justify-between">
-                      <span className="text-[var(--text-muted)]">映射命中</span>
+                      <span className="text-[var(--text-muted)]">
+                        {t("studio.inspector.statMapped")}
+                      </span>
                       <span>
                         {activeReport.mappedNotes} /{" "}
                         {activeReport.totalSourceNotes}
                       </span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-[var(--text-muted)]">离调半音</span>
+                      <span className="text-[var(--text-muted)]">
+                        {t("studio.inspector.statAccidentals")}
+                      </span>
                       <span>{activeReport.accidentalCount}</span>
                     </div>
                     <div className="flex justify-between">
                       <span className="text-[var(--text-muted)]">
-                        越界折叠率
+                        {t("studio.inspector.statFoldRatio")}
                       </span>
                       <span
                         className={
@@ -1150,10 +1270,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   {activeReport.foldRatio > 0.25 && (
                     <div className="flex items-start gap-2 rounded-md bg-amber-500/10 border border-amber-500/30 p-2.5 text-xs text-amber-600 dark:text-amber-400">
                       <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                      <span>
-                        越界折叠音超过
-                        25%，建议换绑更高或更低八度档位的光遇乐器，或拆分一条低音轴。
-                      </span>
+                      <span>{t("studio.inspector.foldWarning")}</span>
                     </div>
                   )}
                 </div>
@@ -1161,7 +1278,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
             </>
           ) : (
             <p className="text-xs text-[var(--text-muted)]">
-              选择左侧轨道以查看编配参数
+              {t("studio.inspector.empty")}
             </p>
           )}
         </aside>

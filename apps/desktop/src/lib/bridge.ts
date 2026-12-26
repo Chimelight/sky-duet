@@ -10,13 +10,17 @@ import type {
   AutoSampleResult,
   CalibrationResponse,
   CustomRealmSpot,
+  DiagnosticDraft,
+  DiagnosticIssueInput,
   DrumInstrumentProfile,
+  GithubTokenStatus,
   HotkeyAction,
   InstrumentProfile,
   PlaybackSnapshot,
   ProjectAnalysisResponse,
   SavedProjectMeta,
   SkyDuetProject,
+  SubmittedIssueResult,
   TrackMappingReport,
 } from "../types";
 
@@ -123,6 +127,40 @@ export async function toggleProjectFavorite(
 
 export async function exportActiveProjectJson(): Promise<string> {
   return invoke("export_active_project_json");
+}
+
+export async function getActiveProjectPath(): Promise<string | null> {
+  return invoke("get_active_project_path");
+}
+
+export async function reloadActiveProjectFromDisk(): Promise<ProjectAnalysisResponse> {
+  return invoke("reload_active_project_from_disk");
+}
+
+export async function getGithubTokenStatus(): Promise<GithubTokenStatus> {
+  return invoke("get_github_token_status");
+}
+
+export async function saveGithubToken(
+  token: string
+): Promise<GithubTokenStatus> {
+  return invoke("save_github_token_cmd", { token });
+}
+
+export async function prepareDiagnosticIssueDraft(
+  input: DiagnosticIssueInput
+): Promise<DiagnosticDraft> {
+  return invoke("prepare_diagnostic_issue_draft", { input });
+}
+
+export async function submitDiagnosticIssue(
+  input: DiagnosticIssueInput
+): Promise<SubmittedIssueResult> {
+  return invoke("submit_diagnostic_issue", { input });
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  return invoke("open_external_url", { url });
 }
 
 export async function getDrumProfiles(): Promise<
