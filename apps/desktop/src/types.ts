@@ -1,4 +1,5 @@
 export type PlayMode = "solo" | "duet";
+export const SOLO_MIXDOWN_TRACK_ID = "__solo_mixdown__";
 export type SourceKind = "pitched" | "gm_percussion";
 export type TrackRole = "melody" | "harmony" | "bass" | "percussion";
 export type MappingMode =

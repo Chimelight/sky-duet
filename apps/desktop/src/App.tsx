@@ -9,6 +9,7 @@ import {
   Unlock,
 } from "lucide-react";
 import {
+  SOLO_MIXDOWN_TRACK_ID,
   formatBytes,
   isSupportedAudioFile,
   type AiInstallOptions,
@@ -1531,9 +1532,10 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   }) => {
     if (!activeAnalysis) return;
     const isSolo = activeAnalysis.project.playMode === "solo";
-    const report = isSolo
-      ? activeAnalysis.soloMixdownReport
-      : activeAnalysis.mappedTracks.find((r) => r.trackId === params.trackId);
+    const report =
+      isSolo && params.trackId === SOLO_MIXDOWN_TRACK_ID
+        ? activeAnalysis.soloMixdownReport
+        : activeAnalysis.mappedTracks.find((r) => r.trackId === params.trackId);
     if (!report) return;
 
     const anchorReport = activeAnalysis.mappedTracks.find(
@@ -1544,7 +1546,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     await startPlayback({
       report,
       speed: params.speed,
-      armedAudioSync: params.armedAudioSync,
+      armedAudioSync: isSolo ? false : params.armedAudioSync,
       anchorFirstKey,
       anchorTimeMs: activeAnalysis.anchorTimeMs,
     });

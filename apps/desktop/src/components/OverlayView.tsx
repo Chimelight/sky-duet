@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import {
   KEY_NAMES,
+  SOLO_MIXDOWN_TRACK_ID,
   formatTimeMs,
   type AppSettings,
   type CalibrationResponse,
@@ -129,17 +130,52 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 
   const project = analysis?.project ?? null;
   const tracks = project?.tracks ?? [];
-  const activeTrack =
-    tracks.find((tr) => tr.id === selectedTrackId) ?? tracks[0] ?? null;
+  const isSoloMode = project?.playMode === "solo";
+  const hasSoloMixdownOption =
+    isSoloMode && tracks.length > 1 && Boolean(analysis?.soloMixdownReport);
+  const isSoloMixdownSelected =
+    hasSoloMixdownOption &&
+    (selectedTrackId === SOLO_MIXDOWN_TRACK_ID ||
+      !tracks.some((tr) => tr.id === selectedTrackId));
+  const activeTrack = isSoloMixdownSelected
+    ? null
+    : (tracks.find((tr) => tr.id === selectedTrackId) ?? tracks[0] ?? null);
+  const hasActiveSelection = isSoloMixdownSelected || Boolean(activeTrack);
+  const activeSelectionId = isSoloMixdownSelected
+    ? SOLO_MIXDOWN_TRACK_ID
+    : (activeTrack?.id ?? null);
+  const activeSelectionName = isSoloMixdownSelected
+    ? t("overlay.soloMixdownName")
+    : (activeTrack?.name ?? "");
+
   const instMap = useMemo(
     () => new Map(instruments.map((i) => [i.id, i])),
     [instruments]
   );
-  const activeInst = activeTrack
-    ? resolveInstrument(instMap, activeTrack.mapping.targetInstrumentId)
-    : undefined;
+  const mixdownInstId =
+    analysis?.soloMixdownReport?.instrumentId ?? "piano_standard";
+  const mixdownInst = resolveInstrument(instMap, mixdownInstId);
+  const activeInst = isSoloMixdownSelected
+    ? mixdownInst
+    : activeTrack
+      ? resolveInstrument(instMap, activeTrack.mapping.targetInstrumentId)
+      : undefined;
 
-  // Keep selected track valid whenever project updates from Main Window.
+  const selectableItems = useMemo(() => {
+    const items: Array<{ id: string; name: string }> = [];
+    if (hasSoloMixdownOption) {
+      items.push({
+        id: SOLO_MIXDOWN_TRACK_ID,
+        name: t("overlay.soloMixdownName"),
+      });
+    }
+    for (const tr of tracks) {
+      items.push({ id: tr.id, name: tr.name });
+    }
+    return items;
+  }, [hasSoloMixdownOption, tracks, t]);
+
+  // Keep selected track valid whenever project or playMode updates from Main Window.
   // Use a title-independent project signature so renaming mid-session never wipes recordedIds.
   useEffect(() => {
     if (tracks.length === 0) {
@@ -150,9 +186,14 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       }
       return;
     }
-    const stillExists = tracks.some((tr) => tr.id === selectedTrackId);
-    if (!stillExists) {
-      setSelectedTrackId(tracks[0].id);
+    const validIds = hasSoloMixdownOption
+      ? [SOLO_MIXDOWN_TRACK_ID, ...tracks.map((tr) => tr.id)]
+      : tracks.map((tr) => tr.id);
+    const stillValid = validIds.includes(selectedTrackId);
+    if (!stillValid) {
+      setSelectedTrackId(
+        hasSoloMixdownOption ? SOLO_MIXDOWN_TRACK_ID : tracks[0].id
+      );
     }
     const projectKey =
       activeProjectId ??
@@ -165,7 +206,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       lastProjectSignatureRef.current = projectKey;
       setRecordedIds(new Set());
     }
-  }, [tracks, selectedTrackId, project, activeProjectId]);
+  }, [tracks, selectedTrackId, project, activeProjectId, hasSoloMixdownOption]);
 
   // Subscribe to sampler progress and non-focus-stealing overlay banners
   useEffect(() => {
@@ -222,10 +263,11 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     void setOverlayClickThrough(clickThroughLocked).catch(() => {});
   }, [clickThroughLocked, isStandaloneWindow]);
 
-  const is8Key =
-    activeTrack?.mapping.mode === "gm_drum_8key" ||
-    activeTrack?.mapping.mode === "melody_to_drum_8key" ||
-    activeTrack?.mapping.mode === "pitched_8key";
+  const is8Key = isSoloMixdownSelected
+    ? false
+    : activeTrack?.mapping.mode === "gm_drum_8key" ||
+      activeTrack?.mapping.mode === "melody_to_drum_8key" ||
+      activeTrack?.mapping.mode === "pitched_8key";
 
   // Dynamically resize native overlay window to match visible content tightly
   useEffect(() => {
@@ -318,16 +360,17 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
         await onTogglePause();
         return;
       }
-      if (!activeTrack) {
+      if (!activeSelectionId) {
         flashNotice(t("overlay.notice.noProject"), "danger");
         return;
       }
       const isDuetOverdub =
         project?.playMode === "duet" &&
-        !activeTrack.isAnchorTrack &&
+        Boolean(activeTrack) &&
+        !activeTrack?.isAnchorTrack &&
         useAudioSync;
       await onStartTrack({
-        trackId: activeTrack.id,
+        trackId: activeSelectionId,
         speed,
         armedAudioSync: isDuetOverdub,
       });
@@ -335,16 +378,18 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
         setExpanded(false);
         setClickThroughLocked(true);
         flashNotice(
-          t("overlay.notice.armed", { track: activeTrack.name }),
+          t("overlay.notice.armed", { track: activeSelectionName }),
           "info"
         );
       } else {
         flashNotice(
-          t("overlay.notice.started", { track: activeTrack.name }),
+          t("overlay.notice.started", { track: activeSelectionName }),
           "success"
         );
       }
-      setRecordedIds((prev) => new Set(prev).add(activeTrack.id));
+      if (!isSoloMode && activeTrack) {
+        setRecordedIds((prev) => new Set(prev).add(activeTrack.id));
+      }
     } catch (err) {
       flashNotice(
         t("overlay.notice.playbackFailed", {
@@ -360,8 +405,8 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 
   // Ref always holds latest state & handlers so global hotkey callbacks never read stale closures
   const latestRef = useRef({
-    tracks,
-    activeTrack,
+    selectableItems,
+    activeSelectionId,
     clickThroughLocked,
     handleCalibrate,
     handlePrimaryAction,
@@ -370,8 +415,8 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     t,
   });
   latestRef.current = {
-    tracks,
-    activeTrack,
+    selectableItems,
+    activeSelectionId,
     clickThroughLocked,
     handleCalibrate,
     handlePrimaryAction,
@@ -409,28 +454,33 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
           }
           break;
         case "prev_track": {
-          if (cur.tracks.length === 0) break;
-          const idx = cur.tracks.findIndex((tr) => tr.id === cur.activeTrack?.id);
-          const nextIdx = idx <= 0 ? cur.tracks.length - 1 : idx - 1;
-          const nextTrack = cur.tracks[nextIdx];
-          if (nextTrack) {
-            setSelectedTrackId(nextTrack.id);
+          if (cur.selectableItems.length === 0) break;
+          const idx = cur.selectableItems.findIndex(
+            (item) => item.id === cur.activeSelectionId
+          );
+          const nextIdx =
+            idx <= 0 ? cur.selectableItems.length - 1 : idx - 1;
+          const nextItem = cur.selectableItems[nextIdx];
+          if (nextItem) {
+            setSelectedTrackId(nextItem.id);
             cur.flashNotice(
-              cur.t("overlay.notice.prevTrack", { track: nextTrack.name })
+              cur.t("overlay.notice.prevTrack", { track: nextItem.name })
             );
           }
           break;
         }
         case "next_track": {
-          if (cur.tracks.length === 0) break;
-          const idx = cur.tracks.findIndex((tr) => tr.id === cur.activeTrack?.id);
+          if (cur.selectableItems.length === 0) break;
+          const idx = cur.selectableItems.findIndex(
+            (item) => item.id === cur.activeSelectionId
+          );
           const nextIdx =
-            idx < 0 || idx >= cur.tracks.length - 1 ? 0 : idx + 1;
-          const nextTrack = cur.tracks[nextIdx];
-          if (nextTrack) {
-            setSelectedTrackId(nextTrack.id);
+            idx < 0 || idx >= cur.selectableItems.length - 1 ? 0 : idx + 1;
+          const nextItem = cur.selectableItems[nextIdx];
+          if (nextItem) {
+            setSelectedTrackId(nextItem.id);
             cur.flashNotice(
-              cur.t("overlay.notice.nextTrack", { track: nextTrack.name })
+              cur.t("overlay.notice.nextTrack", { track: nextItem.name })
             );
           }
           break;
@@ -524,15 +574,23 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
               <div className="truncate font-medium text-[12px] text-white">
                 {project?.meta.title ?? t("overlay.noProject")}
               </div>
-              <div className="truncate text-[10px] text-slate-300/85 font-mono-num">
-                {activeTrack
-                  ? `${activeTrack.name} · ${
-                      instrumentName(
-                        activeInst,
-                        activeTrack.mapping.targetInstrumentId
-                      ) || t("overlay.unknownInstrument")
+              <div
+                data-testid="overlay-mini-subtitle"
+                className="truncate text-[10px] text-slate-300/85 font-mono-num"
+              >
+                {isSoloMixdownSelected
+                  ? `${t("overlay.soloMixdownName")} · ${
+                      instrumentName(mixdownInst, mixdownInstId) ||
+                      t("overlay.unknownInstrument")
                     }`
-                  : statusLabel}
+                  : activeTrack
+                    ? `${activeTrack.name} · ${
+                        instrumentName(
+                          activeInst,
+                          activeTrack.mapping.targetInstrumentId
+                        ) || t("overlay.unknownInstrument")
+                      }`
+                    : statusLabel}
               </div>
             </div>
           </div>
@@ -542,7 +600,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
             <button
               type="button"
               onClick={() => void handlePrimaryAction()}
-              disabled={!activeTrack && snapshot.state === "idle"}
+              disabled={!hasActiveSelection && snapshot.state === "idle"}
               className="p-1.5 rounded-md bg-blue-600/85 hover:bg-blue-500 text-white cursor-pointer disabled:opacity-40 transition"
               title={t("overlay.miniPlayTooltip", {
                 hotkey: settings.hotkeys.playOrArm,
@@ -722,17 +780,58 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
               </span>
             </div>
             <div className="space-y-1 max-h-28 overflow-y-auto pr-0.5">
+              {hasSoloMixdownOption && (
+                <button
+                  type="button"
+                  data-testid="overlay-track-solo-mixdown"
+                  aria-pressed={isSoloMixdownSelected}
+                  onClick={() => setSelectedTrackId(SOLO_MIXDOWN_TRACK_ID)}
+                  className={`w-full text-left px-2 py-1 rounded border flex items-center justify-between cursor-pointer transition ${
+                    isSoloMixdownSelected
+                      ? "border-blue-400 bg-blue-500/20"
+                      : "border-white/10 bg-white/5 hover:bg-white/10"
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <InstrumentIcon
+                      instrument={mixdownInst}
+                      customIconUrl={
+                        mixdownInst
+                          ? effectiveCustomIcons[mixdownInst.id]
+                          : undefined
+                      }
+                      size="xs"
+                    />
+                    <span className="font-mono-num text-[10px] text-amber-300 shrink-0">
+                      {t("overlay.soloMixdownTag")}
+                    </span>
+                    <span className="truncate font-medium">
+                      {t("overlay.soloMixdownName")}
+                    </span>
+                    <span className="text-[10px] text-slate-400 truncate">
+                      {instrumentName(mixdownInst, mixdownInstId) ||
+                        t("overlay.unknownInstrument")}
+                    </span>
+                  </div>
+                  <span className="text-[10px] text-amber-300 shrink-0 ml-1">
+                    {t("overlay.soloMixdownBadge")}
+                  </span>
+                </button>
+              )}
               {tracks.map((tr) => {
                 const inst = resolveInstrument(
                   instMap,
                   tr.mapping.targetInstrumentId
                 );
-                const selected = activeTrack?.id === tr.id;
+                const selected =
+                  !isSoloMixdownSelected && activeTrack?.id === tr.id;
                 const done = recordedIds.has(tr.id);
                 return (
                   <button
                     key={tr.id}
                     type="button"
+                    data-testid={`overlay-track-${tr.id}`}
+                    aria-pressed={selected}
                     onClick={() => setSelectedTrackId(tr.id)}
                     className={`w-full text-left px-2 py-1 rounded border flex items-center justify-between cursor-pointer transition ${
                       selected
@@ -749,11 +848,13 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                         size="xs"
                       />
                       <span className="font-mono-num text-[10px] text-blue-300 shrink-0">
-                        {tr.isAnchorTrack
-                          ? t("overlay.trackAnchorTag")
-                          : t("overlay.trackOrderTag", {
-                              order: tr.recordOrder,
-                            })}
+                        {isSoloMode
+                          ? t("overlay.trackSoloTag")
+                          : tr.isAnchorTrack
+                            ? t("overlay.trackAnchorTag")
+                            : t("overlay.trackOrderTag", {
+                                order: tr.recordOrder,
+                              })}
                       </span>
                       <span className="truncate font-medium">{tr.name}</span>
                       <span className="text-[10px] text-slate-400 truncate">
@@ -762,11 +863,13 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                       </span>
                     </div>
                     <span className="text-[10px] text-emerald-400 shrink-0 ml-1">
-                      {done
-                        ? t("overlay.trackDone")
-                        : tr.isAnchorTrack
-                          ? t("overlay.trackFirst")
-                          : t("overlay.trackAudioSync")}
+                      {isSoloMode
+                        ? t("overlay.trackFullLength")
+                        : done
+                          ? t("overlay.trackDone")
+                          : tr.isAnchorTrack
+                            ? t("overlay.trackFirst")
+                            : t("overlay.trackAudioSync")}
                     </span>
                   </button>
                 );
@@ -775,15 +878,24 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
           </div>
 
           {/* Sync Mode & Offset Micro-Adjustment */}
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-            <label className="flex items-center gap-1.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={useAudioSync}
-                onChange={(e) => setUseAudioSync(e.target.checked)}
-              />
-              <span className="truncate">{t("overlay.armCheckbox")}</span>
-            </label>
+          <div
+            className={`flex flex-wrap items-center gap-2 text-[11px] ${
+              isSoloMode ? "justify-end" : "justify-between"
+            }`}
+          >
+            {!isSoloMode && (
+              <label
+                data-testid="overlay-arm-checkbox-label"
+                className="flex items-center gap-1.5 cursor-pointer"
+              >
+                <input
+                  type="checkbox"
+                  checked={useAudioSync}
+                  onChange={(e) => setUseAudioSync(e.target.checked)}
+                />
+                <span className="truncate">{t("overlay.armCheckbox")}</span>
+              </label>
+            )}
 
             <div className="flex items-center gap-1 font-mono-num shrink-0">
               <span className="text-slate-400">{t("overlay.offsetLabel")}</span>
@@ -815,7 +927,8 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                 <button
                   type="button"
                   onClick={() => void handlePrimaryAction()}
-                  disabled={!activeTrack}
+                  disabled={!hasActiveSelection && snapshot.state === "idle"}
+                  data-testid="overlay-primary-play-btn"
                   className="inline-flex items-center gap-1 rounded-md bg-blue-600 hover:bg-blue-500 text-white px-2.5 py-1 font-medium cursor-pointer disabled:opacity-40"
                 >
                   {snapshot.state === "playing" ? (
