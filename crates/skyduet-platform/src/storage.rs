@@ -1,7 +1,7 @@
 use crate::driver::PlatformError;
 use serde::{Deserialize, Serialize};
 use skyduet_core::instruments::default_gm_drum_map;
-use skyduet_core::model::{PlayMode, SkyDuetProject};
+use skyduet_core::model::{PlayMode, SkyDuetProject, KEY_NAMES};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
+pub const MAX_PROJECT_TITLE_CHARS: usize = 120;
 static PROJECT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn now_epoch_ms() -> u64 {
@@ -60,6 +61,27 @@ fn sanitize_id(raw: &str) -> Result<String, PlatformError> {
         ));
     }
     Ok(cleaned)
+}
+
+fn normalize_project_title(raw: &str) -> Result<String, PlatformError> {
+    let normalized: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Err(PlatformError::Storage(
+            "project title cannot be empty".to_string(),
+        ));
+    }
+    let char_count = trimmed.chars().count();
+    if char_count > MAX_PROJECT_TITLE_CHARS {
+        return Err(PlatformError::Storage(format!(
+            "project title cannot exceed {} characters (got {})",
+            MAX_PROJECT_TITLE_CHARS, char_count
+        )));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Thread-safe structured file logger with automatic 2 MiB log rotation.
@@ -354,6 +376,74 @@ impl ProjectStore {
         Self::sort_metas(&mut index.projects);
         self.write_index_unlocked(&index)?;
         Ok(index.projects)
+    }
+
+    pub fn rename_project(
+        &self,
+        project_id: &str,
+        new_title: &str,
+    ) -> Result<(SkyDuetProject, SavedProjectMeta, Vec<SavedProjectMeta>), PlatformError> {
+        let normalized_title = normalize_project_title(new_title)?;
+        let safe_id = sanitize_id(project_id)?;
+        if safe_id != project_id {
+            return Err(PlatformError::Storage(format!(
+                "invalid project_id '{}': only ASCII alphanumeric, '_' and '-' are allowed",
+                project_id
+            )));
+        }
+
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|e| PlatformError::Storage(e.to_string()))?;
+
+        let path = self.raw_project_file_path(&safe_id);
+        if !path.is_file() {
+            return Err(PlatformError::Storage(format!(
+                "project '{}' not found",
+                safe_id
+            )));
+        }
+
+        let raw = fs::read_to_string(&path).map_err(|e| {
+            PlatformError::Storage(format!("failed to read project '{}': {}", safe_id, e))
+        })?;
+        let mut project = serde_json::from_str::<SkyDuetProject>(&raw)?;
+        project.meta.title = normalized_title.clone();
+
+        let proj_json = serde_json::to_string_pretty(&project)?;
+        fs::write(&path, proj_json)?;
+
+        let mut index = self.read_index_unlocked();
+        let now = now_epoch_ms();
+        let updated_meta = if let Some(slot) = index.projects.iter_mut().find(|m| m.id == safe_id) {
+            slot.title = normalized_title;
+            slot.updated_at_ms = now;
+            slot.clone()
+        } else {
+            let key_name = KEY_NAMES
+                .get((project.tuning.target_key as usize) % KEY_NAMES.len())
+                .copied()
+                .unwrap_or("C")
+                .to_string();
+            let meta = SavedProjectMeta {
+                id: safe_id.clone(),
+                title: normalized_title,
+                source_type: project.meta.source_type.clone(),
+                duration_ms: project.meta.duration_ms,
+                track_count: project.tracks.len(),
+                play_mode: project.play_mode,
+                best_key_name: key_name,
+                favorite: false,
+                updated_at_ms: now,
+            };
+            index.projects.push(meta.clone());
+            meta
+        };
+
+        Self::sort_metas(&mut index.projects);
+        self.write_index_unlocked(&index)?;
+        Ok((project, updated_meta, index.projects))
     }
 
     pub fn export_project_json(&self, project: &SkyDuetProject) -> Result<String, PlatformError> {
@@ -866,6 +956,148 @@ mod tests {
 
         store.delete_project("path_song_1").unwrap();
         assert!(store.project_file_path("path_song_1").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_project_store_rename_persists_across_restart_and_preserves_tracks_and_favorite() {
+        use skyduet_core::model::{
+            MappingMode, SourceKind, SourceNote, Track, TrackMapping, TrackRole,
+        };
+
+        let dir = unique_tmp_dir("project_rename_persist");
+        let store = ProjectStore::new(&dir);
+
+        let mut p1 = make_sample_project("Original Song Title");
+        p1.tracks.push(Track {
+            id: "track_1".to_string(),
+            name: "Main Piano".to_string(),
+            source_kind: SourceKind::Pitched,
+            role: TrackRole::Melody,
+            record_order: 1,
+            is_anchor_track: true,
+            muted: false,
+            mapping: TrackMapping {
+                mode: MappingMode::Melody15Key,
+                target_instrument_id: "piano_standard".to_string(),
+                octave_shift: 0,
+                drum_simplify_level: None,
+                drum_map: None,
+                melody_to_drum_strategy: None,
+            },
+            source_notes: vec![
+                SourceNote {
+                    time_ms: 100,
+                    duration_ms: 400,
+                    midi: Some(60),
+                    gm_drum: None,
+                    velocity: 96,
+                },
+                SourceNote {
+                    time_ms: 600,
+                    duration_ms: 350,
+                    midi: Some(64),
+                    gm_drum: None,
+                    velocity: 100,
+                },
+            ],
+        });
+
+        let saved_meta = store.save_project(Some("song_rename_1"), &p1, "F").unwrap();
+        store.toggle_favorite(&saved_meta.id).unwrap();
+
+        let (renamed_proj, updated_meta, listed) = store
+            .rename_project("song_rename_1", "  光遇合奏\n星光版\t  ")
+            .expect("rename should succeed");
+
+        assert_eq!(renamed_proj.meta.title, "光遇合奏 星光版");
+        assert_eq!(updated_meta.id, "song_rename_1");
+        assert_eq!(updated_meta.title, "光遇合奏 星光版");
+        assert!(updated_meta.favorite, "favorite flag must be preserved");
+        assert_eq!(updated_meta.best_key_name, "F");
+        assert_eq!(renamed_proj.tracks, p1.tracks);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].title, "光遇合奏 星光版");
+        assert!(listed[0].favorite);
+
+        // Restart survival: open a brand-new ProjectStore pointing to the same data_dir
+        let restarted_store = ProjectStore::new(&dir);
+        let reloaded_list = restarted_store.list_projects().unwrap();
+        assert_eq!(reloaded_list.len(), 1);
+        assert_eq!(reloaded_list[0].id, "song_rename_1");
+        assert_eq!(reloaded_list[0].title, "光遇合奏 星光版");
+        assert!(reloaded_list[0].favorite);
+
+        let reloaded_proj = restarted_store.load_project("song_rename_1").unwrap();
+        assert_eq!(reloaded_proj.meta.title, "光遇合奏 星光版");
+        assert_eq!(reloaded_proj.tracks, p1.tracks);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_project_store_rename_validation_and_security_guards() {
+        let dir = unique_tmp_dir("project_rename_guards");
+        let store = ProjectStore::new(&dir);
+
+        let p1 = make_sample_project("Protected Title");
+        store.save_project(Some("song_guard"), &p1, "C").unwrap();
+
+        // Empty and whitespace/control-only titles must be rejected
+        assert!(store.rename_project("song_guard", "").is_err());
+        assert!(store.rename_project("song_guard", "   \t\r\n  ").is_err());
+
+        // Overlong title (> MAX_PROJECT_TITLE_CHARS) must be rejected; exact limit accepted
+        let too_long = "乐".repeat(MAX_PROJECT_TITLE_CHARS + 1);
+        assert!(store.rename_project("song_guard", &too_long).is_err());
+
+        let exact_limit = "乐".repeat(MAX_PROJECT_TITLE_CHARS);
+        let (renamed_exact, meta_exact, _) = store
+            .rename_project("song_guard", &exact_limit)
+            .expect("exact MAX_PROJECT_TITLE_CHARS Unicode title should succeed");
+        assert_eq!(renamed_exact.meta.title, exact_limit);
+        assert_eq!(meta_exact.title, exact_limit);
+
+        // Path-traversal and invalid project_id must be rejected without modifying song_guard
+        assert!(store.rename_project("../song_guard", "Hacked").is_err());
+        assert!(store.rename_project("..\\song_guard", "Hacked").is_err());
+        assert!(store.rename_project("dir/song_guard", "Hacked").is_err());
+        assert!(store.rename_project("", "Hacked").is_err());
+        assert!(store.rename_project("///...!!!", "Hacked").is_err());
+
+        // Non-existent project_id must be rejected
+        assert!(store
+            .rename_project("nonexistent_id", "Valid Name")
+            .is_err());
+
+        // Verify disk state remained at exact_limit and was not touched by failed attempts
+        let after = store.load_project("song_guard").unwrap();
+        assert_eq!(after.meta.title, exact_limit);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_project_store_rename_rebuilds_missing_index_entry() {
+        let dir = unique_tmp_dir("project_rename_rebuild_index");
+        let store = ProjectStore::new(&dir);
+
+        let p1 = make_sample_project("Orphan Song");
+        store.save_project(Some("orphan_1"), &p1, "F").unwrap();
+        // Simulate missing index.json on disk
+        let _ = fs::remove_file(store.index_path());
+
+        let (proj, meta, list) = store
+            .rename_project("orphan_1", "Recovered Title")
+            .expect("rename should rebuild missing index entry");
+        assert_eq!(proj.meta.title, "Recovered Title");
+        assert_eq!(meta.id, "orphan_1");
+        assert_eq!(meta.title, "Recovered Title");
+        assert_eq!(meta.best_key_name, "F");
+        assert!(!meta.favorite);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "Recovered Title");
 
         let _ = fs::remove_dir_all(&dir);
     }

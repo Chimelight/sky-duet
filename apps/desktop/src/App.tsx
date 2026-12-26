@@ -83,6 +83,7 @@ import {
   refreshAiTranscriberStatus,
   registerCustomInstrument,
   reloadActiveProjectFromDisk,
+  renameSavedProject,
   runAutoSampler,
   saveCustomInstrumentIcon,
   saveCustomRealmSpots,
@@ -207,6 +208,15 @@ function sanitizeFilename(name: string): string {
   return name.replace(/[\\/:*?"<>|]+/g, "_").trim() || "project";
 }
 
+function extractProjectIdFromPath(path: string | null): string | null {
+  if (!path) return null;
+  const normalized = path.replace(/\\/g, "/");
+  const filename = normalized.split("/").pop() ?? "";
+  if (!filename.toLowerCase().endsWith(".skyduet")) return null;
+  const stem = filename.slice(0, -".skyduet".length).trim();
+  return stem.length > 0 ? stem : null;
+}
+
 function cleanVersion(version: string): string {
   return version.trim().replace(/^v/i, "");
 }
@@ -251,6 +261,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   const [savedProjects, setSavedProjects] = useState<SavedProjectMeta[]>([]);
   const [activeAnalysis, setActiveAnalysis] =
     useState<ProjectAnalysisResponse | null>(null);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<PlaybackSnapshot>(INITIAL_SNAPSHOT);
   const [overlayVisible, setOverlayVisible] = useState<boolean>(isOverlayWindow);
   const [showPreviewOverlay, setShowPreviewOverlay] = useState(false);
@@ -340,6 +351,18 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       setSavedProjects(list);
     } catch {
       // ignore transient refresh failure
+    }
+  }, []);
+
+  const syncActiveProjectId = useCallback(async () => {
+    if (!isTauriRuntime()) return null;
+    try {
+      const path = await getActiveProjectPath();
+      const id = extractProjectIdFromPath(path);
+      setActiveProjectId(id);
+      return id;
+    } catch {
+      return null;
     }
   }, []);
 
@@ -434,15 +457,17 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     void (async () => {
       try {
         if (isOverlayWindow) {
-          const [insts, cfg, active] = await Promise.all([
+          const [insts, cfg, active, activePath] = await Promise.all([
             listInstruments(),
             getSettings(),
             getActiveAnalysis().catch(() => null),
+            getActiveProjectPath().catch(() => null),
           ]);
           if (cancelled) return;
           setInstruments(insts);
           setSettings(normalizeSettings(cfg));
           if (active) setActiveAnalysis(active);
+          setActiveProjectId(extractProjectIdFromPath(activePath));
         } else {
           const [
             insts,
@@ -452,6 +477,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             drums,
             spots,
             active,
+            activePath,
             ghStatus,
             version,
           ] = await Promise.all([
@@ -462,6 +488,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             getDrumProfiles().catch(() => ({})),
             getCustomRealmSpots().catch(() => []),
             getActiveAnalysis().catch(() => null),
+            getActiveProjectPath().catch(() => null),
             getGithubTokenStatus().catch(() => ({
               configured: false,
               maskedPreview: null,
@@ -476,6 +503,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           setDrumProfiles(drums);
           setCustomSpots(spots);
           if (active) setActiveAnalysis(active);
+          setActiveProjectId(extractProjectIdFromPath(activePath));
           setGithubTokenStatus(ghStatus);
           setAppVersion(version);
           setSettingsLoaded(true);
@@ -547,8 +575,10 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           void listInstruments()
             .then(setInstruments)
             .catch(() => {});
+          void syncActiveProjectId();
         } else {
           void refreshSavedProjects();
+          void syncActiveProjectId();
         }
       });
       if (cancelled) {
@@ -667,6 +697,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
                 } catch {
                   // skyduet://project-updated also keeps activeAnalysis synced
                 }
+                await syncActiveProjectId();
                 setTab("studio");
               })();
               showToast(ev.message || tRef.current("toast.aiTranscribeDone"));
@@ -746,6 +777,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     refreshSavedProjects,
     refreshSnapshot,
     showToast,
+    syncActiveProjectId,
   ]);
 
   // Active-only snapshot polling:
@@ -803,6 +835,10 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       const res = await loadDemoProject();
       setActiveAnalysis(res);
       await refreshSavedProjects();
+      const syncedId = await syncActiveProjectId();
+      if (!syncedId) {
+        setActiveProjectId("demo_f_major");
+      }
       setTab("studio");
       showToast(t("toast.demoLoaded", { key: res.bestKeyName }));
     } catch (e) {
@@ -944,6 +980,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       const res = await importScoreBase64(file.name, b64);
       setActiveAnalysis(res);
       await refreshSavedProjects();
+      await syncActiveProjectId();
       setTab("studio");
       showToast(
         t("toast.scoreImported", {
@@ -963,6 +1000,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     try {
       const res = await loadSavedProject(projectId);
       setActiveAnalysis(res);
+      setActiveProjectId(projectId);
       await refreshSavedProjects();
       setTab("studio");
     } catch (e) {
@@ -977,6 +1015,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     try {
       const res = await loadSavedProject(projectId);
       setActiveAnalysis(res);
+      setActiveProjectId(projectId);
       await refreshSavedProjects();
       handleOpenOverlay();
     } catch (e) {
@@ -999,9 +1038,38 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     try {
       const remaining = await deleteSavedProject(projectId);
       setSavedProjects(remaining);
+      setActiveProjectId((cur) => (cur === projectId ? null : cur));
       showToast(t("toast.projectDeleted"));
     } catch (e) {
       showToast(t("toast.deleteProjectFailed", { error: String(e) }));
+    }
+  };
+
+  const handleRenameProject = async (
+    projectId: string,
+    newTitle: string
+  ): Promise<boolean> => {
+    if (!isTauriRuntime()) {
+      showToast(t("toast.tauriRequiredRename"));
+      return false;
+    }
+    const trimmed = newTitle.trim();
+    if (!trimmed) {
+      return false;
+    }
+    try {
+      const resp = await renameSavedProject(projectId, trimmed);
+      setSavedProjects(resp.projects);
+      if (resp.activeAnalysis) {
+        setActiveAnalysis(resp.activeAnalysis);
+      }
+      const savedTitle =
+        resp.projects.find((p) => p.id === projectId)?.title ?? trimmed;
+      showToast(t("toast.projectRenamed", { title: savedTitle }));
+      return true;
+    } catch (e) {
+      showToast(t("toast.renameProjectFailed", { error: formatError(e) }));
+      return false;
     }
   };
 
@@ -1067,6 +1135,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       const reloaded = await reloadActiveProjectFromDisk();
       setActiveAnalysis(reloaded);
       await refreshSavedProjects();
+      await syncActiveProjectId();
       showToast(
         t("toast.projectReloaded", {
           title: reloaded.project.meta.title,
@@ -1478,6 +1547,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     return (
       <OverlayView
         analysis={activeAnalysis}
+        activeProjectId={activeProjectId}
         instruments={instruments}
         customInstrumentIcons={customInstrumentIcons}
         settings={settings}
@@ -1665,6 +1735,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             onOpenStudio={handleOpenSavedProject}
             onLaunchOverlay={handleLaunchSavedProjectOverlay}
             onToggleFavorite={handleToggleFavorite}
+            onRenameProject={handleRenameProject}
             onDeleteProject={handleDeleteProject}
           />
         )}
@@ -1672,12 +1743,14 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         {tab === "studio" && (
           <StudioPage
             analysis={activeAnalysis}
+            activeProjectId={activeProjectId}
             instruments={instruments}
             customInstrumentIcons={customInstrumentIcons}
             sampledIds={sampledIds}
             drumProfiles={drumProfiles}
             developerMode={Boolean(settings.developerMode)}
             onUpdateProject={handleUpdateProject}
+            onRenameProject={handleRenameProject}
             onSplitTrack={async (trackId) => {
               if (!activeAnalysis) return;
               try {
@@ -1811,6 +1884,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           >
             <OverlayView
               analysis={activeAnalysis}
+              activeProjectId={activeProjectId}
               instruments={instruments}
               customInstrumentIcons={customInstrumentIcons}
               settings={settings}

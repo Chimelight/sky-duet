@@ -22,6 +22,7 @@ import type {
   KeyTestDoneEvent,
   PlaybackSnapshot,
   ProjectAnalysisResponse,
+  RenameProjectResponse,
   SamplerProgressEvent,
   SavedProjectMeta,
   SkyDuetProject,
@@ -289,6 +290,16 @@ export async function toggleProjectFavorite(
   projectId: string
 ): Promise<SavedProjectMeta[]> {
   return invokeWithTimeout("toggle_project_favorite", { projectId });
+}
+
+export async function renameSavedProject(
+  projectId: string,
+  newTitle: string
+): Promise<RenameProjectResponse> {
+  return invokeWithTimeout<RenameProjectResponse>("rename_saved_project", {
+    projectId,
+    newTitle,
+  });
 }
 
 export async function exportActiveProjectJson(): Promise<string> {

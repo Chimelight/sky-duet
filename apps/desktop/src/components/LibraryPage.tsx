@@ -1,7 +1,8 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   AudioLines,
+  Check,
   CheckCircle2,
   Cpu,
   Download,
@@ -9,6 +10,7 @@ import {
   FolderUp,
   Loader2,
   Music2,
+  Pencil,
   Play,
   Search,
   Settings2,
@@ -46,6 +48,7 @@ interface LibraryPageProps {
   onOpenStudio: (projectId: string) => Promise<void>;
   onLaunchOverlay: (projectId: string) => Promise<void>;
   onToggleFavorite: (projectId: string) => Promise<void>;
+  onRenameProject: (projectId: string, newTitle: string) => Promise<boolean>;
   onDeleteProject: (projectId: string) => Promise<void>;
 }
 
@@ -93,6 +96,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   onOpenStudio,
   onLaunchOverlay,
   onToggleFavorite,
+  onRenameProject,
   onDeleteProject,
 }) => {
   const { t } = useI18n();
@@ -103,6 +107,10 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   const [dragging, setDragging] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [draftTitle, setDraftTitle] = useState("");
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
   const [cancellingAi, setCancellingAi] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -131,6 +139,19 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       });
   }, [projects, filter, query]);
 
+  // Clear inline rename state if the edited project is removed or filtered out
+  useEffect(() => {
+    if (editingId === null) return;
+    const stillVisible =
+      projects.some((p) => p.id === editingId) &&
+      filtered.some((p) => p.id === editingId);
+    if (!stillVisible) {
+      setEditingId(null);
+      setDraftTitle("");
+      setRenameError(null);
+    }
+  }, [editingId, projects, filtered]);
+
   const handleDrop = async (ev: React.DragEvent) => {
     ev.preventDefault();
     setDragging(false);
@@ -146,6 +167,50 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       await fn();
     } finally {
       setBusyId((cur) => (cur === id ? null : cur));
+    }
+  };
+
+  const startRename = (entry: SavedProjectMeta) => {
+    if (renamingId !== null) return;
+    setConfirmDeleteId(null);
+    setEditingId(entry.id);
+    setDraftTitle(entry.title);
+    setRenameError(null);
+  };
+
+  const cancelRename = () => {
+    if (renamingId !== null) return;
+    setEditingId(null);
+    setDraftTitle("");
+    setRenameError(null);
+  };
+
+  const submitRename = async (entry: SavedProjectMeta) => {
+    if (renamingId !== null) return;
+    const trimmed = draftTitle.trim();
+    if (!trimmed) {
+      setRenameError(t("library.card.renameEmptyError"));
+      return;
+    }
+    if (trimmed === entry.title) {
+      setEditingId(null);
+      setDraftTitle("");
+      setRenameError(null);
+      return;
+    }
+    setRenameError(null);
+    setRenamingId(entry.id);
+    try {
+      const ok = await onRenameProject(entry.id, trimmed);
+      if (ok) {
+        setEditingId((cur) => (cur === entry.id ? null : cur));
+        setDraftTitle("");
+        setRenameError(null);
+      }
+    } catch {
+      // Caller surfaces toast; keep inline editor open for retry or cancel
+    } finally {
+      setRenamingId((cur) => (cur === entry.id ? null : cur));
     }
   };
 
@@ -516,7 +581,9 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           {filtered.map((entry) => {
-            const isBusy = busyId === entry.id;
+            const isEditing = editingId === entry.id;
+            const isRenaming = renamingId === entry.id;
+            const isBusy = busyId === entry.id || isRenaming;
             const confirmingDelete = confirmDeleteId === entry.id;
             return (
               <div
@@ -528,66 +595,147 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                 }`}
               >
                 <div>
-                  <div className="flex items-start justify-between gap-2">
-                    <h3
-                      className="font-medium text-sm leading-snug line-clamp-1 flex-1"
-                      title={entry.title}
-                    >
-                      {entry.title}
-                    </h3>
-
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        disabled={isBusy}
-                        onClick={() =>
-                          void handleAction(entry.id, () =>
-                            onToggleFavorite(entry.id)
-                          )
-                        }
-                        className={`p-1 rounded transition cursor-pointer ${
-                          entry.favorite
-                            ? "text-amber-500 hover:bg-amber-500/10"
-                            : "text-[var(--text-muted)] hover:text-amber-500 hover:bg-[var(--bg-muted)]"
-                        }`}
-                        title={
-                          entry.favorite
-                            ? t("library.card.unfavoriteTooltip")
-                            : t("library.card.favoriteTooltip")
-                        }
-                      >
-                        <Star
-                          className="w-3.5 h-3.5"
-                          fill={entry.favorite ? "currentColor" : "none"}
-                        />
-                      </button>
-
-                      {confirmingDelete ? (
-                        <button
-                          disabled={isBusy}
-                          onClick={() => {
-                            setConfirmDeleteId(null);
-                            void handleAction(entry.id, () =>
-                              onDeleteProject(entry.id)
-                            );
+                  {isEditing ? (
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="text"
+                          value={draftTitle}
+                          maxLength={120}
+                          autoFocus
+                          disabled={isRenaming}
+                          placeholder={t("library.card.renamePlaceholder")}
+                          data-testid={`library-rename-input-${entry.id}`}
+                          onChange={(e) => {
+                            setDraftTitle(e.target.value);
+                            if (renameError) setRenameError(null);
                           }}
-                          onMouseLeave={() => setConfirmDeleteId(null)}
-                          className="px-1.5 py-0.5 rounded bg-red-500 text-white text-[10px] font-medium cursor-pointer"
-                          title={t("library.card.confirmDeleteTooltip")}
-                        >
-                          {t("library.card.confirmDelete")}
-                        </button>
-                      ) : (
+                          onKeyDown={(e) => {
+                            if (
+                              e.nativeEvent.isComposing ||
+                              e.keyCode === 229 ||
+                              e.nativeEvent.keyCode === 229
+                            ) {
+                              return;
+                            }
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              void submitRename(entry);
+                            } else if (e.key === "Escape") {
+                              e.preventDefault();
+                              cancelRename();
+                            }
+                          }}
+                          className="flex-1 min-w-0 rounded border border-[var(--accent-primary)] bg-[var(--bg-surface)] px-2 py-0.5 text-sm outline-none disabled:opacity-60"
+                        />
                         <button
-                          disabled={isBusy}
-                          onClick={() => setConfirmDeleteId(entry.id)}
-                          className="p-1 rounded text-[var(--text-muted)] hover:text-red-500 hover:bg-red-500/10 transition cursor-pointer"
-                          title={t("library.card.deleteTooltip")}
+                          type="button"
+                          disabled={isRenaming}
+                          onClick={() => void submitRename(entry)}
+                          data-testid={`library-rename-save-${entry.id}`}
+                          title={t("library.card.renameSaveTooltip")}
+                          className="p-1 rounded text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10 transition cursor-pointer disabled:opacity-50"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          {isRenaming ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Check className="w-3.5 h-3.5" />
+                          )}
                         </button>
+                        <button
+                          type="button"
+                          disabled={isRenaming}
+                          onClick={cancelRename}
+                          data-testid={`library-rename-cancel-${entry.id}`}
+                          title={t("library.card.renameCancelTooltip")}
+                          className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      {renameError && (
+                        <p
+                          data-testid={`library-rename-error-${entry.id}`}
+                          className="text-[11px] text-red-500"
+                        >
+                          {renameError}
+                        </p>
                       )}
                     </div>
-                  </div>
+                  ) : (
+                    <div className="flex items-start justify-between gap-2">
+                      <h3
+                        className="font-medium text-sm leading-snug line-clamp-1 flex-1"
+                        title={entry.title}
+                        data-testid={`library-card-title-${entry.id}`}
+                      >
+                        {entry.title}
+                      </h3>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isBusy || renamingId !== null}
+                          onClick={() => startRename(entry)}
+                          data-testid={`library-rename-btn-${entry.id}`}
+                          className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
+                          title={t("library.card.renameTooltip")}
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+
+                        <button
+                          disabled={isBusy}
+                          onClick={() =>
+                            void handleAction(entry.id, () =>
+                              onToggleFavorite(entry.id)
+                            )
+                          }
+                          className={`p-1 rounded transition cursor-pointer ${
+                            entry.favorite
+                              ? "text-amber-500 hover:bg-amber-500/10"
+                              : "text-[var(--text-muted)] hover:text-amber-500 hover:bg-[var(--bg-muted)]"
+                          }`}
+                          title={
+                            entry.favorite
+                              ? t("library.card.unfavoriteTooltip")
+                              : t("library.card.favoriteTooltip")
+                          }
+                        >
+                          <Star
+                            className="w-3.5 h-3.5"
+                            fill={entry.favorite ? "currentColor" : "none"}
+                          />
+                        </button>
+
+                        {confirmingDelete ? (
+                          <button
+                            disabled={isBusy}
+                            onClick={() => {
+                              setConfirmDeleteId(null);
+                              void handleAction(entry.id, () =>
+                                onDeleteProject(entry.id)
+                              );
+                            }}
+                            onMouseLeave={() => setConfirmDeleteId(null)}
+                            className="px-1.5 py-0.5 rounded bg-red-500 text-white text-[10px] font-medium cursor-pointer"
+                            title={t("library.card.confirmDeleteTooltip")}
+                          >
+                            {t("library.card.confirmDelete")}
+                          </button>
+                        ) : (
+                          <button
+                            disabled={isBusy}
+                            onClick={() => setConfirmDeleteId(entry.id)}
+                            className="p-1 rounded text-[var(--text-muted)] hover:text-red-500 hover:bg-red-500/10 transition cursor-pointer"
+                            title={t("library.card.deleteTooltip")}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   <div className="flex flex-wrap items-center gap-1.5 mt-2">
                     <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--bg-muted)] text-[var(--text-muted)] font-medium">

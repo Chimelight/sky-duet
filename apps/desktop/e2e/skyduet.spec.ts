@@ -252,6 +252,8 @@ async function installMockTauriRuntime(
     };
 
     let activeAnalysis: ReturnType<typeof buildDemoAnalysis> | null = null;
+    let activeProjectId: string | null = null;
+    const savedProjectSnapshots = new Map<string, Record<string, unknown>>();
     let savedProjects: Array<Record<string, unknown>> = [];
     const overlayState = {
       clickThrough: false,
@@ -397,8 +399,13 @@ async function installMockTauriRuntime(
             return "/tmp/skyduet-e2e";
           case "read_recent_logs":
             return ["[INFO] skyduet e2e mock log line"];
-          case "load_demo_project":
+          case "load_demo_project": {
             activeAnalysis = buildDemoAnalysis();
+            activeProjectId = "demo_f_major";
+            savedProjectSnapshots.set(
+              "demo_f_major",
+              JSON.parse(JSON.stringify(activeAnalysis.project))
+            );
             savedProjects = [
               {
                 id: "demo_f_major",
@@ -413,10 +420,79 @@ async function installMockTauriRuntime(
               },
             ];
             return activeAnalysis;
+          }
+          case "get_active_project_path":
+            return activeProjectId
+              ? `/tmp/skyduet-e2e/projects/${activeProjectId}.skyduet`
+              : null;
+          case "load_saved_project": {
+            const projectId = String(args.projectId ?? "");
+            const snapshot = savedProjectSnapshots.get(projectId);
+            const meta = savedProjects.find((p) => p.id === projectId);
+            if (!snapshot && !meta) {
+              throw new Error(`Project not found: ${projectId}`);
+            }
+            const proj = snapshot
+              ? JSON.parse(JSON.stringify(snapshot))
+              : JSON.parse(JSON.stringify(buildDemoAnalysis().project));
+            if (meta && typeof meta.title === "string") {
+              (proj as { meta: { title: string } }).meta.title = meta.title;
+            }
+            activeProjectId = projectId;
+            activeAnalysis = buildDemoAnalysis(proj);
+            return activeAnalysis;
+          }
+          case "rename_saved_project": {
+            const projectId = String(args.projectId ?? "");
+            const rawTitle = String(args.newTitle ?? "");
+            const normalized = rawTitle
+              .replace(/[\u0000-\u001f\u007f]/g, " ")
+              .trim();
+            if (!normalized) {
+              throw new Error("Project title cannot be empty");
+            }
+            if (normalized.length > 120) {
+              throw new Error("Project title exceeds 120 characters");
+            }
+            const target = savedProjects.find((p) => p.id === projectId);
+            if (!target) {
+              throw new Error(`Project not found: ${projectId}`);
+            }
+            target.title = normalized;
+            target.updatedAtMs = Date.now();
+
+            const existingSnap = savedProjectSnapshots.get(projectId);
+            const updatedProj = existingSnap
+              ? JSON.parse(JSON.stringify(existingSnap))
+              : JSON.parse(JSON.stringify(buildDemoAnalysis().project));
+            (updatedProj as { meta: { title: string } }).meta.title =
+              normalized;
+            savedProjectSnapshots.set(projectId, updatedProj);
+
+            let updatedActive: ReturnType<typeof buildDemoAnalysis> | null =
+              null;
+            if (activeProjectId === projectId) {
+              activeAnalysis = buildDemoAnalysis(
+                JSON.parse(JSON.stringify(updatedProj))
+              );
+              updatedActive = activeAnalysis;
+              emitEvent("skyduet://project-updated", activeAnalysis);
+            }
+            return {
+              projects: JSON.parse(JSON.stringify(savedProjects)),
+              activeAnalysis: updatedActive,
+            };
+          }
           case "analyze_project":
             activeAnalysis = buildDemoAnalysis(
               args.project as Record<string, unknown>
             );
+            if (activeProjectId) {
+              savedProjectSnapshots.set(
+                activeProjectId,
+                JSON.parse(JSON.stringify(activeAnalysis.project))
+              );
+            }
             return activeAnalysis;
           case "load_instrument_sample_pack":
             return null;
@@ -465,7 +541,7 @@ async function installMockTauriRuntime(
   );
 }
 
-test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-12)", () => {
+test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-13)", () => {
   test("E2E-1 (#14): overlay window keeps html/body transparent and main container translucent rgba", async ({
     page,
   }) => {
@@ -1216,6 +1292,82 @@ test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-12)", () => {
     // Button recovers to clickable state and spinner stops
     await expect(refreshLogsBtn).toBeEnabled();
     await expect(refreshLogsBtn.locator("svg.animate-spin")).toHaveCount(0);
+
+    assertZeroErrors(errors);
+  });
+
+  test("E2E-13 (#28): inline rename works in Library card and Studio header, validates blank title, and persists across tab switches", async ({
+    page,
+  }) => {
+    const errors = attachZeroErrorGuards(page);
+    await installMockTauriRuntime(page);
+
+    await page.goto("/");
+
+    // Load built-in demo song -> opens Studio, then navigate back to Library
+    await page.getByRole("button", { name: "加载 F 大调三轨演示曲" }).click();
+    await expect(page.getByTestId("studio-project-title")).toHaveText(
+      "SkyDuet F 大调三轨演示曲"
+    );
+
+    await page.locator("nav").getByRole("button", { name: "曲库" }).click();
+    const cardTitle = page.getByTestId("library-card-title-demo_f_major");
+    await expect(cardTitle).toHaveText("SkyDuet F 大调三轨演示曲");
+
+    // 1. Blank title validation in Library card does not call backend IPC
+    await page.getByTestId("library-rename-btn-demo_f_major").click();
+    const libInput = page.getByTestId("library-rename-input-demo_f_major");
+    await expect(libInput).toBeVisible();
+    await libInput.fill("   ");
+    await libInput.press("Enter");
+    await expect(
+      page.getByTestId("library-rename-error-demo_f_major")
+    ).toContainText("曲目名称不能为空");
+
+    const ipcCountAfterBlank = await page.evaluate(
+      () =>
+        (
+          window as unknown as { __MOCK_IPC_COUNTS__: Record<string, number> }
+        ).__MOCK_IPC_COUNTS__["rename_saved_project"] ?? 0
+    );
+    expect(ipcCountAfterBlank).toBe(0);
+
+    // 2. Rename from Library card via Enter
+    await libInput.fill("星光二重奏");
+    await libInput.press("Enter");
+
+    await expect(cardTitle).toHaveText("星光二重奏");
+    await expect(page.getByTestId("app-toast")).toContainText("星光二重奏");
+
+    // 3. Open Studio -> verify renamed title carried over
+    await page.getByRole("button", { name: "进入编配台" }).click();
+    const studioTitle = page.getByTestId("studio-project-title");
+    await expect(studioTitle).toHaveText("星光二重奏");
+
+    // 4. Blank title validation in Studio header
+    await page.getByTestId("studio-rename-btn").click();
+    const studioInput = page.getByTestId("studio-rename-input");
+    await expect(studioInput).toBeVisible();
+    await studioInput.fill("   ");
+    await page.getByTestId("studio-rename-save").click();
+    await expect(page.getByTestId("studio-rename-error")).toContainText(
+      "曲目名称不能为空"
+    );
+
+    // 5. Rename from Studio header via Save button
+    await studioInput.fill("暮土协奏曲");
+    await page.getByTestId("studio-rename-save").click();
+
+    await expect(studioTitle).toHaveText("暮土协奏曲");
+    await expect(page.getByTestId("app-toast")).toContainText("暮土协奏曲");
+
+    // 6. Switch back to Library -> verify persistence across tabs
+    await page.locator("nav").getByRole("button", { name: "曲库" }).click();
+    await expect(cardTitle).toHaveText("暮土协奏曲");
+
+    // Switch back to Studio -> still shows renamed title
+    await page.locator("nav").getByRole("button", { name: "编配" }).click();
+    await expect(studioTitle).toHaveText("暮土协奏曲");
 
     assertZeroErrors(errors);
   });

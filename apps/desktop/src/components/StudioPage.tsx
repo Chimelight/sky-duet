@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Check,
   ClipboardCopy,
   Copy,
   Download,
@@ -8,8 +9,10 @@ import {
   ExternalLink,
   Layers,
   LayoutGrid,
+  Loader2,
   Merge,
   Pause,
+  Pencil,
   Play,
   RefreshCw,
   Save,
@@ -50,12 +53,14 @@ const SPEED_PRESETS = [0.5, 0.75, 0.85, 1.0, 1.15, 1.25, 1.5] as const;
 
 interface StudioPageProps {
   analysis: ProjectAnalysisResponse | null;
+  activeProjectId?: string | null;
   instruments: InstrumentProfile[];
   customInstrumentIcons: Record<string, string>;
   sampledIds: Set<string>;
   drumProfiles: Record<string, DrumInstrumentProfile>;
   developerMode?: boolean;
   onUpdateProject: (project: SkyDuetProject) => Promise<void>;
+  onRenameProject?: (projectId: string, newTitle: string) => Promise<boolean>;
   onSplitTrack: (trackId: string) => Promise<void>;
   onDuplicateTrack: (trackId: string) => Promise<void>;
   onMergeTracks: (trackIds: string[]) => Promise<void>;
@@ -162,12 +167,14 @@ MiniPianoRollSvg.displayName = "MiniPianoRollSvg";
 
 export const StudioPage: React.FC<StudioPageProps> = ({
   analysis,
+  activeProjectId = null,
   instruments,
   customInstrumentIcons,
   sampledIds,
   drumProfiles,
   developerMode = false,
   onUpdateProject,
+  onRenameProject,
   onSplitTrack,
   onDuplicateTrack,
   onMergeTracks,
@@ -192,6 +199,20 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerQuery, setPickerQuery] = useState("");
   const [pickerFilter, setPickerFilter] = useState<PickerFilter>("all");
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [draftTitle, setDraftTitle] = useState("");
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const [renamingTitle, setRenamingTitle] = useState(false);
+  const activeProjectIdRef = useRef<string | null>(activeProjectId);
+  activeProjectIdRef.current = activeProjectId;
+
+  // Reset inline title editor cleanly when switching active project
+  useEffect(() => {
+    setEditingTitle(false);
+    setDraftTitle("");
+    setRenameError(null);
+    setRenamingTitle(false);
+  }, [activeProjectId]);
 
   const instMap = useMemo(
     () => new Map(instruments.map((i) => [i.id, i])),
@@ -529,15 +550,150 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     }
   };
 
+  const canRename = Boolean(activeProjectId && onRenameProject);
+
+  const startStudioRename = () => {
+    if (!canRename || renamingTitle) return;
+    setEditingTitle(true);
+    setDraftTitle(project.meta.title);
+    setRenameError(null);
+  };
+
+  const cancelStudioRename = () => {
+    if (renamingTitle) return;
+    setEditingTitle(false);
+    setDraftTitle("");
+    setRenameError(null);
+  };
+
+  const submitStudioRename = async () => {
+    if (!activeProjectId || !onRenameProject || renamingTitle) return;
+    const trimmed = draftTitle.trim();
+    if (!trimmed) {
+      setRenameError(t("studio.rename.emptyError"));
+      return;
+    }
+    if (trimmed === project.meta.title) {
+      setEditingTitle(false);
+      setDraftTitle("");
+      setRenameError(null);
+      return;
+    }
+    const submittedProjectId = activeProjectId;
+    setRenameError(null);
+    setRenamingTitle(true);
+    try {
+      const ok = await onRenameProject(submittedProjectId, trimmed);
+      if (activeProjectIdRef.current !== submittedProjectId) return;
+      if (ok) {
+        setEditingTitle(false);
+        setDraftTitle("");
+        setRenameError(null);
+      }
+    } catch {
+      // Caller surfaces toast; keep editor open so user can retry or cancel
+    } finally {
+      if (activeProjectIdRef.current === submittedProjectId) {
+        setRenamingTitle(false);
+      }
+    }
+  };
+
   return (
     <div className="flex flex-col h-full overflow-hidden">
       {/* Top Project Bar */}
       <header className="shrink-0 flex flex-wrap items-center justify-between gap-3 px-5 py-3 border-b border-[var(--border-subtle)] bg-[var(--bg-card)]">
-        <div className="flex items-center gap-3 min-w-0">
-          <h2 className="font-semibold text-sm truncate">
-            {project.meta.title}
-          </h2>
-          <span className="text-xs text-[var(--text-muted)] font-mono-num shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          {editingTitle && canRename ? (
+            <div className="flex flex-col gap-0.5 min-w-0">
+              <div className="flex items-center gap-1">
+                <input
+                  type="text"
+                  value={draftTitle}
+                  maxLength={120}
+                  autoFocus
+                  disabled={renamingTitle}
+                  placeholder={t("studio.rename.placeholder")}
+                  data-testid="studio-rename-input"
+                  onChange={(e) => {
+                    setDraftTitle(e.target.value);
+                    if (renameError) setRenameError(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (
+                      e.nativeEvent.isComposing ||
+                      e.keyCode === 229 ||
+                      e.nativeEvent.keyCode === 229
+                    ) {
+                      return;
+                    }
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void submitStudioRename();
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      cancelStudioRename();
+                    }
+                  }}
+                  className="w-56 max-w-full rounded border border-[var(--accent-primary)] bg-[var(--bg-surface)] px-2 py-0.5 text-sm font-medium outline-none disabled:opacity-60"
+                />
+                <button
+                  type="button"
+                  disabled={renamingTitle}
+                  onClick={() => void submitStudioRename()}
+                  data-testid="studio-rename-save"
+                  title={t("studio.rename.saveTooltip")}
+                  className="p-1 rounded text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10 transition cursor-pointer disabled:opacity-50"
+                >
+                  {renamingTitle ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Check className="w-3.5 h-3.5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  disabled={renamingTitle}
+                  onClick={cancelStudioRename}
+                  data-testid="studio-rename-cancel"
+                  title={t("studio.rename.cancelTooltip")}
+                  className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              {renameError && (
+                <p
+                  data-testid="studio-rename-error"
+                  className="text-[11px] text-red-500"
+                >
+                  {renameError}
+                </p>
+              )}
+            </div>
+          ) : (
+            <>
+              <h2
+                className="font-semibold text-sm truncate"
+                data-testid="studio-project-title"
+                title={project.meta.title}
+              >
+                {project.meta.title}
+              </h2>
+              {canRename && (
+                <button
+                  type="button"
+                  onClick={startStudioRename}
+                  data-testid="studio-rename-btn"
+                  title={t("studio.rename.tooltip")}
+                  className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:bg-[var(--bg-muted)] transition cursor-pointer shrink-0"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </>
+          )}
+          <span className="text-xs text-[var(--text-muted)] font-mono-num shrink-0 ml-1">
             {project.meta.bpm} BPM · {formatTimeMs(project.meta.durationMs)}
           </span>
         </div>

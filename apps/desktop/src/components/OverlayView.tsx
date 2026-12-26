@@ -36,6 +36,7 @@ import { InstrumentIcon } from "./InstrumentIcon";
 
 interface OverlayViewProps {
   analysis: ProjectAnalysisResponse | null;
+  activeProjectId?: string | null;
   instruments: InstrumentProfile[];
   customInstrumentIcons?: Record<string, string>;
   settings: AppSettings;
@@ -61,6 +62,7 @@ const EMPTY_CUSTOM_ICONS: Record<string, string> = {};
 
 export const OverlayView: React.FC<OverlayViewProps> = ({
   analysis,
+  activeProjectId = null,
   instruments,
   customInstrumentIcons,
   settings,
@@ -93,7 +95,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 
   const noticeTimerRef = useRef<number | null>(null);
   const samplerClearTimerRef = useRef<number | null>(null);
-  const lastProjectTitleRef = useRef<string | null>(null);
+  const lastProjectSignatureRef = useRef<string | null>(null);
   const lastWindowSizeRef = useRef<{ width: number; height: number } | null>(
     null
   );
@@ -135,24 +137,33 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     ? resolveInstrument(instMap, activeTrack.mapping.targetInstrumentId)
     : undefined;
 
-  // Keep selected track valid whenever project updates from Main Window
+  // Keep selected track valid whenever project updates from Main Window.
+  // Use a title-independent project signature so renaming mid-session never wipes recordedIds.
   useEffect(() => {
     if (tracks.length === 0) {
       if (selectedTrackId) setSelectedTrackId("");
+      if (!project) {
+        lastProjectSignatureRef.current = null;
+        setRecordedIds((prev) => (prev.size === 0 ? prev : new Set()));
+      }
       return;
     }
     const stillExists = tracks.some((tr) => tr.id === selectedTrackId);
     if (!stillExists) {
       setSelectedTrackId(tracks[0].id);
     }
-    const titleKey = project
-      ? `${project.meta.title}_${project.meta.durationMs}`
-      : null;
-    if (titleKey !== lastProjectTitleRef.current) {
-      lastProjectTitleRef.current = titleKey;
+    const projectKey =
+      activeProjectId ??
+      (project
+        ? `${project.meta.sourceType}_${project.meta.durationMs}_${project.tracks
+            .map((tr) => tr.id)
+            .join(",")}`
+        : null);
+    if (projectKey !== lastProjectSignatureRef.current) {
+      lastProjectSignatureRef.current = projectKey;
       setRecordedIds(new Set());
     }
-  }, [tracks, selectedTrackId, project]);
+  }, [tracks, selectedTrackId, project, activeProjectId]);
 
   // Subscribe to sampler progress and non-focus-stealing overlay banners
   useEffect(() => {

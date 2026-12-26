@@ -294,6 +294,11 @@ export interface ProjectAnalysisResponse {
   soloMixdownReport?: TrackMappingReport;
 }
 
+export interface RenameProjectResponse {
+  projects: SavedProjectMeta[];
+  activeAnalysis: ProjectAnalysisResponse | null;
+}
+
 export interface InstrumentProfile {
   id: string;
   nameZh: string;

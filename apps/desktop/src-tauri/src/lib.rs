@@ -520,6 +520,13 @@ pub struct ProjectAnalysisResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RenameProjectResponse {
+    pub projects: Vec<SavedProjectMeta>,
+    pub active_analysis: Option<ProjectAnalysisResponse>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CalibrationResponse {
     pub f0_hz: f64,
     pub confidence: f64,
@@ -1008,6 +1015,78 @@ fn toggle_project_favorite(
         .project_store
         .toggle_favorite(&project_id)
         .map_err(|e| e.to_string())
+}
+
+fn rename_saved_project_in_state(
+    state: &SharedAppState,
+    project_id: &str,
+    new_title: &str,
+) -> Result<RenameProjectResponse, String> {
+    let (renamed_project, updated_meta, projects) = state
+        .project_store
+        .rename_project(project_id, new_title)
+        .map_err(|e| e.to_string())?;
+
+    let is_active = state
+        .active_project_id
+        .lock()
+        .map_err(|e| e.to_string())?
+        .as_deref()
+        == Some(updated_meta.id.as_str());
+
+    let active_analysis = if is_active {
+        let analysis = build_project_analysis(renamed_project, state)?;
+        {
+            let mut guard = state.active_project.lock().map_err(|e| e.to_string())?;
+            *guard = Some(analysis.project.clone());
+        }
+        {
+            let mut guard = state.active_analysis.lock().map_err(|e| e.to_string())?;
+            *guard = Some(analysis.clone());
+        }
+        Some(analysis)
+    } else {
+        None
+    };
+
+    Ok(RenameProjectResponse {
+        projects,
+        active_analysis,
+    })
+}
+
+#[tauri::command]
+async fn rename_saved_project(
+    app: AppHandle,
+    project_id: String,
+    new_title: String,
+    state: State<'_, SharedAppState>,
+) -> Result<RenameProjectResponse, String> {
+    let st = state.inner().clone();
+    let resp = tauri::async_runtime::spawn_blocking(move || {
+        let resp = rename_saved_project_in_state(&st, &project_id, &new_title)?;
+        let saved_title = resp
+            .projects
+            .iter()
+            .find(|m| m.id == project_id)
+            .map(|m| m.title.as_str())
+            .unwrap_or(new_title.trim());
+        st.logger.info(&format!(
+            "Renamed saved project '{}' -> '{}' (active={})",
+            project_id,
+            saved_title,
+            resp.active_analysis.is_some()
+        ));
+        Ok::<RenameProjectResponse, String>(resp)
+    })
+    .await
+    .map_err(|e| format!("重命名已保存工程任务异常: {}", e))??;
+
+    if let Some(ref analysis) = resp.active_analysis {
+        let _ = app.emit("skyduet://project-updated", analysis);
+    }
+
+    Ok(resp)
 }
 
 #[tauri::command]
@@ -1564,9 +1643,8 @@ fn normalize_project_instrument_aliases(
     changed
 }
 
-fn analyze_project_for_state(
+fn build_project_analysis(
     mut project: SkyDuetProject,
-    explicit_project_id: Option<String>,
     state: &SharedAppState,
 ) -> Result<ProjectAnalysisResponse, String> {
     // Acquire registry lock briefly: normalize legacy aliases and clone needed instrument profiles.
@@ -1643,8 +1721,8 @@ fn analyze_project_for_state(
         gap_ms,
     );
 
-    let res = ProjectAnalysisResponse {
-        project: project.clone(),
+    Ok(ProjectAnalysisResponse {
+        project,
         best_key: key_info.best_key,
         best_key_name: key_info.best_key_name.to_string(),
         best_hit_rate: key_info.best_hit_rate,
@@ -1654,10 +1732,18 @@ fn analyze_project_for_state(
         anchor_time_ms: anchor.as_ref().map(|(_, t)| *t),
         mapped_tracks,
         solo_mixdown_report: Some(solo_rep),
-    };
+    })
+}
+
+fn analyze_project_for_state(
+    project: SkyDuetProject,
+    explicit_project_id: Option<String>,
+    state: &SharedAppState,
+) -> Result<ProjectAnalysisResponse, String> {
+    let res = build_project_analysis(project, state)?;
 
     if let Ok(mut guard) = state.active_project.lock() {
-        *guard = Some(project);
+        *guard = Some(res.project.clone());
     }
     if let Ok(mut guard) = state.active_analysis.lock() {
         *guard = Some(res.clone());
@@ -3509,6 +3595,7 @@ pub fn run() {
             load_saved_project,
             delete_saved_project,
             toggle_project_favorite,
+            rename_saved_project,
             export_active_project_json,
             get_active_project_path,
             reload_active_project_from_disk,
@@ -3974,6 +4061,7 @@ mod tests {
             "duplicate_track_cmd",
             "merge_tracks_cmd",
             "load_saved_project",
+            "rename_saved_project",
             "reload_active_project_from_disk",
             "open_external_url",
             "open_data_dir",
@@ -4428,6 +4516,195 @@ mod tests {
         // Ensure no mutex was poisoned
         assert!(state.settings.lock().is_ok());
         assert!(state.registry.lock().is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rename_saved_project_inactive_updates_list_without_disturbing_active() {
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_rename_inactive_test_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+
+        let demo_bytes = build_demo_midi_bytes();
+        let active_proj = MidiImporter
+            .import_bytes("Active Song", &demo_bytes)
+            .unwrap();
+        let inactive_proj = MidiImporter
+            .import_bytes("Inactive Song", &demo_bytes)
+            .unwrap();
+
+        state
+            .project_store
+            .save_project(Some("inactive_1"), &inactive_proj, "F")
+            .unwrap();
+        let active_res =
+            analyze_project_for_state(active_proj, Some("active_1".to_string()), &state).unwrap();
+        assert_eq!(active_res.project.meta.title, "Active Song");
+
+        let resp =
+            rename_saved_project_in_state(&state, "inactive_1", "Renamed Inactive Song").unwrap();
+        assert!(
+            resp.active_analysis.is_none(),
+            "renaming an inactive project must not emit or return active_analysis"
+        );
+        let renamed_meta = resp
+            .projects
+            .iter()
+            .find(|m| m.id == "inactive_1")
+            .expect("inactive_1 must remain in projects list");
+        assert_eq!(renamed_meta.title, "Renamed Inactive Song");
+
+        // Active project in memory must remain completely undisturbed
+        assert_eq!(
+            state.active_project_id.lock().unwrap().as_deref(),
+            Some("active_1")
+        );
+        assert_eq!(
+            state
+                .active_project
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .meta
+                .title,
+            "Active Song"
+        );
+        assert_eq!(
+            state
+                .active_analysis
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .project
+                .meta
+                .title,
+            "Active Song"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rename_saved_project_active_updates_list_and_active_analysis() {
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_rename_active_test_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+
+        let demo_bytes = build_demo_midi_bytes();
+        let active_proj = MidiImporter
+            .import_bytes("Original Active", &demo_bytes)
+            .unwrap();
+        analyze_project_for_state(active_proj, Some("active_song".to_string()), &state).unwrap();
+
+        let resp = rename_saved_project_in_state(&state, "active_song", "  Renamed Active Song  ")
+            .unwrap();
+
+        let active_analysis = resp
+            .active_analysis
+            .as_ref()
+            .expect("renaming active project must return updated active_analysis");
+        assert_eq!(active_analysis.project.meta.title, "Renamed Active Song");
+        assert_eq!(resp.projects.len(), 1);
+        assert_eq!(resp.projects[0].id, "active_song");
+        assert_eq!(resp.projects[0].title, "Renamed Active Song");
+
+        // In-memory active_project and active_analysis must be synced
+        assert_eq!(
+            state
+                .active_project
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .meta
+                .title,
+            "Renamed Active Song"
+        );
+        assert_eq!(
+            state
+                .active_analysis
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .project
+                .meta
+                .title,
+            "Renamed Active Song"
+        );
+
+        // Verify JSON camelCase contract for frontend bridge
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains("\"projects\""));
+        assert!(json.contains("\"activeAnalysis\""));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rename_saved_project_rejects_blank_title_without_mutating_state_or_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_rename_blank_test_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+
+        let demo_bytes = build_demo_midi_bytes();
+        let active_proj = MidiImporter
+            .import_bytes("Keep Me Intact", &demo_bytes)
+            .unwrap();
+        analyze_project_for_state(active_proj, Some("keep_1".to_string()), &state).unwrap();
+
+        let err = rename_saved_project_in_state(&state, "keep_1", "   \n\t  ").unwrap_err();
+        assert!(err.contains("empty"));
+
+        // Neither memory nor disk should be mutated
+        assert_eq!(
+            state
+                .active_project
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .meta
+                .title,
+            "Keep Me Intact"
+        );
+        assert_eq!(
+            state
+                .active_analysis
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .project
+                .meta
+                .title,
+            "Keep Me Intact"
+        );
+        assert_eq!(
+            state
+                .project_store
+                .load_project("keep_1")
+                .unwrap()
+                .meta
+                .title,
+            "Keep Me Intact"
+        );
+        assert_eq!(
+            state.project_store.list_projects().unwrap()[0].title,
+            "Keep Me Intact"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
