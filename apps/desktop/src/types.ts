@@ -516,6 +516,20 @@ export function formatTimeMs(ms: number): string {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${Math.round(bytes / 1024)} KB`;
+  }
+  return `${Math.round(bytes)} B`;
+}
+
 export const SUPPORTED_AUDIO_EXTENSIONS = [
   ".mp3",
   ".wav",
@@ -536,12 +550,19 @@ export interface AiTranscriberStatus {
   pythonPath?: string | null;
   uvPath?: string | null;
   scriptDir: string;
+  runtimeDir?: string;
+  diskUsageBytes?: number;
   hasDemucs: boolean;
   hasBasicPitch: boolean;
   hasOnnx: boolean;
   hasFfmpeg: boolean;
   gpuAvailable: boolean;
   message: string;
+}
+
+export interface AiUninstallResult {
+  freedBytes: number;
+  status: AiTranscriberStatus;
 }
 
 export interface AiInstallOptions {

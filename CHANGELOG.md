@@ -5,6 +5,10 @@ All notable changes to **SkyDuet** are documented here. Release notes for tagged
 ## [Unreleased]
 
 ### Features
+- **updater**: Switched Windows in-app installer updates to silent in-place overwrite with automatic relaunch after `SHA256SUMS.txt` verification and updated bilingual update integrity notes (Closes #9).
+- **ui**: Replaced raw release notes text in Settings with a pure-React Markdown renderer (`ReleaseNotesView`) supporting headings, lists, bold, inline code, repository-scoped clickable links, and Light/Dark theme parity (Closes #10).
+- **ai-transcriber**: Persisted the offline AI runtime in a dedicated directory outside the application install path so in-place updates and client reinstalls retain downloaded models and dependencies without re-downloading (Closes #11).
+- **ai-transcriber/ui**: Added offline AI runtime storage management in Settings showing the dedicated directory path, formatted disk usage, folder quick-open, and two-step in-place confirmation for standalone uninstallation (Closes #12).
 - **ui**: Added quick GitHub repository and Releases links in the sidebar footer and Settings (Closes #6).
 - **instruments/ui**: Calibrated built-in catalog to all 37 playable Sky instruments, added bundled in-game transparent WebP icons (attributed via `THIRD_PARTY_NOTICES.md`) across Atlas, Studio, and Overlay, and added custom local icon upload with SVG fallback (Closes #5).
 - **updater**: Added in-app GitHub Releases update checker (with optional Alpha pre-release channel), streaming installer/portable download with mandatory `SHA256SUMS.txt` verification, Windows installer launch & graceful exit, and automatic tag-to-manifest version sync in `release.yml` (Closes #4).

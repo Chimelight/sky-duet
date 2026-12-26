@@ -11,6 +11,7 @@ import {
   Download,
   ExternalLink,
   FolderOpen,
+  HardDrive,
   KeyRound,
   Keyboard,
   Loader2,
@@ -26,6 +27,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  formatBytes,
   KEY_NAMES,
   type AiInstallOptions,
   type AiProgressEvent,
@@ -49,6 +51,7 @@ import {
   testKeySequence,
 } from "../lib/bridge";
 import { useI18n, type TranslationKey } from "../lib/i18n";
+import { ReleaseNotesView } from "./ReleaseNotesView";
 
 interface SettingsPageProps {
   settings: AppSettings;
@@ -63,6 +66,8 @@ interface SettingsPageProps {
   onInstallAi: () => Promise<void>;
   onCancelAiTask: () => Promise<void>;
   onRefreshAiStatus: () => Promise<void>;
+  onOpenAiRuntimeDir: () => Promise<void>;
+  onUninstallAi: () => Promise<void>;
   onDismissAiError: () => void;
   onSaveSettings: (next: AppSettings) => Promise<void>;
   onCalibrateKey: () => Promise<CalibrationResponse>;
@@ -102,17 +107,6 @@ const UPDATE_STAGE_KEYS: Record<UpdateProgressStage, TranslationKey> = {
 
 function cleanVersion(version: string): string {
   return version.trim().replace(/^v/i, "");
-}
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
-  if (bytes >= 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  }
-  if (bytes >= 1024) {
-    return `${Math.round(bytes / 1024)} KB`;
-  }
-  return `${bytes} B`;
 }
 
 function formatReleaseDate(iso: string, lang: string): string {
@@ -207,6 +201,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onInstallAi,
   onCancelAiTask,
   onRefreshAiStatus,
+  onOpenAiRuntimeDir,
+  onUninstallAi,
   onDismissAiError,
   onSaveSettings,
   onCalibrateKey,
@@ -237,6 +233,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   // AI Transcriber local UI state
   const [refreshingAi, setRefreshingAi] = useState(false);
   const [cancellingAi, setCancellingAi] = useState(false);
+  const [confirmUninstallAi, setConfirmUninstallAi] = useState(false);
+  const [uninstallingAi, setUninstallingAi] = useState(false);
 
   // Key sequence self-test state
   const [testingGrid, setTestingGrid] = useState<"15" | "8" | null>(null);
@@ -260,9 +258,21 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       (aiProgress && !aiProgress.done && aiProgress.task === "transcribe")
   );
   const aiRunning = aiInstalling || aiBusy;
+  const aiDiskUsageBytes = aiStatus?.diskUsageBytes ?? 0;
+  const aiRuntimeDirDisplay =
+    aiStatus?.runtimeDir || aiStatus?.scriptDir || "";
+  const canUninstallAi = Boolean(
+    aiStatus && (aiStatus.installed || aiDiskUsageBytes > 0)
+  );
   const aiProgressPercent = aiProgress
     ? Math.max(0, Math.min(100, Math.round(aiProgress.progress || 0)))
     : 0;
+
+  useEffect(() => {
+    if (aiRunning || !canUninstallAi) {
+      setConfirmUninstallAi(false);
+    }
+  }, [aiRunning, canUninstallAi]);
 
   const aiHealthItems = [
     { label: "ONNX Runtime", ok: Boolean(aiStatus?.hasOnnx) },
@@ -526,20 +536,106 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             ))}
           </div>
 
-          <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs space-y-1">
+          <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-xs space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                <HardDrive className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
+                <span>{t("settings.ai.storageTitle")}</span>
+              </div>
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-0.5 text-[11px] font-mono-num text-[var(--text-primary)]">
+                <span className="text-[var(--text-muted)]">
+                  {t("settings.ai.diskUsageLabel")}
+                </span>
+                <span className="font-semibold">
+                  {formatBytes(aiDiskUsageBytes)}
+                </span>
+              </span>
+            </div>
+
             <div className="flex items-center justify-between gap-2">
               <span className="text-[var(--text-muted)] shrink-0">
                 {t("settings.ai.dirLabel")}
               </span>
-              <span className="font-mono-num truncate text-[var(--text-primary)]">
-                {aiStatus?.scriptDir || t("settings.ai.dirDesktopOnly")}
+              <span
+                className="font-mono-num truncate text-[var(--text-primary)]"
+                title={aiRuntimeDirDisplay || undefined}
+              >
+                {aiRuntimeDirDisplay || t("settings.ai.dirDesktopOnly")}
               </span>
             </div>
+
             {aiStatus?.message && (
               <div className="text-[11px] text-[var(--text-muted)]">
                 {t("settings.ai.statusNote", { message: aiStatus.message })}
               </div>
             )}
+
+            <p className="text-[11px] text-[var(--text-muted)]">
+              {t("settings.ai.persistenceHint")}
+            </p>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)]">
+              <button
+                type="button"
+                onClick={() => void onOpenAiRuntimeDir()}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1 font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] transition cursor-pointer"
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                {t("settings.ai.openDirBtn")}
+              </button>
+
+              {canUninstallAi && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {confirmUninstallAi ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={aiRunning || uninstallingAi}
+                        onClick={async () => {
+                          setUninstallingAi(true);
+                          try {
+                            await onUninstallAi();
+                            setConfirmUninstallAi(false);
+                          } finally {
+                            setUninstallingAi(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-md bg-red-600 text-white px-2.5 py-1 font-medium hover:bg-red-700 transition cursor-pointer disabled:opacity-50"
+                      >
+                        {uninstallingAi ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="w-3.5 h-3.5" />
+                        )}
+                        {uninstallingAi
+                          ? t("settings.ai.uninstallingBtn")
+                          : t("settings.ai.confirmUninstallBtn", {
+                              size: formatBytes(aiDiskUsageBytes),
+                            })}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={uninstallingAi}
+                        onClick={() => setConfirmUninstallAi(false)}
+                        className="inline-flex items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1 font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
+                      >
+                        {t("common.cancel")}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={aiRunning || uninstallingAi}
+                      onClick={() => setConfirmUninstallAi(true)}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-red-500/40 bg-[var(--bg-card)] px-2.5 py-1 font-medium text-red-600 dark:text-red-400 hover:bg-red-500/10 transition cursor-pointer disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      {t("settings.ai.uninstallBtn")}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
@@ -687,7 +783,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)] text-xs">
           <div className="flex flex-wrap items-center gap-2">
             <button
-              disabled={aiRunning}
+              disabled={aiRunning || uninstallingAi}
               onClick={() => void onInstallAi()}
               className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3.5 py-1.5 font-medium hover:opacity-90 transition cursor-pointer disabled:opacity-50"
             >
@@ -723,7 +819,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           </div>
 
           <button
-            disabled={refreshingAi}
+            disabled={refreshingAi || uninstallingAi}
             onClick={async () => {
               setRefreshingAi(true);
               try {
@@ -1207,10 +1303,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <div className="text-[11px] font-medium text-[var(--text-muted)]">
                 {t("settings.updates.releaseNotesLabel")}
               </div>
-              <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 max-h-48 overflow-y-auto whitespace-pre-wrap break-words font-mono-num text-[11px] leading-relaxed text-[var(--text-primary)]/90">
-                {updateInfo.releaseNotes.trim() ||
-                  t("settings.updates.noReleaseNotes")}
-              </div>
+              <ReleaseNotesView
+                content={updateInfo.releaseNotes}
+                emptyText={t("settings.updates.noReleaseNotes")}
+                onOpenExternalUrl={onOpenExternalUrl}
+              />
             </div>
 
             <div className="flex flex-wrap items-center gap-2">

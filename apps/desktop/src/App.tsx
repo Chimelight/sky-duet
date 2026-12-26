@@ -9,6 +9,7 @@ import {
   Sliders,
 } from "lucide-react";
 import {
+  formatBytes,
   isSupportedAudioFile,
   type AiInstallOptions,
   type AiProgressEvent,
@@ -69,6 +70,7 @@ import {
   onProjectUpdated,
   onSettingsUpdated,
   onUpdateProgress,
+  openAiRuntimeDir,
   openExternalUrl,
   registerCustomInstrument,
   reloadActiveProjectFromDisk,
@@ -83,6 +85,7 @@ import {
   startPlayback,
   togglePause,
   toggleProjectFavorite,
+  uninstallAiTranscriber,
 } from "./lib/bridge";
 import { auditionEngine } from "./lib/audioEngine";
 import { I18nProvider, useI18n } from "./lib/i18n";
@@ -668,6 +671,40 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       showToast(t("toast.aiCancelFailed", { error: String(e) }));
     }
   };
+
+  const handleOpenAiRuntimeDir = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      showToast(tRef.current("toast.tauriRequiredAiDir"));
+      return;
+    }
+    try {
+      await openAiRuntimeDir();
+    } catch (e) {
+      showToast(tRef.current("toast.aiOpenDirFailed", { error: String(e) }));
+    }
+  }, [showToast]);
+
+  const handleUninstallAiTranscriber = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      showToast(tRef.current("toast.tauriRequiredAi"));
+      return;
+    }
+    try {
+      const result = await uninstallAiTranscriber();
+      setAiStatus(result.status);
+      setAiLastError(null);
+      showToast(
+        tRef.current("toast.aiUninstallDone", {
+          size: formatBytes(result.freedBytes),
+        })
+      );
+    } catch (e) {
+      const errText = String(e);
+      setAiLastError(errText);
+      showToast(tRef.current("toast.aiUninstallFailed", { error: errText }));
+      void refreshAiStatus();
+    }
+  }, [refreshAiStatus, showToast]);
 
   const handleImportFile = async (file: File) => {
     if (!isTauriRuntime()) {
@@ -1395,6 +1432,8 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
                 );
               }
             }}
+            onOpenAiRuntimeDir={handleOpenAiRuntimeDir}
+            onUninstallAi={handleUninstallAiTranscriber}
             onDismissAiError={() => setAiLastError(null)}
             onSaveSettings={handleSaveSettings}
             onCalibrateKey={handleCalibrateKey}

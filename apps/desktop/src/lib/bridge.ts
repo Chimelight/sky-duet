@@ -5,6 +5,7 @@ import type {
   AiProgressEvent,
   AiTranscribeOptions,
   AiTranscriberStatus,
+  AiUninstallResult,
   AppSettings,
   AudioDeviceInfo,
   AutoSampleResult,
@@ -376,6 +377,20 @@ export async function importAudioPath(
 
 export async function cancelAiTask(): Promise<void> {
   return invoke("cancel_ai_task");
+}
+
+export async function uninstallAiTranscriber(): Promise<AiUninstallResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri desktop runtime required");
+  }
+  return invoke("uninstall_ai_transcriber");
+}
+
+export async function openAiRuntimeDir(): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri desktop runtime required");
+  }
+  return invoke("open_ai_runtime_dir");
 }
 
 export async function onAiProgress(
