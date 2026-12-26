@@ -12,6 +12,141 @@ export type MelodyToDrumStrategy = "pitch_buckets" | "beat_accent";
 export type ThemeMode = "system" | "light" | "dark";
 export type KeyAdaptMode = "local_harmonious" | "original_key_match";
 export type PlaybackState = "idle" | "calibrating" | "armed" | "playing" | "paused";
+export type HotkeyAction =
+  | "calibrate_key"
+  | "toggle_overlay"
+  | "play_or_arm"
+  | "emergency_stop"
+  | "prev_track"
+  | "next_track"
+  | "toggle_guide";
+
+export interface SavedProjectMeta {
+  id: string;
+  title: string;
+  sourceType: string;
+  durationMs: number;
+  trackCount: number;
+  playMode: PlayMode;
+  bestKeyName: string;
+  favorite: boolean;
+  updatedAtMs: number;
+}
+
+export interface DrumInstrumentProfile {
+  instrumentId: string;
+  padLabels: [string, string, string, string, string, string, string, string];
+  gmDrumMap: Record<number, number>;
+}
+
+export interface CustomRealmSpot {
+  id: string;
+  keyIndex: number;
+  keyName: string;
+  location: string;
+  quietness: string;
+  tip: string;
+  isCustom: boolean;
+}
+
+export const DEFAULT_DRUM_PAD_LABELS: [
+  string,
+  string,
+  string,
+  string,
+  string,
+  string,
+  string,
+  string,
+] = ["底鼓", "军鼓", "鼓边", "低通鼓", "闭镲", "开镲", "中通鼓", "高通鼓"];
+
+export const DRUM_ROLE_PRESETS = [
+  "底鼓",
+  "军鼓",
+  "鼓边",
+  "低通鼓",
+  "闭镲",
+  "开镲",
+  "中通鼓",
+  "高通鼓",
+] as const;
+
+const ROLE_TO_GM_NOTES: Record<string, number[]> = {
+  底鼓: [35, 36],
+  军鼓: [38, 40],
+  鼓边: [37, 39],
+  低通鼓: [41, 43],
+  闭镲: [42, 44],
+  开镲: [46, 49, 51, 55, 57],
+  中通鼓: [45, 47],
+  高通鼓: [48, 50],
+};
+
+export const DEFAULT_GM_DRUM_MAP: Record<number, number> = {
+  35: 0,
+  36: 0,
+  38: 1,
+  40: 1,
+  37: 2,
+  39: 2,
+  41: 3,
+  43: 3,
+  42: 4,
+  44: 4,
+  46: 5,
+  49: 5,
+  51: 5,
+  55: 5,
+  57: 5,
+  45: 6,
+  47: 6,
+  48: 7,
+  50: 7,
+};
+
+export function deriveGmDrumMapFromPadLabels(
+  padLabels: readonly string[]
+): Record<number, number> {
+  const roleToPad = new Map<string, number>();
+  padLabels.forEach((rawLabel, idx) => {
+    const label = rawLabel.trim();
+    for (const role of DRUM_ROLE_PRESETS) {
+      if ((label === role || label.includes(role)) && !roleToPad.has(role)) {
+        roleToPad.set(role, idx);
+        break;
+      }
+    }
+  });
+
+  const kickPad = roleToPad.get("底鼓") ?? 0;
+  const snarePad = roleToPad.get("军鼓") ?? 1;
+  const rimPad = roleToPad.get("鼓边") ?? snarePad;
+  const lowTomPad = roleToPad.get("低通鼓") ?? 3;
+  const closedHatPad = roleToPad.get("闭镲") ?? 4;
+  const openHatPad = roleToPad.get("开镲") ?? closedHatPad;
+  const midTomPad = roleToPad.get("中通鼓") ?? lowTomPad;
+  const highTomPad = roleToPad.get("高通鼓") ?? midTomPad;
+
+  const resolved: Record<string, number> = {
+    底鼓: kickPad,
+    军鼓: snarePad,
+    鼓边: rimPad,
+    低通鼓: lowTomPad,
+    闭镲: closedHatPad,
+    开镲: openHatPad,
+    中通鼓: midTomPad,
+    高通鼓: highTomPad,
+  };
+
+  const map: Record<number, number> = {};
+  for (const [role, notes] of Object.entries(ROLE_TO_GM_NOTES)) {
+    const pad = resolved[role] ?? 0;
+    for (const gm of notes) {
+      map[gm] = pad;
+    }
+  }
+  return map;
+}
 
 export const KEY_NAMES = [
   "C",

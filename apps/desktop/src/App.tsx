@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Compass,
   Layers,
@@ -9,16 +9,24 @@ import {
 import type {
   AppSettings,
   AudioDeviceInfo,
+  CustomRealmSpot,
+  DrumInstrumentProfile,
   InstrumentProfile,
   PlaybackSnapshot,
   ProjectAnalysisResponse,
+  SavedProjectMeta,
   SkyDuetProject,
 } from "./types";
 import {
   analyzeProject,
   calibrateSceneKey,
+  deleteSavedProject,
   duplicateTrack,
   emergencyStop,
+  exportActiveProjectJson,
+  getActiveAnalysis,
+  getCustomRealmSpots,
+  getDrumProfiles,
   getPlaybackSnapshot,
   getSettings,
   importScoreBase64,
@@ -26,18 +34,26 @@ import {
   listAudioDevices,
   listInstruments,
   listSampledInstruments,
+  listSavedProjects,
   loadDemoProject,
+  loadSavedProject,
   mergeTracks,
+  onHotkey,
+  onProjectUpdated,
+  onSettingsUpdated,
   registerCustomInstrument,
   runAutoSampler,
+  saveCustomRealmSpots,
+  saveDrumProfile,
   saveSettings,
   setOverlayVisibility,
   splitTrack,
   startPlayback,
   togglePause,
+  toggleProjectFavorite,
 } from "./lib/bridge";
 import { auditionEngine } from "./lib/audioEngine";
-import { LibraryPage, type LibraryEntry } from "./components/LibraryPage";
+import { LibraryPage } from "./components/LibraryPage";
 import { StudioPage } from "./components/StudioPage";
 import { AtlasPage } from "./components/AtlasPage";
 import { SettingsPage } from "./components/SettingsPage";
@@ -49,7 +65,23 @@ const FALLBACK_SETTINGS: AppSettings = {
   theme: "system",
   overlayOpacity: 0.86,
   keybindPresetName: "standard_right_hand",
-  keys15: ["Y", "U", "I", "O", "P", "H", "J", "K", "L", ";", "N", "M", ",", ".", "/"],
+  keys15: [
+    "Y",
+    "U",
+    "I",
+    "O",
+    "P",
+    "H",
+    "J",
+    "K",
+    "L",
+    ";",
+    "N",
+    "M",
+    ",",
+    ".",
+    "/",
+  ],
   keys8: ["Y", "U", "I", "O", "H", "J", "K", "L"],
   humanize: {
     enabled: true,
@@ -101,30 +133,61 @@ function fileToBase64(file: File): Promise<string> {
   });
 }
 
+function sanitizeFilename(name: string): string {
+  return name.replace(/[\\/:*?"<>|]+/g, "_").trim() || "project";
+}
+
 export const App: React.FC = () => {
   const isOverlayWindow = useMemo(() => {
-    return new URLSearchParams(window.location.search).get("window") === "overlay";
+    return (
+      new URLSearchParams(window.location.search).get("window") === "overlay"
+    );
   }, []);
 
   const [tab, setTab] = useState<NavTab>("library");
   const [instruments, setInstruments] = useState<InstrumentProfile[]>([]);
   const [sampledIds, setSampledIds] = useState<Set<string>>(new Set());
+  const [drumProfiles, setDrumProfiles] = useState<
+    Record<string, DrumInstrumentProfile>
+  >({});
+  const [customSpots, setCustomSpots] = useState<CustomRealmSpot[]>([]);
   const [settings, setSettings] = useState<AppSettings>(FALLBACK_SETTINGS);
   const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
-  const [entries, setEntries] = useState<LibraryEntry[]>([]);
+  const [savedProjects, setSavedProjects] = useState<SavedProjectMeta[]>([]);
   const [activeAnalysis, setActiveAnalysis] =
     useState<ProjectAnalysisResponse | null>(null);
   const [snapshot, setSnapshot] = useState<PlaybackSnapshot>(INITIAL_SNAPSHOT);
   const [showPreviewOverlay, setShowPreviewOverlay] = useState(false);
+  const [standaloneOverlayOpen, setStandaloneOverlayOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToast(msg);
     window.setTimeout(() => {
       setToast((prev) => (prev === msg ? null : prev));
     }, 3500);
-  };
+  }, []);
+
+  const refreshSavedProjects = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const list = await listSavedProjects();
+      setSavedProjects(list);
+    } catch {
+      // ignore transient refresh failure
+    }
+  }, []);
+
+  const refreshSnapshot = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const snap = await getPlaybackSnapshot();
+      setSnapshot(snap);
+    } catch {
+      // ignore polling error
+    }
+  }, []);
 
   // Apply System / Light / Dark theme cleanly to document root
   useEffect(() => {
@@ -145,62 +208,122 @@ export const App: React.FC = () => {
     return () => mq.removeEventListener("change", apply);
   }, [settings.theme, isOverlayWindow]);
 
-  // Bootstrap data from Rust Tauri backend
+  // Bootstrap data from Rust Tauri backend (both main & standalone overlay windows)
   useEffect(() => {
     if (!isTauriRuntime()) return;
     void (async () => {
       try {
-        const [insts, sampled, cfg, devs] = await Promise.all([
-          listInstruments(),
-          listSampledInstruments(),
-          getSettings(),
-          listAudioDevices(),
-        ]);
-        setInstruments(insts);
-        setSampledIds(new Set(sampled));
-        setSettings(cfg);
-        setAudioDevices(devs);
+        if (isOverlayWindow) {
+          const [insts, cfg, active] = await Promise.all([
+            listInstruments(),
+            getSettings(),
+            getActiveAnalysis(),
+          ]);
+          setInstruments(insts);
+          setSettings(cfg);
+          if (active) setActiveAnalysis(active);
+        } else {
+          const [
+            insts,
+            sampled,
+            cfg,
+            devs,
+            projects,
+            drums,
+            spots,
+            active,
+          ] = await Promise.all([
+            listInstruments(),
+            listSampledInstruments(),
+            getSettings(),
+            listAudioDevices(),
+            listSavedProjects(),
+            getDrumProfiles(),
+            getCustomRealmSpots(),
+            getActiveAnalysis(),
+          ]);
+          setInstruments(insts);
+          setSampledIds(new Set(sampled));
+          setSettings(cfg);
+          setAudioDevices(devs);
+          setSavedProjects(projects);
+          setDrumProfiles(drums);
+          setCustomSpots(spots);
+          if (active) setActiveAnalysis(active);
+        }
       } catch (e) {
         showToast(`初始化失败: ${String(e)}`);
       }
     })();
-  }, []);
+  }, [isOverlayWindow, showToast]);
 
-  // Poll playback snapshot smoothly while overlay is active
+  // Subscribe to real-time dual-window Tauri push events
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    const unlisteners: Array<() => void> = [];
+
+    const register = async () => {
+      const uProj = await onProjectUpdated((analysis) => {
+        setActiveAnalysis(analysis);
+        if (isOverlayWindow) {
+          void listInstruments()
+            .then(setInstruments)
+            .catch(() => {});
+        } else {
+          void refreshSavedProjects();
+        }
+      });
+      if (cancelled) {
+        uProj();
+      } else {
+        unlisteners.push(uProj);
+      }
+
+      const uSettings = await onSettingsUpdated((cfg) => {
+        setSettings(cfg);
+      });
+      if (cancelled) {
+        uSettings();
+      } else {
+        unlisteners.push(uSettings);
+      }
+
+      if (!isOverlayWindow) {
+        const uHotkey = await onHotkey((action) => {
+          if (action === "emergency_stop") {
+            showToast("已触发全局急停 (F10)，所有按键已释放");
+            void refreshSnapshot();
+          } else if (action === "toggle_overlay") {
+            setStandaloneOverlayOpen((v) => !v);
+          }
+        });
+        if (cancelled) {
+          uHotkey();
+        } else {
+          unlisteners.push(uHotkey);
+        }
+      }
+    };
+
+    void register();
+
+    return () => {
+      cancelled = true;
+      for (const fn of unlisteners) {
+        fn();
+      }
+    };
+  }, [isOverlayWindow, refreshSavedProjects, refreshSnapshot, showToast]);
+
+  // Poll playback snapshot smoothly
   useEffect(() => {
     if (!isTauriRuntime()) return;
     const id = window.setInterval(() => {
-      void getPlaybackSnapshot()
-        .then(setSnapshot)
-        .catch(() => {});
+      void refreshSnapshot();
     }, 120);
     return () => clearInterval(id);
-  }, []);
-
-  const upsertLibraryAndOpen = (
-    res: ProjectAnalysisResponse,
-    openStudio = true
-  ) => {
-    setActiveAnalysis(res);
-    setEntries((prev) => {
-      const id = `${res.project.meta.title}_${res.project.meta.durationMs}`;
-      const next: LibraryEntry = {
-        id,
-        title: res.project.meta.title,
-        sourceType: res.project.meta.sourceType,
-        durationMs: res.project.meta.durationMs,
-        trackCount: res.project.tracks.length,
-        playMode: res.project.playMode,
-        bestKeyName: res.bestKeyName,
-        analysis: res,
-      };
-      const others = prev.filter((x) => x.id !== id);
-      return [next, ...others];
-    });
-    if (openStudio) {
-      setTab("studio");
-    }
-  };
+  }, [refreshSnapshot]);
 
   const handleLoadDemo = async () => {
     if (!isTauriRuntime()) {
@@ -210,8 +333,12 @@ export const App: React.FC = () => {
     setLoading(true);
     try {
       const res = await loadDemoProject();
-      upsertLibraryAndOpen(res, true);
-      showToast(`已加载演示曲，自动命中 ${res.bestKeyName} 大调与 55s Highlight`);
+      setActiveAnalysis(res);
+      await refreshSavedProjects();
+      setTab("studio");
+      showToast(
+        `已加载演示曲，自动命中 ${res.bestKeyName} 大调与 55s Highlight`
+      );
     } catch (e) {
       showToast(`加载演示曲失败: ${String(e)}`);
     } finally {
@@ -228,8 +355,12 @@ export const App: React.FC = () => {
     try {
       const b64 = await fileToBase64(file);
       const res = await importScoreBase64(file.name, b64);
-      upsertLibraryAndOpen(res, true);
-      showToast(`已导入 ${res.project.meta.title}（${res.project.tracks.length} 轨）`);
+      setActiveAnalysis(res);
+      await refreshSavedProjects();
+      setTab("studio");
+      showToast(
+        `已导入 ${res.project.meta.title}（${res.project.tracks.length} 轨）并存入曲库`
+      );
     } catch (e) {
       showToast(`导入失败: ${String(e)}`);
     } finally {
@@ -237,9 +368,108 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleOpenSavedProject = async (projectId: string) => {
+    setLoading(true);
+    try {
+      const res = await loadSavedProject(projectId);
+      setActiveAnalysis(res);
+      await refreshSavedProjects();
+      setTab("studio");
+    } catch (e) {
+      showToast(`打开工程失败: ${String(e)}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleLaunchSavedProjectOverlay = async (projectId: string) => {
+    setLoading(true);
+    try {
+      const res = await loadSavedProject(projectId);
+      setActiveAnalysis(res);
+      await refreshSavedProjects();
+      handleOpenOverlay();
+    } catch (e) {
+      showToast(`加载工程失败: ${String(e)}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleToggleFavorite = async (projectId: string) => {
+    try {
+      const updated = await toggleProjectFavorite(projectId);
+      setSavedProjects(updated);
+    } catch (e) {
+      showToast(`切换收藏失败: ${String(e)}`);
+    }
+  };
+
+  const handleDeleteProject = async (projectId: string) => {
+    try {
+      const remaining = await deleteSavedProject(projectId);
+      setSavedProjects(remaining);
+      showToast("已从本地曲库删除工程");
+    } catch (e) {
+      showToast(`删除工程失败: ${String(e)}`);
+    }
+  };
+
   const handleUpdateProject = async (next: SkyDuetProject) => {
     const res = await analyzeProject(next);
-    upsertLibraryAndOpen(res, false);
+    setActiveAnalysis(res);
+    await refreshSavedProjects();
+  };
+
+  const handleExportProject = async () => {
+    if (!activeAnalysis) return;
+    try {
+      const json = isTauriRuntime()
+        ? await exportActiveProjectJson()
+        : JSON.stringify(activeAnalysis.project, null, 2);
+      const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const filename = `${sanitizeFilename(activeAnalysis.project.meta.title)}.skyduet`;
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showToast(`已导出工程文件：${filename}`);
+    } catch (e) {
+      showToast(`导出失败: ${String(e)}`);
+    }
+  };
+
+  const handleSaveDrumProfile = async (profile: DrumInstrumentProfile) => {
+    if (isTauriRuntime()) {
+      const updated = await saveDrumProfile(profile);
+      setDrumProfiles(updated);
+      // Re-analyze active project if any track uses this drum so mapping stays synced
+      if (
+        activeAnalysis?.project.tracks.some(
+          (t) => t.mapping.targetInstrumentId === profile.instrumentId
+        )
+      ) {
+        const res = await analyzeProject(activeAnalysis.project);
+        setActiveAnalysis(res);
+      }
+    } else {
+      setDrumProfiles((prev) => ({ ...prev, [profile.instrumentId]: profile }));
+    }
+    showToast("已保存 8 键鼓听感档案与默认 GM 映射");
+  };
+
+  const handleSaveCustomSpots = async (spots: CustomRealmSpot[]) => {
+    if (isTauriRuntime()) {
+      const saved = await saveCustomRealmSpots(spots);
+      setCustomSpots(saved);
+    } else {
+      setCustomSpots(spots);
+    }
+    showToast("已同步保存自定义场景打卡点");
   };
 
   const handleSaveSettings = async (next: AppSettings) => {
@@ -299,7 +529,10 @@ export const App: React.FC = () => {
 
   const handleOpenOverlay = () => {
     if (isTauriRuntime()) {
-      void setOverlayVisibility(true).catch(() => {});
+      setStandaloneOverlayOpen(true);
+      void setOverlayVisibility(true).catch(() => {
+        setStandaloneOverlayOpen(false);
+      });
     }
     setShowPreviewOverlay(true);
   };
@@ -312,6 +545,7 @@ export const App: React.FC = () => {
         settings={settings}
         snapshot={snapshot}
         isStandaloneWindow={true}
+        enableGlobalHotkeys={true}
         onCloseOverlay={() => void setOverlayVisibility(false)}
         onCalibrateKey={handleCalibrateKey}
         onStartTrack={handleStartTrack}
@@ -319,6 +553,7 @@ export const App: React.FC = () => {
           await togglePause();
         }}
         onEmergencyStop={emergencyStop}
+        onRefreshSnapshot={refreshSnapshot}
         onChangeOffset={async (delta) => {
           const next = {
             ...settings,
@@ -353,7 +588,11 @@ export const App: React.FC = () => {
             { id: "studio", label: "编配", Icon: Sliders },
             { id: "atlas", label: "导航", Icon: Compass },
             { id: "settings", label: "设置", Icon: SettingsIcon },
-          ] as Array<{ id: NavTab; label: string; Icon: React.FC<{ className?: string }> }>
+          ] as Array<{
+            id: NavTab;
+            label: string;
+            Icon: React.FC<{ className?: string }>;
+          }>
         ).map(({ id, label, Icon }) => (
           <button
             key={id}
@@ -373,7 +612,7 @@ export const App: React.FC = () => {
           <button
             onClick={handleOpenOverlay}
             className="w-14 py-2 rounded-md flex flex-col items-center gap-1 text-[10px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
-            title="打开游戏内三态悬浮窗预览"
+            title="打开游戏内三态悬浮窗"
           >
             <Layers className="w-4 h-4" />
             <span>悬浮窗</span>
@@ -385,18 +624,14 @@ export const App: React.FC = () => {
       <main className="flex-1 overflow-hidden relative">
         {tab === "library" && (
           <LibraryPage
-            entries={entries}
+            projects={savedProjects}
             loading={loading}
             onImportFile={handleImportFile}
             onLoadDemo={handleLoadDemo}
-            onOpenStudio={(entry) => {
-              setActiveAnalysis(entry.analysis);
-              setTab("studio");
-            }}
-            onLaunchOverlay={(entry) => {
-              setActiveAnalysis(entry.analysis);
-              handleOpenOverlay();
-            }}
+            onOpenStudio={handleOpenSavedProject}
+            onLaunchOverlay={handleLaunchSavedProjectOverlay}
+            onToggleFavorite={handleToggleFavorite}
+            onDeleteProject={handleDeleteProject}
           />
         )}
 
@@ -405,25 +640,33 @@ export const App: React.FC = () => {
             analysis={activeAnalysis}
             instruments={instruments}
             sampledIds={sampledIds}
+            drumProfiles={drumProfiles}
             onUpdateProject={handleUpdateProject}
             onSplitTrack={async (trackId) => {
               if (!activeAnalysis) return;
               const res = await splitTrack(activeAnalysis.project, trackId);
-              upsertLibraryAndOpen(res, false);
+              setActiveAnalysis(res);
+              await refreshSavedProjects();
               showToast("已按主旋律 / 低音 / 和声智能拆轴");
             }}
             onDuplicateTrack={async (trackId) => {
               if (!activeAnalysis) return;
               const res = await duplicateTrack(activeAnalysis.project, trackId);
-              upsertLibraryAndOpen(res, false);
-              showToast("已无损复制轨道，可在右侧检查器改绑任意乐器（含 8 键鼓）");
+              setActiveAnalysis(res);
+              await refreshSavedProjects();
+              showToast(
+                "已无损复制轨道，可在右侧检查器改绑任意乐器（含 8 键鼓）"
+              );
             }}
             onMergeTracks={async (trackIds) => {
               if (!activeAnalysis) return;
               const res = await mergeTracks(activeAnalysis.project, trackIds);
-              upsertLibraryAndOpen(res, false);
+              setActiveAnalysis(res);
+              await refreshSavedProjects();
               showToast("已合并选中轨道");
             }}
+            onExportProject={handleExportProject}
+            onSaveDrumProfile={handleSaveDrumProfile}
             onOpenOverlay={handleOpenOverlay}
           />
         )}
@@ -432,12 +675,17 @@ export const App: React.FC = () => {
           <AtlasPage
             instruments={instruments}
             sampledIds={sampledIds}
+            drumProfiles={drumProfiles}
+            customSpots={customSpots}
+            keys8Labels={settings.keys8}
             onRegisterInstrument={async (profile) => {
               const all = await registerCustomInstrument(profile);
               setInstruments(all);
               showToast(`已新增乐器：${profile.nameZh}`);
             }}
             onAutoSampleInstrument={handleAutoSampleInstrument}
+            onSaveDrumProfile={handleSaveDrumProfile}
+            onSaveCustomSpots={handleSaveCustomSpots}
           />
         )}
 
@@ -450,7 +698,7 @@ export const App: React.FC = () => {
           />
         )}
 
-        {/* Built-in Overlay Preview Drawer (useful on macOS & single-window testing) */}
+        {/* Built-in Overlay Preview Drawer (hotkeys disabled whenever standalone Tauri overlay owns them) */}
         {showPreviewOverlay && (
           <div className="fixed bottom-4 right-4 z-50">
             <OverlayView
@@ -459,8 +707,12 @@ export const App: React.FC = () => {
               settings={settings}
               snapshot={snapshot}
               isStandaloneWindow={false}
+              enableGlobalHotkeys={
+                !isTauriRuntime() && !standaloneOverlayOpen
+              }
               onCloseOverlay={() => {
                 setShowPreviewOverlay(false);
+                setStandaloneOverlayOpen(false);
                 if (isTauriRuntime()) {
                   void setOverlayVisibility(false).catch(() => {});
                 }
@@ -471,6 +723,7 @@ export const App: React.FC = () => {
                 await togglePause();
               }}
               onEmergencyStop={emergencyStop}
+              onRefreshSnapshot={refreshSnapshot}
               onChangeOffset={async (delta) => {
                 const next = {
                   ...settings,

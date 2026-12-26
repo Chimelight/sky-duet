@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronUp,
@@ -19,7 +19,7 @@ import {
   type PlaybackSnapshot,
   type ProjectAnalysisResponse,
 } from "../types";
-import { setOverlayClickThrough } from "../lib/bridge";
+import { onHotkey, setOverlayClickThrough } from "../lib/bridge";
 
 interface OverlayViewProps {
   analysis: ProjectAnalysisResponse | null;
@@ -27,6 +27,7 @@ interface OverlayViewProps {
   settings: AppSettings;
   snapshot: PlaybackSnapshot;
   isStandaloneWindow: boolean;
+  enableGlobalHotkeys: boolean;
   onCloseOverlay: () => void;
   onCalibrateKey: () => Promise<CalibrationResponse>;
   onStartTrack: (params: {
@@ -37,6 +38,7 @@ interface OverlayViewProps {
   onTogglePause: () => Promise<void>;
   onEmergencyStop: () => Promise<void>;
   onChangeOffset: (deltaMs: number) => Promise<void>;
+  onRefreshSnapshot?: () => Promise<void>;
 }
 
 export const OverlayView: React.FC<OverlayViewProps> = ({
@@ -45,12 +47,14 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   settings,
   snapshot,
   isStandaloneWindow,
+  enableGlobalHotkeys,
   onCloseOverlay,
   onCalibrateKey,
   onStartTrack,
   onTogglePause,
   onEmergencyStop,
   onChangeOffset,
+  onRefreshSnapshot,
 }) => {
   const [expanded, setExpanded] = useState(true);
   const [showGuide, setShowGuide] = useState(false);
@@ -59,6 +63,35 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   const [useAudioSync, setUseAudioSync] = useState(true);
   const [speed, setSpeed] = useState(1.0);
   const [calibrating, setCalibrating] = useState(false);
+  const [hotkeyNotice, setHotkeyNotice] = useState<{
+    text: string;
+    tone: "info" | "danger";
+  } | null>(null);
+
+  const noticeTimerRef = useRef<number | null>(null);
+  const lastProjectTitleRef = useRef<string | null>(null);
+
+  const flashNotice = useCallback(
+    (text: string, tone: "info" | "danger" = "info") => {
+      setHotkeyNotice({ text, tone });
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+      noticeTimerRef.current = window.setTimeout(() => {
+        setHotkeyNotice(null);
+        noticeTimerRef.current = null;
+      }, 2800);
+    },
+    []
+  );
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+    };
+  }, []);
 
   const project = analysis?.project ?? null;
   const tracks = project?.tracks ?? [];
@@ -69,11 +102,24 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     ? instMap.get(activeTrack.mapping.targetInstrumentId)
     : null;
 
+  // Keep selected track valid whenever project updates from Main Window
   useEffect(() => {
-    if (!selectedTrackId && tracks[0]) {
+    if (tracks.length === 0) {
+      if (selectedTrackId) setSelectedTrackId("");
+      return;
+    }
+    const stillExists = tracks.some((t) => t.id === selectedTrackId);
+    if (!stillExists) {
       setSelectedTrackId(tracks[0].id);
     }
-  }, [tracks, selectedTrackId]);
+    const titleKey = project
+      ? `${project.meta.title}_${project.meta.durationMs}`
+      : null;
+    if (titleKey !== lastProjectTitleRef.current) {
+      lastProjectTitleRef.current = titleKey;
+      setRecordedIds(new Set());
+    }
+  }, [tracks, selectedTrackId, project]);
 
   useEffect(() => {
     if (!isStandaloneWindow) return;
@@ -88,7 +134,9 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
         ? "bg-blue-400 animate-pulse"
         : snapshot.state === "paused"
           ? "bg-amber-400"
-          : "bg-slate-400";
+          : snapshot.state === "calibrating"
+            ? "bg-cyan-400 animate-pulse"
+            : "bg-slate-400";
 
   const statusLabel =
     snapshot.state === "playing"
@@ -106,12 +154,28 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     activeTrack?.mapping.mode === "melody_to_drum_8key" ||
     activeTrack?.mapping.mode === "pitched_8key";
 
+  const handleCalibrate = async () => {
+    if (calibrating) return;
+    setCalibrating(true);
+    try {
+      const res = await onCalibrateKey();
+      flashNotice(`已校准：${res.keyName} 大调（第 ${res.octave} 八度）`);
+    } catch (err) {
+      flashNotice(`听音校 Key 失败：${String(err)}`, "danger");
+    } finally {
+      setCalibrating(false);
+    }
+  };
+
   const handlePrimaryAction = async () => {
     if (snapshot.state === "playing" || snapshot.state === "paused") {
       await onTogglePause();
       return;
     }
-    if (!activeTrack) return;
+    if (!activeTrack) {
+      flashNotice("尚未加载工程，请先在主窗选择曲目", "danger");
+      return;
+    }
     const isDuetOverdub =
       project?.playMode === "duet" && !activeTrack.isAnchorTrack && useAudioSync;
     await onStartTrack({
@@ -121,9 +185,95 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     });
     if (isDuetOverdub) {
       setExpanded(false);
+      flashNotice(`已进入对拍待命：${activeTrack.name}`);
+    } else {
+      flashNotice(`开始演奏：${activeTrack.name}`);
     }
     setRecordedIds((prev) => new Set(prev).add(activeTrack.id));
   };
+
+  // Ref always holds latest state & handlers so global hotkey callbacks never read stale closures
+  const latestRef = useRef({
+    tracks,
+    activeTrack,
+    handleCalibrate,
+    handlePrimaryAction,
+    onRefreshSnapshot,
+    flashNotice,
+  });
+  latestRef.current = {
+    tracks,
+    activeTrack,
+    handleCalibrate,
+    handlePrimaryAction,
+    onRefreshSnapshot,
+    flashNotice,
+  };
+
+  useEffect(() => {
+    if (!enableGlobalHotkeys) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+
+    void onHotkey((action) => {
+      const cur = latestRef.current;
+      switch (action) {
+        case "calibrate_key":
+          void cur.handleCalibrate();
+          break;
+        case "toggle_overlay":
+          setExpanded((v) => !v);
+          break;
+        case "play_or_arm":
+          void cur.handlePrimaryAction();
+          break;
+        case "emergency_stop":
+          cur.flashNotice("已触发全局急停 (F10)，所有按键已释放", "danger");
+          if (cur.onRefreshSnapshot) {
+            void cur.onRefreshSnapshot();
+          }
+          break;
+        case "prev_track": {
+          if (cur.tracks.length === 0) break;
+          const idx = cur.tracks.findIndex((t) => t.id === cur.activeTrack?.id);
+          const nextIdx =
+            idx <= 0 ? cur.tracks.length - 1 : idx - 1;
+          const nextTrack = cur.tracks[nextIdx];
+          if (nextTrack) {
+            setSelectedTrackId(nextTrack.id);
+            cur.flashNotice(`已切至上一轴：${nextTrack.name}`);
+          }
+          break;
+        }
+        case "next_track": {
+          if (cur.tracks.length === 0) break;
+          const idx = cur.tracks.findIndex((t) => t.id === cur.activeTrack?.id);
+          const nextIdx =
+            idx < 0 || idx >= cur.tracks.length - 1 ? 0 : idx + 1;
+          const nextTrack = cur.tracks[nextIdx];
+          if (nextTrack) {
+            setSelectedTrackId(nextTrack.id);
+            cur.flashNotice(`已切至下一轴：${nextTrack.name}`);
+          }
+          break;
+        }
+        case "toggle_guide":
+          setShowGuide((v) => !v);
+          break;
+      }
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, [enableGlobalHotkeys]);
 
   const bgStyle: React.CSSProperties = {
     backgroundColor: `rgba(15, 20, 32, ${settings.overlayOpacity})`,
@@ -183,6 +333,19 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
         </div>
       </div>
 
+      {/* Hotkey Live Feedback Strip (visible even in Mini Capsule mode) */}
+      {hotkeyNotice && (
+        <div
+          className={`mt-1 px-3 py-1 rounded-md border text-[11px] backdrop-blur-md shadow ${
+            hotkeyNotice.tone === "danger"
+              ? "bg-red-950/85 border-red-400/50 text-red-200"
+              : "bg-slate-900/85 border-blue-400/40 text-blue-200"
+          }`}
+        >
+          {hotkeyNotice.text}
+        </div>
+      )}
+
       {/* State 2: Expanded Console */}
       {expanded && (
         <div
@@ -200,14 +363,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
             </div>
             <button
               disabled={calibrating}
-              onClick={async () => {
-                setCalibrating(true);
-                try {
-                  await onCalibrateKey();
-                } finally {
-                  setCalibrating(false);
-                }
-              }}
+              onClick={() => void handleCalibrate()}
               className="inline-flex items-center gap-1 rounded bg-white/10 hover:bg-white/15 px-2.5 py-1 font-medium cursor-pointer disabled:opacity-50"
             >
               <Mic className="w-3.5 h-3.5 text-blue-400" />
@@ -217,10 +373,15 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 
           {/* Track Picker for Duet Overdubbing */}
           <div className="space-y-1.5">
-            <div className="text-[11px] text-slate-400">
-              {project?.playMode === "duet"
-                ? "选择当前留影录制轴（先录基准第 1 轨，再叠录后续轴）:"
-                : "当前为公共现场完整独奏模式:"}
+            <div className="flex items-center justify-between text-[11px] text-slate-400">
+              <span>
+                {project?.playMode === "duet"
+                  ? "选择当前留影录制轴（先录基准第 1 轨，再叠录后续轴）:"
+                  : "当前为公共现场完整独奏模式:"}
+              </span>
+              <span className="font-mono-num text-[10px] opacity-80">
+                Alt+[ / Alt+] 切轴
+              </span>
             </div>
             <div className="space-y-1 max-h-36 overflow-y-auto">
               {tracks.map((tr) => {
@@ -300,6 +461,11 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                     <Pause className="w-3.5 h-3.5" />
                     暂停 (F9)
                   </>
+                ) : snapshot.state === "paused" ? (
+                  <>
+                    <Play className="w-3.5 h-3.5" />
+                    继续 (F9)
+                  </>
                 ) : project?.playMode === "duet" &&
                   activeTrack &&
                   !activeTrack.isAnchorTrack &&
@@ -317,7 +483,10 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
               </button>
 
               <button
-                onClick={() => void onEmergencyStop()}
+                onClick={() => {
+                  void onEmergencyStop();
+                  flashNotice("已急停并释放全部按键 (F10)", "danger");
+                }}
                 className="inline-flex items-center gap-1 rounded-md bg-red-500/20 hover:bg-red-500/30 border border-red-500/40 text-red-300 px-2.5 py-1.5 font-medium cursor-pointer"
               >
                 <Square className="w-3 h-3" />

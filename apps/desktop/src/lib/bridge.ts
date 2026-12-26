@@ -1,12 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type {
   AppSettings,
   AudioDeviceInfo,
   AutoSampleResult,
   CalibrationResponse,
+  CustomRealmSpot,
+  DrumInstrumentProfile,
+  HotkeyAction,
   InstrumentProfile,
   PlaybackSnapshot,
   ProjectAnalysisResponse,
+  SavedProjectMeta,
   SkyDuetProject,
   TrackMappingReport,
 } from "../types";
@@ -86,6 +91,77 @@ export async function mergeTracks(
   return invoke("merge_tracks_cmd", { project, trackIds });
 }
 
+export async function getActiveAnalysis(): Promise<ProjectAnalysisResponse | null> {
+  return invoke("get_active_analysis");
+}
+
+export async function listSavedProjects(): Promise<SavedProjectMeta[]> {
+  return invoke("list_saved_projects");
+}
+
+export async function loadSavedProject(
+  projectId: string
+): Promise<ProjectAnalysisResponse> {
+  return invoke("load_saved_project", { projectId });
+}
+
+export async function deleteSavedProject(
+  projectId: string
+): Promise<SavedProjectMeta[]> {
+  return invoke("delete_saved_project", { projectId });
+}
+
+export async function toggleProjectFavorite(
+  projectId: string
+): Promise<SavedProjectMeta[]> {
+  return invoke("toggle_project_favorite", { projectId });
+}
+
+export async function exportActiveProjectJson(): Promise<string> {
+  return invoke("export_active_project_json");
+}
+
+export async function getDrumProfiles(): Promise<
+  Record<string, DrumInstrumentProfile>
+> {
+  return invoke("get_drum_profiles");
+}
+
+export async function saveDrumProfile(
+  profile: DrumInstrumentProfile
+): Promise<Record<string, DrumInstrumentProfile>> {
+  return invoke("save_drum_profile", { profile });
+}
+
+export async function getCustomRealmSpots(): Promise<CustomRealmSpot[]> {
+  return invoke("get_custom_realm_spots");
+}
+
+export async function saveCustomRealmSpots(
+  spots: CustomRealmSpot[]
+): Promise<CustomRealmSpot[]> {
+  return invoke("save_custom_realm_spots", { spots });
+}
+
+export async function readRecentLogs(maxLines: number): Promise<string[]> {
+  return invoke("read_recent_logs", { maxLines });
+}
+
+export async function getDataDirPath(): Promise<string> {
+  return invoke("get_data_dir_path");
+}
+
+export async function openDataDir(): Promise<void> {
+  return invoke("open_data_dir");
+}
+
+export async function testKeySequence(
+  grid: "15" | "8",
+  delaySec: number
+): Promise<string> {
+  return invoke("test_key_sequence", { grid, delaySec });
+}
+
 export async function calibrateSceneKey(): Promise<CalibrationResponse> {
   return invoke("calibrate_scene_key");
 }
@@ -139,4 +215,46 @@ export async function getPlatformInfo(): Promise<{
   keyNames: string[];
 }> {
   return invoke("get_platform_info");
+}
+
+export async function onHotkey(
+  handler: (action: HotkeyAction) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    return await listen<HotkeyAction>("skyduet://hotkey", (event) => {
+      handler(event.payload);
+    });
+  } catch {
+    return () => {};
+  }
+}
+
+export async function onProjectUpdated(
+  handler: (analysis: ProjectAnalysisResponse) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    return await listen<ProjectAnalysisResponse>(
+      "skyduet://project-updated",
+      (event) => {
+        handler(event.payload);
+      }
+    );
+  } catch {
+    return () => {};
+  }
+}
+
+export async function onSettingsUpdated(
+  handler: (settings: AppSettings) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    return await listen<AppSettings>("skyduet://settings-updated", (event) => {
+      handler(event.payload);
+    });
+  } catch {
+    return () => {};
+  }
 }
