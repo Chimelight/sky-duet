@@ -16,7 +16,7 @@
 ```text
 sky-duet/
 ├── docs/                  # 调研报告、数据字典、PRD V1.0、UI 规范、架构设计与阶段验证报告
-├── data/instruments.json  # 内置 21 款代表性乐器基线画像（支持运行期新增自定义乐器）
+├── data/instruments.json  # 内置 32 款主流光遇乐器基线画像（支持运行期新增自定义乐器）
 ├── crates/
 │   ├── skyduet-core/      # 零系统依赖纯 Rust 编配、移调、Highlight、DSP 与离线试听核心库
 │   └── skyduet-platform/  # 跨平台调度器、防卡键守卫、自动采音器与 Windows SendInput/WASAPI 驱动
