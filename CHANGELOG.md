@@ -5,6 +5,9 @@ All notable changes to **SkyDuet** are documented here. Release notes for tagged
 ## [Unreleased]
 
 ### Features
+- **i18n**: Added full `zh-CN` / `en-US` localization across the Desktop Studio and In-Game Overlay with system-language detection, compile-time key parity, live cross-window switching, and bilingual repository documentation (`README.md` & `README.en.md`) (Closes #3).
+- **studio**: Added `.skyduet` disk path copy and safe hot-reload from disk (preserving in-memory project state on malformed edits) to pair with local AI arrangement workflows (Closes #2).
+- **feedback**: Added one-click redacted diagnostic report export and GitHub Issue submission (browser prefill flow + optional local Fine-grained PAT direct API submission stored in isolated `github_token.secret`) (Closes #1).
 - **ai-transcriber**: Added offline AI audio-to-multitrack-MIDI Sidecar plugin (`plugins/audio-transcriber/`) powered by Demucs + Basic Pitch (ONNX Runtime, no TensorFlow) + 3-band drum onset detector + Sky note/ghost-note filter, with isolated `uv` Python 3.11 one-click installer (China PyPI mirror & optional CUDA) and live progress events (`crates/skyduet-platform/src/transcriber.rs`).
 - **core**: Implemented pure Rust music arrangement and DSP engine (`crates/skyduet-core`) supporting multi-track MIDI & Sky JSON import, single-track splitting, Public Solo mixdown, 12-key transposition, octave folding, sustain gap protection, 8-key GM drum & `melody_to_drum_8key` mapping, 55s Highlight recommendation, YIN pitch detection, and narrowband Audio-Sync Trigger.
 - **platform**: Implemented cross-platform scheduler, `SafeKeyGuard`, one-click `AutoSampler`, Windows Win32 `SendInput` / WASAPI Loopback drivers, local persistence stores (`ProjectStore`, `DrumProfileStore`, `RealmSpotStore`), rolling diagnostics logger (`AppLogger`), and 32 baseline Sky instruments (`crates/skyduet-platform`, `data/instruments.json`).
