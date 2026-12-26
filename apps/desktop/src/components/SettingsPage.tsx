@@ -1,18 +1,29 @@
 import React, { useEffect, useState } from "react";
 import {
+  AlertTriangle,
+  AudioLines,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  CircleDashed,
+  Download,
   FolderOpen,
   Keyboard,
+  Loader2,
   Mic,
   Play,
   RefreshCw,
   Sliders,
   SunMoon,
   Terminal,
+  X,
 } from "lucide-react";
 import {
   KEY_NAMES,
+  type AiInstallOptions,
+  type AiProgressEvent,
+  type AiTranscribeOptions,
+  type AiTranscriberStatus,
   type AppSettings,
   type AudioDeviceInfo,
   type CalibrationResponse,
@@ -29,6 +40,17 @@ import {
 interface SettingsPageProps {
   settings: AppSettings;
   audioDevices: AudioDeviceInfo[];
+  aiStatus: AiTranscriberStatus | null;
+  aiProgress: AiProgressEvent | null;
+  aiLastError: string | null;
+  aiInstallOptions: AiInstallOptions;
+  aiTranscribeOptions: AiTranscribeOptions;
+  onChangeAiInstallOptions: (next: AiInstallOptions) => void;
+  onChangeAiTranscribeOptions: (next: AiTranscribeOptions) => void;
+  onInstallAi: () => Promise<void>;
+  onCancelAiTask: () => Promise<void>;
+  onRefreshAiStatus: () => Promise<void>;
+  onDismissAiError: () => void;
   onSaveSettings: (next: AppSettings) => Promise<void>;
   onCalibrateKey: () => Promise<CalibrationResponse>;
 }
@@ -99,6 +121,17 @@ const PRESETS_15: Record<string, { label: string; keys: string[] }> = {
 export const SettingsPage: React.FC<SettingsPageProps> = ({
   settings,
   audioDevices,
+  aiStatus,
+  aiProgress,
+  aiLastError,
+  aiInstallOptions,
+  aiTranscribeOptions,
+  onChangeAiInstallOptions,
+  onChangeAiTranscribeOptions,
+  onInstallAi,
+  onCancelAiTask,
+  onRefreshAiStatus,
+  onDismissAiError,
   onSaveSettings,
   onCalibrateKey,
 }) => {
@@ -108,6 +141,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   } | null>(null);
   const [calibrating, setCalibrating] = useState(false);
   const [calibMsg, setCalibMsg] = useState<string | null>(null);
+
+  // AI Transcriber local UI state
+  const [refreshingAi, setRefreshingAi] = useState(false);
+  const [cancellingAi, setCancellingAi] = useState(false);
 
   // Key sequence self-test state
   const [testingGrid, setTestingGrid] = useState<"15" | "8" | null>(null);
@@ -119,6 +156,27 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [logsExpanded, setLogsExpanded] = useState(false);
   const [loadingLogs, setLoadingLogs] = useState(false);
   const [diagMsg, setDiagMsg] = useState<string | null>(null);
+
+  const aiInstalling = Boolean(
+    aiStatus?.installing ||
+      (aiProgress && !aiProgress.done && aiProgress.task === "install")
+  );
+  const aiBusy = Boolean(
+    aiStatus?.busy ||
+      (aiProgress && !aiProgress.done && aiProgress.task === "transcribe")
+  );
+  const aiRunning = aiInstalling || aiBusy;
+  const aiProgressPercent = aiProgress
+    ? Math.max(0, Math.min(100, Math.round(aiProgress.progress || 0)))
+    : 0;
+
+  const aiHealthItems = [
+    { label: "ONNX Runtime", ok: Boolean(aiStatus?.hasOnnx) },
+    { label: "Basic Pitch", ok: Boolean(aiStatus?.hasBasicPitch) },
+    { label: "Demucs", ok: Boolean(aiStatus?.hasDemucs) },
+    { label: "FFmpeg", ok: Boolean(aiStatus?.hasFfmpeg) },
+    { label: "NVIDIA GPU", ok: Boolean(aiStatus?.gpuAvailable) },
+  ];
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -261,6 +319,306 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             </span>
           </div>
         </div>
+      </section>
+
+      {/* Section 2: Offline AI Audio Transcriber Extension */}
+      <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-medium">
+            <AudioLines className="w-4 h-4 text-[var(--accent-primary)]" />
+            离线 AI 音频扒谱扩展（MP3 → 多轨乐谱）
+          </div>
+
+          {aiRunning ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent-primary)]/12 text-[var(--accent-primary)] border border-[var(--accent-primary)]/30 px-2.5 py-0.5 text-xs font-medium">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              {aiInstalling ? "正在安装环境" : "正在执行音频扒谱"}
+            </span>
+          ) : aiStatus?.installed ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 px-2.5 py-0.5 text-xs font-medium">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              已就绪（离线可用）
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/12 text-amber-600 dark:text-amber-400 border border-amber-500/35 px-2.5 py-0.5 text-xs font-medium">
+              <AlertTriangle className="w-3.5 h-3.5" />
+              尚未初始化
+            </span>
+          )}
+        </div>
+
+        {/* Component Health Capsules */}
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {aiHealthItems.map((item) => (
+              <span
+                key={item.label}
+                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 border font-medium ${
+                  item.ok
+                    ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30"
+                    : "bg-[var(--bg-surface)] text-[var(--text-muted)] border-[var(--border-subtle)]"
+                }`}
+              >
+                {item.ok ? (
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                ) : (
+                  <CircleDashed className="w-3.5 h-3.5 opacity-60" />
+                )}
+                <span>{item.label}</span>
+              </span>
+            ))}
+          </div>
+
+          <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[var(--text-muted)] shrink-0">隔离目录:</span>
+              <span className="font-mono-num truncate text-[var(--text-primary)]">
+                {aiStatus?.scriptDir || "（仅 Tauri 桌面运行时可探测）"}
+              </span>
+            </div>
+            {aiStatus?.message && (
+              <div className="text-[11px] text-[var(--text-muted)]">
+                状态说明：{aiStatus.message}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Install Switches & Default Sky Note Filter Parameters */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs pt-2 border-t border-[var(--border-subtle)]">
+          <div className="space-y-2.5">
+            <div className="font-medium text-[var(--text-primary)]">
+              环境安装选项
+            </div>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={aiRunning}
+                checked={aiInstallOptions.useChinaMirror}
+                onChange={(e) =>
+                  onChangeAiInstallOptions({
+                    ...aiInstallOptions,
+                    useChinaMirror: e.target.checked,
+                  })
+                }
+              />
+              <span>使用国内清华镜像源加速（推荐）</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={aiRunning}
+                checked={aiInstallOptions.enableCuda}
+                onChange={(e) =>
+                  onChangeAiInstallOptions({
+                    ...aiInstallOptions,
+                    enableCuda: e.target.checked,
+                  })
+                }
+              />
+              <span>
+                启用 NVIDIA CUDA 显卡加速
+                {aiStatus?.gpuAvailable && (
+                  <span className="ml-1.5 text-emerald-600 dark:text-emerald-400">
+                    （已检测到 GPU）
+                  </span>
+                )}
+              </span>
+            </label>
+            <p className="text-[11px] text-[var(--text-muted)]">
+              扩展以独立 Python 虚拟环境安装至本地数据目录，不会污染系统环境；开启 CUDA 将下载更大的 GPU 推理包。
+            </p>
+          </div>
+
+          <div className="space-y-3">
+            <div className="font-medium text-[var(--text-primary)]">
+              默认光遇碎音过滤参数
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[var(--text-muted)]">
+                  最小音符时长 (minNoteMs)
+                </span>
+                <div className="flex items-center gap-1">
+                  <input
+                    type="number"
+                    min={30}
+                    max={150}
+                    step={5}
+                    value={aiTranscribeOptions.minNoteMs}
+                    onChange={(e) => {
+                      const raw = Number(e.target.value);
+                      const clamped = Math.max(
+                        30,
+                        Math.min(150, Number.isFinite(raw) ? raw : 65)
+                      );
+                      onChangeAiTranscribeOptions({
+                        ...aiTranscribeOptions,
+                        minNoteMs: clamped,
+                      });
+                    }}
+                    className="w-16 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-right font-mono-num"
+                  />
+                  <span className="text-[var(--text-muted)] font-mono-num">ms</span>
+                </div>
+              </div>
+              <input
+                type="range"
+                min={30}
+                max={150}
+                step={5}
+                value={aiTranscribeOptions.minNoteMs}
+                onChange={(e) =>
+                  onChangeAiTranscribeOptions({
+                    ...aiTranscribeOptions,
+                    minNoteMs: Number(e.target.value),
+                  })
+                }
+                className="w-full accent-[var(--accent-primary)]"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[var(--text-muted)]">
+                  最小力度阈值 (minVel)
+                </span>
+                <input
+                  type="number"
+                  min={10}
+                  max={80}
+                  step={1}
+                  value={aiTranscribeOptions.minVel}
+                  onChange={(e) => {
+                    const raw = Number(e.target.value);
+                    const clamped = Math.max(
+                      10,
+                      Math.min(80, Number.isFinite(raw) ? raw : 32)
+                    );
+                    onChangeAiTranscribeOptions({
+                      ...aiTranscribeOptions,
+                      minVel: clamped,
+                    });
+                  }}
+                  className="w-16 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-right font-mono-num"
+                />
+              </div>
+              <input
+                type="range"
+                min={10}
+                max={80}
+                step={1}
+                value={aiTranscribeOptions.minVel}
+                onChange={(e) =>
+                  onChangeAiTranscribeOptions({
+                    ...aiTranscribeOptions,
+                    minVel: Number(e.target.value),
+                  })
+                }
+                className="w-full accent-[var(--accent-primary)]"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Action Buttons */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)] text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              disabled={aiRunning}
+              onClick={() => void onInstallAi()}
+              className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3.5 py-1.5 font-medium hover:opacity-90 transition cursor-pointer disabled:opacity-50"
+            >
+              {aiInstalling ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              {aiStatus?.installed ? "重新安装" : "一键初始化安装"}
+            </button>
+
+            {aiRunning && (
+              <button
+                disabled={cancellingAi}
+                onClick={async () => {
+                  setCancellingAi(true);
+                  try {
+                    await onCancelAiTask();
+                  } finally {
+                    setCancellingAi(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-red-500/40 bg-[var(--bg-surface)] px-3 py-1.5 font-medium text-red-500 hover:bg-red-500/10 transition cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-3.5 h-3.5" />
+                {cancellingAi ? "取消中..." : "取消任务"}
+              </button>
+            )}
+          </div>
+
+          <button
+            disabled={refreshingAi}
+            onClick={async () => {
+              setRefreshingAi(true);
+              try {
+                await onRefreshAiStatus();
+              } finally {
+                setRefreshingAi(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${refreshingAi ? "animate-spin" : ""}`}
+            />
+            刷新检测状态
+          </button>
+        </div>
+
+        {/* Real-time AI Progress Bar */}
+        {aiProgress && !aiProgress.done && (
+          <div className="rounded-md border border-[var(--accent-primary)]/35 bg-[var(--accent-primary)]/5 p-3 space-y-2 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-[var(--text-primary)]">
+                {aiProgress.task === "install"
+                  ? "正在初始化离线 AI 环境..."
+                  : "正在执行离线 AI 分轨转谱..."}
+              </span>
+              <span className="font-mono-num font-semibold text-[var(--accent-primary)]">
+                {aiProgressPercent}%
+              </span>
+            </div>
+            <div className="h-2 w-full rounded-full bg-[var(--bg-muted)] overflow-hidden">
+              <div
+                className="h-full rounded-full bg-[var(--accent-primary)] transition-all duration-300"
+                style={{ width: `${aiProgressPercent}%` }}
+              />
+            </div>
+            <div className="text-[11px] text-[var(--text-muted)]">
+              {aiProgress.message}
+            </div>
+          </div>
+        )}
+
+        {/* Recent AI Error Alert */}
+        {aiLastError && !aiRunning && (
+          <div className="rounded-md border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs flex items-start justify-between gap-2">
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
+              <span className="text-red-600 dark:text-red-400 break-words">
+                最近错误：{aiLastError}
+              </span>
+            </div>
+            <button
+              onClick={onDismissAiError}
+              className="p-0.5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
+              title="关闭错误提示"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
       </section>
 
       {/* Section 2: Steam PC 15-Key & 8-Key Binding Matrix + Self-Test */}

@@ -1,6 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
+  AiInstallOptions,
+  AiProgressEvent,
+  AiTranscribeOptions,
+  AiTranscriberStatus,
   AppSettings,
   AudioDeviceInfo,
   AutoSampleResult,
@@ -252,6 +256,48 @@ export async function onSettingsUpdated(
   if (!isTauriRuntime()) return () => {};
   try {
     return await listen<AppSettings>("skyduet://settings-updated", (event) => {
+      handler(event.payload);
+    });
+  } catch {
+    return () => {};
+  }
+}
+
+export async function getAiTranscriberStatus(): Promise<AiTranscriberStatus> {
+  return invoke("get_ai_transcriber_status");
+}
+
+export async function installAiTranscriber(
+  options: AiInstallOptions
+): Promise<string> {
+  return invoke("install_ai_transcriber", { options });
+}
+
+export async function importAudioBase64(
+  filename: string,
+  contentBase64: string,
+  options: AiTranscribeOptions
+): Promise<string> {
+  return invoke("import_audio_base64", { filename, contentBase64, options });
+}
+
+export async function importAudioPath(
+  filePath: string,
+  options: AiTranscribeOptions
+): Promise<string> {
+  return invoke("import_audio_path", { filePath, options });
+}
+
+export async function cancelAiTask(): Promise<void> {
+  return invoke("cancel_ai_task");
+}
+
+export async function onAiProgress(
+  handler: (event: AiProgressEvent) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    return await listen<AiProgressEvent>("skyduet://ai-progress", (event) => {
       handler(event.payload);
     });
   } catch {

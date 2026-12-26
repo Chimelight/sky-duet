@@ -1,25 +1,69 @@
 import React, { useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
+  AudioLines,
+  CheckCircle2,
+  Cpu,
+  Download,
   FileMusic,
   FolderUp,
+  Loader2,
   Music2,
   Play,
   Search,
+  Settings2,
   Sparkles,
   Star,
   Trash2,
+  X,
+  Zap,
 } from "lucide-react";
-import { formatTimeMs, type SavedProjectMeta } from "../types";
+import {
+  formatTimeMs,
+  type AiProgressEvent,
+  type AiTranscribeOptions,
+  type AiTranscriberStatus,
+  type SavedProjectMeta,
+} from "../types";
 
 interface LibraryPageProps {
   projects: SavedProjectMeta[];
   loading: boolean;
+  aiStatus: AiTranscriberStatus | null;
+  aiProgress: AiProgressEvent | null;
+  aiLastError: string | null;
+  aiInstallPrompt: { filename: string } | null;
+  aiTranscribeOptions: AiTranscribeOptions;
+  onChangeAiTranscribeOptions: (next: AiTranscribeOptions) => void;
+  onInstallAiQuick: () => Promise<void>;
+  onCancelAiTask: () => Promise<void>;
+  onDismissAiPrompt: () => void;
+  onDismissAiError: () => void;
+  onOpenAiSettings: () => void;
   onImportFile: (file: File) => Promise<void>;
   onLoadDemo: () => Promise<void>;
   onOpenStudio: (projectId: string) => Promise<void>;
   onLaunchOverlay: (projectId: string) => Promise<void>;
   onToggleFavorite: (projectId: string) => Promise<void>;
   onDeleteProject: (projectId: string) => Promise<void>;
+}
+
+const STAGE_LABELS: Record<string, string> = {
+  starting: "启动中",
+  checking: "检查环境",
+  downloading: "下载组件",
+  installing: "安装依赖",
+  verifying: "校验组件",
+  decoding: "解码音频",
+  separating: "AI 分轨",
+  transcribing: "AI 扒谱",
+  postprocess: "光遇过滤",
+  importing: "入库分析",
+};
+
+function clampPercent(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.max(0, Math.min(100, Math.round(val)));
 }
 
 function formatUpdatedAt(ms: number): string {
@@ -32,6 +76,17 @@ function formatUpdatedAt(ms: number): string {
 export const LibraryPage: React.FC<LibraryPageProps> = ({
   projects,
   loading,
+  aiStatus,
+  aiProgress,
+  aiLastError,
+  aiInstallPrompt,
+  aiTranscribeOptions,
+  onChangeAiTranscribeOptions,
+  onInstallAiQuick,
+  onCancelAiTask,
+  onDismissAiPrompt,
+  onDismissAiError,
+  onOpenAiSettings,
   onImportFile,
   onLoadDemo,
   onOpenStudio,
@@ -44,7 +99,14 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   const [dragging, setDragging] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [cancellingAi, setCancellingAi] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+
+  const aiRunning = Boolean(aiProgress && !aiProgress.done);
+  const aiProgressPercent = aiProgress ? clampPercent(aiProgress.progress) : 0;
+  const aiStageLabel = aiProgress
+    ? STAGE_LABELS[aiProgress.stage] ?? aiProgress.stage
+    : "";
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -96,7 +158,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
         <div>
           <h1 className="text-xl font-semibold tracking-tight">曲库</h1>
           <p className="text-xs text-[var(--text-muted)] mt-0.5">
-            工程自动持久化至本地曲库；支持多轨 MIDI (.mid)、Sky Studio 琴谱 (.json / .txt) 与 SkyDuet 工程 (.skyduet)
+            支持直接拖入 MP3 / WAV / FLAC / M4A 歌曲（本地离线 AI 自动分轨转乐谱），以及 MIDI / Sky Studio 琴谱与 .skyduet 工程
           </p>
         </div>
 
@@ -116,12 +178,12 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
             className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3.5 py-1.5 text-sm font-medium hover:opacity-90 transition cursor-pointer disabled:opacity-50"
           >
             <FolderUp className="w-4 h-4" />
-            导入曲谱
+            导入音频 / 曲谱
           </button>
           <input
             ref={fileRef}
             type="file"
-            accept=".mid,.midi,.json,.txt,.skyduet"
+            accept=".mp3,.wav,.flac,.m4a,.ogg,.mid,.midi,.json,.txt,.skyduet"
             className="hidden"
             onChange={(e) => {
               const f = e.target.files?.[0];
@@ -131,6 +193,132 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
           />
         </div>
       </div>
+
+      {/* Live AI Progress Card */}
+      {aiRunning && aiProgress && (
+        <div className="rounded-lg border border-[var(--accent-primary)]/40 bg-[var(--accent-primary)]/5 p-4 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Loader2 className="w-4 h-4 text-[var(--accent-primary)] animate-spin shrink-0" />
+              <span className="text-sm font-semibold">
+                {aiProgress.task === "install"
+                  ? "正在初始化离线 AI 环境"
+                  : "正在 AI 分轨转谱"}
+              </span>
+              {aiStageLabel && (
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--accent-primary)]/12 text-[var(--accent-primary)] font-medium">
+                  {aiStageLabel}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-3">
+              <span className="text-sm font-semibold font-mono-num text-[var(--accent-primary)]">
+                {aiProgressPercent}%
+              </span>
+              <button
+                disabled={cancellingAi}
+                onClick={async () => {
+                  setCancellingAi(true);
+                  try {
+                    await onCancelAiTask();
+                  } finally {
+                    setCancellingAi(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-red-500/40 bg-[var(--bg-card)] px-2.5 py-1 text-xs font-medium text-red-500 hover:bg-red-500/10 transition cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-3.5 h-3.5" />
+                {cancellingAi ? "取消中..." : "取消"}
+              </button>
+            </div>
+          </div>
+
+          <div className="h-2 w-full rounded-full bg-[var(--bg-muted)] overflow-hidden">
+            <div
+              className="h-full rounded-full bg-[var(--accent-primary)] transition-all duration-300"
+              style={{ width: `${aiProgressPercent}%` }}
+            />
+          </div>
+
+          <p className="text-xs text-[var(--text-muted)] leading-relaxed">
+            {aiProgress.message}
+          </p>
+        </div>
+      )}
+
+      {/* Friendly Inline Prompt when dropping audio before AI setup */}
+      {aiInstallPrompt && !aiRunning && (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+            <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+            <div className="text-xs space-y-1 min-w-0">
+              <div className="font-semibold text-[var(--text-primary)]">
+                需要先启用本地离线 AI 扒谱模型，才能解析音频「{aiInstallPrompt.filename}」
+              </div>
+              <p className="text-[var(--text-muted)]">
+                仅需初始化一次独立隔离环境（默认启用国内清华镜像源加速），完成后全程本地离线分轨转多轨乐谱，不上传任何音频。
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              onClick={() => void onInstallAiQuick()}
+              className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3 py-1.5 text-xs font-medium hover:opacity-90 transition cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              一键开始安装
+            </button>
+            <button
+              onClick={onOpenAiSettings}
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1.5 text-xs font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer"
+            >
+              <Settings2 className="w-3.5 h-3.5" />
+              调整安装选项
+            </button>
+            <button
+              onClick={onDismissAiPrompt}
+              className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
+              title="关闭提示"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Recent AI Task Error Banner */}
+      {aiLastError && !aiRunning && (
+        <div className="rounded-lg border border-red-500/35 bg-red-500/10 px-4 py-3 flex items-start justify-between gap-3 text-xs">
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
+            <div className="space-y-0.5 min-w-0">
+              <div className="font-medium text-red-600 dark:text-red-400">
+                离线 AI 任务提示
+              </div>
+              <div className="text-[var(--text-primary)]/90 break-words">
+                {aiLastError}
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              onClick={onOpenAiSettings}
+              className="rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2 py-1 text-[11px] font-medium hover:bg-[var(--bg-muted)] cursor-pointer"
+            >
+              查看 AI 设置
+            </button>
+            <button
+              onClick={onDismissAiError}
+              className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+              title="关闭"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Search & Mode Filter */}
       <div className="flex flex-wrap items-center gap-3">
@@ -171,21 +359,136 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
         </div>
       </div>
 
-      {/* Drag & Drop Banner */}
-      <div
-        className={`rounded-lg border-2 border-dashed p-5 text-center transition ${
-          dragging
-            ? "border-[var(--accent-primary)] bg-[var(--accent-primary)]/10"
-            : "border-[var(--border-subtle)] bg-[var(--bg-card)]/60"
-        }`}
-      >
-        <FileMusic className="w-6 h-6 mx-auto text-[var(--text-muted)] mb-1.5" />
-        <p className="text-sm font-medium">
-          拖拽 .mid / .json / .txt / .skyduet 文件到此处即可自动分轴解析并入库
-        </p>
-        <p className="text-xs text-[var(--text-muted)] mt-1">
-          自动执行 12 调最优定调、15 键与 8 键鼓轨分离，以及 55 秒留影 Highlight 推荐
-        </p>
+      {/* Drag & Drop Banner + AI Audio Control Strip */}
+      <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)]/70 overflow-hidden">
+        <div
+          onClick={() => fileRef.current?.click()}
+          className={`p-5 text-center transition cursor-pointer border-b border-[var(--border-subtle)] ${
+            dragging
+              ? "bg-[var(--accent-primary)]/12 ring-2 ring-inset ring-[var(--accent-primary)]"
+              : "hover:bg-[var(--bg-muted)]/40"
+          }`}
+        >
+          <div className="flex items-center justify-center gap-2 text-[var(--accent-primary)] mb-1.5">
+            <AudioLines className="w-5 h-5" />
+            <FileMusic className="w-5 h-5 text-[var(--text-muted)]" />
+          </div>
+          <p className="text-sm font-medium">
+            直接拖入 MP3 / WAV / FLAC / M4A 歌曲（本地离线 AI 自动分轨转乐谱），或 MIDI / Sky 琴谱
+          </p>
+          <p className="text-xs text-[var(--text-muted)] mt-1">
+            支持 .mp3 / .wav / .flac / .m4a / .ogg 与 .mid / .json / .txt / .skyduet · 自动完成最优定调、多轨编配与 55 秒 Highlight 推荐
+          </p>
+        </div>
+
+        {/* AI Audio Transcription Control Strip */}
+        <div className="px-4 py-2.5 bg-[var(--bg-surface)]/70 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[var(--text-muted)] font-medium">
+              AI 音频扒谱模式:
+            </span>
+            <div className="inline-flex rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] p-0.5">
+              <button
+                type="button"
+                disabled={aiRunning}
+                onClick={() =>
+                  onChangeAiTranscribeOptions({
+                    ...aiTranscribeOptions,
+                    mode: "multitrack",
+                  })
+                }
+                className={`px-2.5 py-1 rounded transition cursor-pointer disabled:opacity-60 ${
+                  aiTranscribeOptions.mode === "multitrack"
+                    ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] font-medium"
+                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                多轨分轴（人声+鼓+贝斯+伴奏，推荐）
+              </button>
+              <button
+                type="button"
+                disabled={aiRunning}
+                onClick={() =>
+                  onChangeAiTranscribeOptions({
+                    ...aiTranscribeOptions,
+                    mode: "fast",
+                  })
+                }
+                className={`px-2.5 py-1 rounded transition cursor-pointer disabled:opacity-60 ${
+                  aiTranscribeOptions.mode === "fast"
+                    ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] font-medium"
+                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                极速单轨
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {aiStatus?.installed ? (
+              <>
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 px-2.5 py-1 font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  离线 AI 已就绪
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-medium border ${
+                    aiStatus.gpuAvailable
+                      ? "bg-[var(--accent-primary)]/10 text-[var(--accent-primary)] border-[var(--accent-primary)]/30"
+                      : "bg-[var(--bg-muted)] text-[var(--text-muted)] border-[var(--border-subtle)]"
+                  }`}
+                >
+                  {aiStatus.gpuAvailable ? (
+                    <>
+                      <Zap className="w-3 h-3" />
+                      GPU 加速
+                    </>
+                  ) : (
+                    <>
+                      <Cpu className="w-3 h-3" />
+                      CPU 模式
+                    </>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={onOpenAiSettings}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2 py-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-muted)] transition cursor-pointer"
+                  title="管理离线 AI 参数与组件"
+                >
+                  <Settings2 className="w-3 h-3" />
+                  参数
+                </button>
+              </>
+            ) : (
+              <>
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/12 text-amber-600 dark:text-amber-400 border border-amber-500/35 px-2.5 py-1 font-medium">
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  {aiRunning ? "离线 AI 安装中" : "离线 AI 未安装"}
+                </span>
+                <button
+                  type="button"
+                  disabled={aiRunning}
+                  onClick={() => void onInstallAiQuick()}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-2.5 py-1 font-medium hover:opacity-90 transition cursor-pointer disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  一键启用本地 AI 模型
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenAiSettings}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2 py-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-muted)] transition cursor-pointer"
+                  title="前往设置页调整镜像源或 CUDA 加速选项"
+                >
+                  <Settings2 className="w-3 h-3" />
+                  安装选项
+                </button>
+              </>
+            )}
+          </div>
+        </div>
       </div>
 
       {/* Cards Grid */}

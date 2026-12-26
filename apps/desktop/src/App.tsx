@@ -6,30 +6,39 @@ import {
   Settings as SettingsIcon,
   Sliders,
 } from "lucide-react";
-import type {
-  AppSettings,
-  AudioDeviceInfo,
-  CustomRealmSpot,
-  DrumInstrumentProfile,
-  InstrumentProfile,
-  PlaybackSnapshot,
-  ProjectAnalysisResponse,
-  SavedProjectMeta,
-  SkyDuetProject,
+import {
+  isSupportedAudioFile,
+  type AiInstallOptions,
+  type AiProgressEvent,
+  type AiTranscribeOptions,
+  type AiTranscriberStatus,
+  type AppSettings,
+  type AudioDeviceInfo,
+  type CustomRealmSpot,
+  type DrumInstrumentProfile,
+  type InstrumentProfile,
+  type PlaybackSnapshot,
+  type ProjectAnalysisResponse,
+  type SavedProjectMeta,
+  type SkyDuetProject,
 } from "./types";
 import {
   analyzeProject,
   calibrateSceneKey,
+  cancelAiTask,
   deleteSavedProject,
   duplicateTrack,
   emergencyStop,
   exportActiveProjectJson,
   getActiveAnalysis,
+  getAiTranscriberStatus,
   getCustomRealmSpots,
   getDrumProfiles,
   getPlaybackSnapshot,
   getSettings,
+  importAudioBase64,
   importScoreBase64,
+  installAiTranscriber,
   isTauriRuntime,
   listAudioDevices,
   listInstruments,
@@ -38,6 +47,7 @@ import {
   loadDemoProject,
   loadSavedProject,
   mergeTracks,
+  onAiProgress,
   onHotkey,
   onProjectUpdated,
   onSettingsUpdated,
@@ -161,12 +171,39 @@ export const App: React.FC = () => {
   const [standaloneOverlayOpen, setStandaloneOverlayOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [aiStatus, setAiStatus] = useState<AiTranscriberStatus | null>(null);
+  const [aiProgress, setAiProgress] = useState<AiProgressEvent | null>(null);
+  const [aiLastError, setAiLastError] = useState<string | null>(null);
+  const [aiInstallPrompt, setAiInstallPrompt] = useState<{
+    filename: string;
+  } | null>(null);
+  const [aiTranscribeOptions, setAiTranscribeOptions] =
+    useState<AiTranscribeOptions>({
+      mode: "multitrack",
+      minNoteMs: 65,
+      minVel: 32,
+    });
+  const [aiInstallOptions, setAiInstallOptions] = useState<AiInstallOptions>({
+    useChinaMirror: true,
+    enableCuda: false,
+  });
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     window.setTimeout(() => {
       setToast((prev) => (prev === msg ? null : prev));
     }, 3500);
+  }, []);
+
+  const refreshAiStatus = useCallback(async () => {
+    if (!isTauriRuntime()) return null;
+    try {
+      const status = await getAiTranscriberStatus();
+      setAiStatus(status);
+      return status;
+    } catch {
+      return null;
+    }
   }, []);
 
   const refreshSavedProjects = useCallback(async () => {
@@ -250,12 +287,13 @@ export const App: React.FC = () => {
           setDrumProfiles(drums);
           setCustomSpots(spots);
           if (active) setActiveAnalysis(active);
+          void refreshAiStatus();
         }
       } catch (e) {
         showToast(`初始化失败: ${String(e)}`);
       }
     })();
-  }, [isOverlayWindow, showToast]);
+  }, [isOverlayWindow, refreshAiStatus, showToast]);
 
   // Subscribe to real-time dual-window Tauri push events
   useEffect(() => {
@@ -303,6 +341,54 @@ export const App: React.FC = () => {
         } else {
           unlisteners.push(uHotkey);
         }
+
+        const uAiProgress = await onAiProgress((ev) => {
+          setAiProgress(ev);
+          if (!ev.done) {
+            setAiLastError(null);
+            return;
+          }
+
+          if (ev.task === "install") {
+            void refreshAiStatus();
+            if (ev.error) {
+              setAiLastError(ev.error);
+              showToast(`离线 AI 安装未完成: ${ev.error}`);
+            } else {
+              setAiLastError(null);
+              setAiInstallPrompt(null);
+              showToast(
+                ev.message || "离线 AI 音频扒谱环境安装完成，现在可直接拖入 MP3"
+              );
+            }
+          } else if (ev.task === "transcribe") {
+            void refreshAiStatus();
+            if (ev.error) {
+              setAiLastError(ev.error);
+              showToast(`AI 音频扒谱未完成: ${ev.error}`);
+            } else {
+              setAiLastError(null);
+              void (async () => {
+                await refreshSavedProjects();
+                try {
+                  const latest = await getActiveAnalysis();
+                  if (latest) setActiveAnalysis(latest);
+                } catch {
+                  // skyduet://project-updated also keeps activeAnalysis synced
+                }
+                setTab("studio");
+              })();
+              showToast(
+                ev.message || "AI 音频转谱完成，已自动打开多轨编配台"
+              );
+            }
+          }
+        });
+        if (cancelled) {
+          uAiProgress();
+        } else {
+          unlisteners.push(uAiProgress);
+        }
       }
     };
 
@@ -314,7 +400,13 @@ export const App: React.FC = () => {
         fn();
       }
     };
-  }, [isOverlayWindow, refreshSavedProjects, refreshSnapshot, showToast]);
+  }, [
+    isOverlayWindow,
+    refreshAiStatus,
+    refreshSavedProjects,
+    refreshSnapshot,
+    showToast,
+  ]);
 
   // Poll playback snapshot smoothly
   useEffect(() => {
@@ -346,11 +438,98 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleImportFile = async (file: File) => {
+  const handleInstallAi = async (optionsOverride?: AiInstallOptions) => {
     if (!isTauriRuntime()) {
-      showToast("请在 Tauri 桌面客户端中导入曲谱");
+      showToast("请在 Tauri 桌面客户端中初始化离线 AI 扩展");
       return;
     }
+    const opts = optionsOverride ?? aiInstallOptions;
+    setAiLastError(null);
+    setAiInstallPrompt(null);
+    setAiProgress({
+      task: "install",
+      stage: "starting",
+      progress: 0,
+      message: "正在启动离线 AI 扒谱环境后台安装...",
+      done: false,
+      error: null,
+    });
+    try {
+      const msg = await installAiTranscriber(opts);
+      showToast(msg);
+      void refreshAiStatus();
+    } catch (e) {
+      const errText = String(e);
+      setAiProgress(null);
+      setAiLastError(errText);
+      showToast(`启动安装失败: ${errText}`);
+      void refreshAiStatus();
+    }
+  };
+
+  const handleCancelAiTask = async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      await cancelAiTask();
+      showToast("已请求取消当前 AI 任务，正在安全停止...");
+    } catch (e) {
+      showToast(`取消任务失败: ${String(e)}`);
+    }
+  };
+
+  const handleImportFile = async (file: File) => {
+    if (!isTauriRuntime()) {
+      showToast("请在 Tauri 桌面客户端中导入音频或曲谱");
+      return;
+    }
+
+    if (isSupportedAudioFile(file.name)) {
+      if ((aiProgress && !aiProgress.done) || aiStatus?.installing || aiStatus?.busy) {
+        showToast("当前已有离线 AI 任务进行中，请等待完成或先取消");
+        return;
+      }
+
+      const currentStatus = aiStatus?.installed
+        ? aiStatus
+        : await refreshAiStatus();
+
+      if (!currentStatus?.installed) {
+        setAiInstallPrompt({ filename: file.name });
+        showToast("尚未初始化本地离线 AI 模型，请点击上方按钮一键启用");
+        return;
+      }
+
+      setAiInstallPrompt(null);
+      setAiLastError(null);
+      setLoading(true);
+      try {
+        const b64 = await fileToBase64(file);
+        setAiProgress({
+          task: "transcribe",
+          stage: "decoding",
+          progress: 2,
+          message: `正在提交音频至本地离线 AI 引擎：${file.name}`,
+          done: false,
+          error: null,
+        });
+        const msg = await importAudioBase64(
+          file.name,
+          b64,
+          aiTranscribeOptions
+        );
+        showToast(msg);
+        void refreshAiStatus();
+      } catch (e) {
+        const errText = String(e);
+        setAiProgress(null);
+        setAiLastError(errText);
+        showToast(`音频转谱启动失败: ${errText}`);
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+
     setLoading(true);
     try {
       const b64 = await fileToBase64(file);
@@ -626,6 +805,19 @@ export const App: React.FC = () => {
           <LibraryPage
             projects={savedProjects}
             loading={loading}
+            aiStatus={aiStatus}
+            aiProgress={aiProgress}
+            aiLastError={aiLastError}
+            aiInstallPrompt={aiInstallPrompt}
+            aiTranscribeOptions={aiTranscribeOptions}
+            onChangeAiTranscribeOptions={setAiTranscribeOptions}
+            onInstallAiQuick={() =>
+              handleInstallAi({ useChinaMirror: true, enableCuda: false })
+            }
+            onCancelAiTask={handleCancelAiTask}
+            onDismissAiPrompt={() => setAiInstallPrompt(null)}
+            onDismissAiError={() => setAiLastError(null)}
+            onOpenAiSettings={() => setTab("settings")}
             onImportFile={handleImportFile}
             onLoadDemo={handleLoadDemo}
             onOpenStudio={handleOpenSavedProject}
@@ -693,6 +885,26 @@ export const App: React.FC = () => {
           <SettingsPage
             settings={settings}
             audioDevices={audioDevices}
+            aiStatus={aiStatus}
+            aiProgress={aiProgress}
+            aiLastError={aiLastError}
+            aiInstallOptions={aiInstallOptions}
+            aiTranscribeOptions={aiTranscribeOptions}
+            onChangeAiInstallOptions={setAiInstallOptions}
+            onChangeAiTranscribeOptions={setAiTranscribeOptions}
+            onInstallAi={() => handleInstallAi()}
+            onCancelAiTask={handleCancelAiTask}
+            onRefreshAiStatus={async () => {
+              const status = await refreshAiStatus();
+              if (status) {
+                showToast(
+                  status.installed
+                    ? "离线 AI 环境检测正常，已就绪"
+                    : `已刷新状态：${status.message}`
+                );
+              }
+            }}
+            onDismissAiError={() => setAiLastError(null)}
             onSaveSettings={handleSaveSettings}
             onCalibrateKey={handleCalibrateKey}
           />
