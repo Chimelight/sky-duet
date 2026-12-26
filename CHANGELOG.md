@@ -5,6 +5,12 @@ All notable changes to **SkyDuet** are documented here. Release notes for tagged
 ## [Unreleased]
 
 ### Features
+- **audition**: Upgraded Studio local audition to a real-time multi-track Web Audio engine (`AuditionEngine`) with seekable timeline, continuous speed slider (`0.50x–2.00x`) + 7 quick presets, instant live mute/solo/speed switching, and clean voice fade-out on seek (Closes #20).
+- **ui**: Separated Normal User Mode (default) and Developer Mode (`developerMode`), organizing raw logs, GitHub PAT config, `.skyduet` disk path/reload, and one-click redacted diagnostic summary copy into the Developer Toolbox while keeping normal feedback redacted (Closes #22).
+- **overlay/hotkeys**: Redesigned the in-game overlay as a compact mini music-player capsule (fixing `html.overlay-mode` transparency and removing collapse click-through deadlock), added an explicit click-through lock + main-window recovery action, and added a Windows dual-channel global hotkey fallback with registration status badges (Closes #14, Closes #15).
+- **platform**: Added automatic `Sky.exe` foreground focus switching with UIPI permission diagnostics, corrected Steam 8-key default mapping to `Y U I O / P H J K`, simplified 15-key presets to Steam Default / Custom with key-test completion feedback, upgraded WASAPI Loopback to native MixFormat with multi-window noise-tolerant pitch calibration, preserved native 44.1/48kHz fidelity in Auto-Sampler with live progress, and calibrated sustain flags across all 37 instruments (Closes #16, Closes #17, Closes #18, Closes #19).
+- **ai-transcriber**: Forced UTF-8 across the Python sidecar and subprocess pipes to eliminate Windows GBK (`cp936`) crashes, and added `probe_cache.json` + `--self-check --fast` for instant startup readiness display (Closes #13).
+- **ui**: Replaced default OS scrollbars with thin Light/Dark themed scrollbars (Closes #21).
 - **updater**: Switched Windows in-app installer updates to silent in-place overwrite with automatic relaunch after `SHA256SUMS.txt` verification and updated bilingual update integrity notes (Closes #9).
 - **ui**: Replaced raw release notes text in Settings with a pure-React Markdown renderer (`ReleaseNotesView`) supporting headings, lists, bold, inline code, repository-scoped clickable links, and Light/Dark theme parity (Closes #10).
 - **ai-transcriber**: Persisted the offline AI runtime in a dedicated directory outside the application install path so in-place updates and client reinstalls retain downloaded models and dependencies without re-downloading (Closes #11).
@@ -21,6 +27,7 @@ All notable changes to **SkyDuet** are documented here. Release notes for tagged
 - **desktop**: Implemented Tauri 2 + React + TypeScript + Tailwind CSS Studio (persistent Library with favorites & export, Studio with mini piano-roll strips, Atlas with 8-key drum tagging wizard & saved realm spots, Settings with 3-second key-sequence self-test & log viewer) and 3-state transparent click-through Overlay synchronized via global shortcuts (`F7`–`F10`, `Alt+[/]`, `Alt+V`) and live Tauri events (`apps/desktop`).
 
 ### Documentation & CI
+- **test/ci**: Built a 4-layer automated test pyramid (Rust DSP/platform regression, cross-platform Ubuntu + Windows Python UTF-8 tests, Vitest frontend unit tests, and Playwright Chromium UI E2E tests) wired into `.github/workflows/ci.yml` (Closes #23).
 - **docs**: Added English `CONTRIBUTING.en.md` with bilingual navigation links across root docs (Closes #7).
 - **docs**: Completed Phase 1–4 documentation suite (research report, instrument & realm key dictionary, PRD V1.0, UI spec, architecture ADR, PoC report, and Windows integration guide).
 - **ci**: Added dual-OS CI (`windows-latest` + `macos-latest`) and tag-driven Windows Release workflow (NSIS installer + portable zip + SHA256SUMS).

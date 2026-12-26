@@ -42,9 +42,25 @@ jobs:
         working-directory: apps/desktop
         run: pnpm build
 
+      - name: Run frontend unit tests (Vitest)
+        working-directory: apps/desktop
+        run: pnpm test
+
+      - name: Install Playwright Chromium browser
+        working-directory: apps/desktop
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Run UI E2E tests (Playwright)
+        working-directory: apps/desktop
+        run: pnpm test:e2e
+
   python-plugin-test:
-    name: AI Audio Plugin Unit Tests
-    runs-on: ubuntu-latest
+    name: AI Audio Plugin Unit Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -55,7 +71,7 @@ jobs:
           python-version: "3.11"
 
       - name: Run Python plugin unit tests
-        run: python3 -m unittest discover -s plugins/audio-transcriber/tests -v
+        run: python -m unittest discover -s plugins/audio-transcriber/tests -v
 
   rust-check:
     name: Rust Check & Test (${{ matrix.os }})
