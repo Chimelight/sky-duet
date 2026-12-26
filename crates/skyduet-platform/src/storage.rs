@@ -1,0 +1,676 @@
+use crate::driver::PlatformError;
+use serde::{Deserialize, Serialize};
+use skyduet_core::instruments::default_gm_drum_map;
+use skyduet_core::model::{PlayMode, SkyDuetProject};
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
+static PROJECT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Converts a Unix epoch timestamp (milliseconds) to a UTC string `YYYY-MM-DD HH:MM:SS.mmm`
+/// without external date/time crate dependencies.
+fn format_utc_timestamp(epoch_ms: u64) -> String {
+    let total_secs = (epoch_ms / 1000) as i64;
+    let millis = epoch_ms % 1000;
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (Gregorian calendar)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = y + if month <= 2 { 1 } else { 0 };
+
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}Z",
+        year, month, day, hour, minute, second, millis
+    )
+}
+
+fn sanitize_id(raw: &str) -> Result<String, PlatformError> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if cleaned.is_empty() {
+        return Err(PlatformError::Storage(
+            "project_id contains no valid filename characters".to_string(),
+        ));
+    }
+    Ok(cleaned)
+}
+
+/// Thread-safe structured file logger with automatic 2 MiB log rotation.
+pub struct AppLogger {
+    log_dir: PathBuf,
+    max_bytes: u64,
+    lock: Mutex<()>,
+}
+
+impl AppLogger {
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self::with_max_bytes(data_dir, MAX_LOG_BYTES)
+    }
+
+    pub fn with_max_bytes(data_dir: impl Into<PathBuf>, max_bytes: u64) -> Self {
+        let log_dir = data_dir.into().join("logs");
+        let _ = fs::create_dir_all(&log_dir);
+        Self {
+            log_dir,
+            max_bytes: max_bytes.max(1024),
+            lock: Mutex::new(()),
+        }
+    }
+
+    pub fn log_path(&self) -> PathBuf {
+        self.log_dir.join("skyduet.log")
+    }
+
+    pub fn old_log_path(&self) -> PathBuf {
+        self.log_dir.join("skyduet.log.old")
+    }
+
+    pub fn log(&self, level: &str, message: &str) {
+        let Ok(_guard) = self.lock.lock() else {
+            return;
+        };
+        let _ = fs::create_dir_all(&self.log_dir);
+        let path = self.log_path();
+
+        if let Ok(meta) = fs::metadata(&path) {
+            if meta.len() >= self.max_bytes {
+                let old_path = self.old_log_path();
+                if old_path.exists() {
+                    let _ = fs::remove_file(&old_path);
+                }
+                let _ = fs::rename(&path, &old_path);
+            }
+        }
+
+        let ts = format_utc_timestamp(now_epoch_ms());
+        let sanitized_msg = message.replace(['\r', '\n'], " ");
+        let line = format!("[{}] [{}] {}\n", ts, level.to_uppercase(), sanitized_msg);
+
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+
+    pub fn info(&self, message: &str) {
+        self.log("INFO", message);
+    }
+
+    pub fn warn(&self, message: &str) {
+        self.log("WARN", message);
+    }
+
+    pub fn error(&self, message: &str) {
+        self.log("ERROR", message);
+    }
+
+    pub fn read_recent_lines(&self, max_lines: usize) -> Vec<String> {
+        if max_lines == 0 {
+            return Vec::new();
+        }
+        let Ok(_guard) = self.lock.lock() else {
+            return Vec::new();
+        };
+        let path = self.log_path();
+        let Ok(content) = fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        let lines: Vec<String> = content.lines().map(String::from).collect();
+        if lines.len() <= max_lines {
+            lines
+        } else {
+            lines[lines.len() - max_lines..].to_vec()
+        }
+    }
+}
+
+/// Summary metadata for a locally persisted `.skyduet` project.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedProjectMeta {
+    pub id: String,
+    pub title: String,
+    pub source_type: String,
+    pub duration_ms: u64,
+    pub track_count: usize,
+    pub play_mode: PlayMode,
+    pub best_key_name: String,
+    pub favorite: bool,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectIndexFile {
+    projects: Vec<SavedProjectMeta>,
+}
+
+/// Thread-safe local library store persisting `.skyduet` projects and index metadata.
+pub struct ProjectStore {
+    projects_dir: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl ProjectStore {
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        let projects_dir = data_dir.into().join("projects");
+        let _ = fs::create_dir_all(&projects_dir);
+        Self {
+            projects_dir,
+            lock: Mutex::new(()),
+        }
+    }
+
+    fn index_path(&self) -> PathBuf {
+        self.projects_dir.join("index.json")
+    }
+
+    fn project_file_path(&self, safe_id: &str) -> PathBuf {
+        self.projects_dir.join(format!("{}.skyduet", safe_id))
+    }
+
+    fn read_index_unlocked(&self) -> ProjectIndexFile {
+        fs::read_to_string(self.index_path())
+            .ok()
+            .and_then(|raw| serde_json::from_str::<ProjectIndexFile>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn write_index_unlocked(&self, index: &ProjectIndexFile) -> Result<(), PlatformError> {
+        fs::create_dir_all(&self.projects_dir)?;
+        let json = serde_json::to_string_pretty(index)?;
+        fs::write(self.index_path(), json)?;
+        Ok(())
+    }
+
+    fn sort_metas(list: &mut [SavedProjectMeta]) {
+        list.sort_by(|a, b| {
+            b.favorite
+                .cmp(&a.favorite)
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    pub fn save_project(
+        &self,
+        project_id: Option<&str>,
+        project: &SkyDuetProject,
+        best_key_name: &str,
+    ) -> Result<SavedProjectMeta, PlatformError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|e| PlatformError::Storage(e.to_string()))?;
+        fs::create_dir_all(&self.projects_dir)?;
+
+        let safe_id = match project_id {
+            Some(id) if !id.trim().is_empty() => sanitize_id(id)?,
+            _ => {
+                let seq = PROJECT_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+                format!("proj_{}_{}", now_epoch_ms(), seq)
+            }
+        };
+
+        let proj_json = serde_json::to_string_pretty(project)?;
+        fs::write(self.project_file_path(&safe_id), proj_json)?;
+
+        let mut index = self.read_index_unlocked();
+        let existing_favorite = index
+            .projects
+            .iter()
+            .find(|m| m.id == safe_id)
+            .map(|m| m.favorite)
+            .unwrap_or(false);
+
+        let meta = SavedProjectMeta {
+            id: safe_id.clone(),
+            title: project.meta.title.clone(),
+            source_type: project.meta.source_type.clone(),
+            duration_ms: project.meta.duration_ms,
+            track_count: project.tracks.len(),
+            play_mode: project.play_mode,
+            best_key_name: best_key_name.to_string(),
+            favorite: existing_favorite,
+            updated_at_ms: now_epoch_ms(),
+        };
+
+        if let Some(slot) = index.projects.iter_mut().find(|m| m.id == safe_id) {
+            *slot = meta.clone();
+        } else {
+            index.projects.push(meta.clone());
+        }
+
+        Self::sort_metas(&mut index.projects);
+        self.write_index_unlocked(&index)?;
+        Ok(meta)
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<SavedProjectMeta>, PlatformError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|e| PlatformError::Storage(e.to_string()))?;
+        let mut index = self.read_index_unlocked();
+        index
+            .projects
+            .retain(|m| self.project_file_path(&m.id).exists());
+        Self::sort_metas(&mut index.projects);
+        Ok(index.projects)
+    }
+
+    pub fn load_project(&self, project_id: &str) -> Result<SkyDuetProject, PlatformError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|e| PlatformError::Storage(e.to_string()))?;
+        let safe_id = sanitize_id(project_id)?;
+        let path = self.project_file_path(&safe_id);
+        let raw = fs::read_to_string(&path).map_err(|e| {
+            PlatformError::Storage(format!("failed to read project '{}': {}", safe_id, e))
+        })?;
+        let project = serde_json::from_str::<SkyDuetProject>(&raw)?;
+        Ok(project)
+    }
+
+    pub fn delete_project(&self, project_id: &str) -> Result<Vec<SavedProjectMeta>, PlatformError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|e| PlatformError::Storage(e.to_string()))?;
+        let safe_id = sanitize_id(project_id)?;
+        let path = self.project_file_path(&safe_id);
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        let mut index = self.read_index_unlocked();
+        index.projects.retain(|m| m.id != safe_id);
+        Self::sort_metas(&mut index.projects);
+        self.write_index_unlocked(&index)?;
+        Ok(index.projects)
+    }
+
+    pub fn toggle_favorite(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<SavedProjectMeta>, PlatformError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|e| PlatformError::Storage(e.to_string()))?;
+        let safe_id = sanitize_id(project_id)?;
+        let mut index = self.read_index_unlocked();
+        let entry = index
+            .projects
+            .iter_mut()
+            .find(|m| m.id == safe_id)
+            .ok_or_else(|| PlatformError::Storage(format!("project '{}' not found", safe_id)))?;
+        entry.favorite = !entry.favorite;
+        Self::sort_metas(&mut index.projects);
+        self.write_index_unlocked(&index)?;
+        Ok(index.projects)
+    }
+
+    pub fn export_project_json(&self, project: &SkyDuetProject) -> Result<String, PlatformError> {
+        Ok(serde_json::to_string_pretty(project)?)
+    }
+}
+
+/// Independent 8-key percussion pad labels and GM drum mapping profile per drum instrument.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DrumInstrumentProfile {
+    pub instrument_id: String,
+    pub pad_labels: [String; 8],
+    pub gm_drum_map: BTreeMap<u8, u8>,
+}
+
+pub fn default_drum_pad_labels() -> [String; 8] {
+    [
+        "底鼓",
+        "军鼓",
+        "鼓边/拍手",
+        "低通鼓",
+        "闭镲",
+        "开镲/吊镲",
+        "中通鼓",
+        "高通鼓",
+    ]
+    .map(String::from)
+}
+
+pub fn default_drum_profile(instrument_id: &str) -> DrumInstrumentProfile {
+    DrumInstrumentProfile {
+        instrument_id: instrument_id.to_string(),
+        pad_labels: default_drum_pad_labels(),
+        gm_drum_map: default_gm_drum_map(),
+    }
+}
+
+/// Thread-safe store for per-drum 8-key mapping profiles (`data_dir/drum_profiles.json`).
+pub struct DrumProfileStore {
+    file_path: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl DrumProfileStore {
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        let dir = data_dir.into();
+        let _ = fs::create_dir_all(&dir);
+        Self {
+            file_path: dir.join("drum_profiles.json"),
+            lock: Mutex::new(()),
+        }
+    }
+
+    fn seeded_defaults() -> BTreeMap<String, DrumInstrumentProfile> {
+        let mut map = BTreeMap::new();
+        for id in ["drum_prophecy", "drum_standard", "drum_large"] {
+            map.insert(id.to_string(), default_drum_profile(id));
+        }
+        map
+    }
+
+    fn read_map_unlocked(&self) -> BTreeMap<String, DrumInstrumentProfile> {
+        let mut map = Self::seeded_defaults();
+        if let Ok(raw) = fs::read_to_string(&self.file_path) {
+            if let Ok(saved) = serde_json::from_str::<BTreeMap<String, DrumInstrumentProfile>>(&raw)
+            {
+                for (k, v) in saved {
+                    map.insert(k, v);
+                }
+            }
+        }
+        map
+    }
+
+    pub fn load_profiles(&self) -> Result<BTreeMap<String, DrumInstrumentProfile>, PlatformError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|e| PlatformError::Storage(e.to_string()))?;
+        Ok(self.read_map_unlocked())
+    }
+
+    pub fn save_profile(
+        &self,
+        mut profile: DrumInstrumentProfile,
+    ) -> Result<BTreeMap<String, DrumInstrumentProfile>, PlatformError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|e| PlatformError::Storage(e.to_string()))?;
+        if profile.instrument_id.trim().is_empty() {
+            return Err(PlatformError::Storage(
+                "drum profile instrumentId cannot be empty".to_string(),
+            ));
+        }
+        // Clamp all mapped key indices to 0..=7
+        for pad in profile.gm_drum_map.values_mut() {
+            *pad = (*pad).min(7);
+        }
+
+        let mut map = self.read_map_unlocked();
+        map.insert(profile.instrument_id.clone(), profile);
+
+        if let Some(parent) = self.file_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(&map)?;
+        fs::write(&self.file_path, json)?;
+        Ok(map)
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// User-defined quiet recording / key calibration spot in Sky realms.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomRealmSpot {
+    #[serde(default)]
+    pub id: String,
+    pub key_index: u8,
+    pub key_name: String,
+    pub location: String,
+    pub quietness: String,
+    pub tip: String,
+    #[serde(default = "default_true")]
+    pub is_custom: bool,
+}
+
+/// Thread-safe store for custom Sky realm spots (`data_dir/realm_spots.json`).
+pub struct RealmSpotStore {
+    file_path: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl RealmSpotStore {
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        let dir = data_dir.into();
+        let _ = fs::create_dir_all(&dir);
+        Self {
+            file_path: dir.join("realm_spots.json"),
+            lock: Mutex::new(()),
+        }
+    }
+
+    pub fn load_spots(&self) -> Result<Vec<CustomRealmSpot>, PlatformError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|e| PlatformError::Storage(e.to_string()))?;
+        if !self.file_path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = fs::read_to_string(&self.file_path)?;
+        let spots = serde_json::from_str::<Vec<CustomRealmSpot>>(&raw)?;
+        Ok(spots)
+    }
+
+    pub fn save_spots(
+        &self,
+        mut spots: Vec<CustomRealmSpot>,
+    ) -> Result<Vec<CustomRealmSpot>, PlatformError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|e| PlatformError::Storage(e.to_string()))?;
+        let base_ts = now_epoch_ms();
+        for (idx, spot) in spots.iter_mut().enumerate() {
+            spot.key_index %= 12;
+            spot.is_custom = true;
+            if spot.id.trim().is_empty() {
+                spot.id = format!("spot_{}_{}", base_ts, idx);
+            }
+        }
+        if let Some(parent) = self.file_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(&spots)?;
+        fs::write(&self.file_path, json)?;
+        Ok(spots)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skyduet_core::model::{
+        AccidentalPolicy, DuetClip, ProjectMeta, SkyDuetProject, TuningConfig, SCHEMA_VERSION,
+    };
+
+    fn unique_tmp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("skyduet_storage_test_{}_{}", name, now_epoch_ms()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn make_sample_project(title: &str) -> SkyDuetProject {
+        SkyDuetProject {
+            schema_version: SCHEMA_VERSION.to_string(),
+            meta: ProjectMeta {
+                title: title.to_string(),
+                source_type: "midi".to_string(),
+                bpm: 120.0,
+                duration_ms: 42_000,
+            },
+            play_mode: PlayMode::Duet,
+            tuning: TuningConfig {
+                target_key: 5,
+                accidental_policy: AccidentalPolicy::NearestDiatonic,
+            },
+            duet_clip: DuetClip::default_for_duration(42_000),
+            tracks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_app_logger_writes_reads_and_rotates() {
+        let dir = unique_tmp_dir("logger");
+        let logger = AppLogger::with_max_bytes(&dir, 1024);
+
+        for i in 0..30 {
+            logger.info(&format!(
+                "structured log entry #{:02} padding-payload-0123456789abcdef",
+                i
+            ));
+        }
+
+        assert!(logger.log_path().exists());
+        assert!(
+            logger.old_log_path().exists(),
+            "log should have rotated to skyduet.log.old"
+        );
+
+        let recent = logger.read_recent_lines(5);
+        assert_eq!(recent.len(), 5);
+        assert!(recent.last().unwrap().contains("[INFO]"));
+        assert!(recent.last().unwrap().contains("#29"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_project_store_crud_favorites_and_export() {
+        let dir = unique_tmp_dir("projects");
+        let store = ProjectStore::new(&dir);
+
+        let p1 = make_sample_project("Song Alpha");
+        let p2 = make_sample_project("Song Beta");
+
+        let m1 = store.save_project(Some("song_a"), &p1, "F").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let m2 = store.save_project(Some("song_b"), &p2, "C").unwrap();
+
+        let listed = store.list_projects().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, m2.id); // newer first
+        assert_eq!(listed[1].id, m1.id);
+
+        // Favorite older project -> must sort to top
+        let fav_list = store.toggle_favorite("song_a").unwrap();
+        assert_eq!(fav_list[0].id, "song_a");
+        assert!(fav_list[0].favorite);
+
+        // Saving updated song_a preserves favorite flag
+        let m1_updated = store.save_project(Some("song_a"), &p1, "G").unwrap();
+        assert!(m1_updated.favorite);
+        assert_eq!(m1_updated.best_key_name, "G");
+
+        let loaded = store.load_project("song_a").unwrap();
+        assert_eq!(loaded.meta.title, "Song Alpha");
+
+        let exported = store.export_project_json(&loaded).unwrap();
+        assert!(exported.contains("\"Song Alpha\""));
+
+        let after_del = store.delete_project("song_a").unwrap();
+        assert_eq!(after_del.len(), 1);
+        assert_eq!(after_del[0].id, "song_b");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_drum_profile_store_defaults_and_persistence() {
+        let dir = unique_tmp_dir("drums");
+        let store = DrumProfileStore::new(&dir);
+
+        let initial = store.load_profiles().unwrap();
+        assert!(initial.contains_key("drum_prophecy"));
+        assert!(initial.contains_key("drum_standard"));
+        assert!(initial.contains_key("drum_large"));
+
+        let mut custom = initial.get("drum_prophecy").unwrap().clone();
+        custom.pad_labels[0] = "超重底鼓".to_string();
+        custom.gm_drum_map.insert(36, 2);
+
+        let updated = store.save_profile(custom).unwrap();
+        assert_eq!(updated["drum_prophecy"].pad_labels[0], "超重底鼓");
+        assert_eq!(updated["drum_prophecy"].gm_drum_map.get(&36), Some(&2));
+
+        // Reload fresh instance from disk
+        let store2 = DrumProfileStore::new(&dir);
+        let reloaded = store2.load_profiles().unwrap();
+        assert_eq!(reloaded["drum_prophecy"].pad_labels[0], "超重底鼓");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_realm_spot_store_roundtrip() {
+        let dir = unique_tmp_dir("spots");
+        let store = RealmSpotStore::new(&dir);
+
+        assert!(store.load_spots().unwrap().is_empty());
+
+        let spots = vec![CustomRealmSpot {
+            id: String::new(),
+            key_index: 5,
+            key_name: "F".to_string(),
+            location: "晨岛神庙秘密小角落".to_string(),
+            quietness: "高".to_string(),
+            tip: "实测零路人".to_string(),
+            is_custom: true,
+        }];
+
+        let saved = store.save_spots(spots).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(!saved[0].id.is_empty());
+
+        let reloaded = store.load_spots().unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].location, "晨岛神庙秘密小角落");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

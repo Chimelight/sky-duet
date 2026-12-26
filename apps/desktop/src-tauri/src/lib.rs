@@ -23,19 +23,26 @@ use skyduet_platform::sampler::{run_auto_sampler, AutoSampleResult};
 use skyduet_platform::scheduler::{
     build_action_timeline, run_timeline_blocking, PlaybackSnapshot, PlaybackState,
 };
-use std::collections::BTreeSet;
+use skyduet_platform::storage::{
+    AppLogger, CustomRealmSpot, DrumInstrumentProfile, DrumProfileStore, ProjectStore,
+    RealmSpotStore, SavedProjectMeta,
+};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 pub struct SharedAppState {
     pub registry: Mutex<InstrumentRegistry>,
     pub settings: Mutex<AppSettings>,
     pub active_project: Mutex<Option<SkyDuetProject>>,
+    pub active_analysis: Mutex<Option<ProjectAnalysisResponse>>,
+    pub active_project_id: Mutex<Option<String>>,
     pub playback_state: Arc<Mutex<PlaybackState>>,
     pub live_active_keys: Arc<Mutex<BTreeSet<u8>>>,
     pub live_progress_ms: Arc<Mutex<u64>>,
@@ -47,11 +54,20 @@ pub struct SharedAppState {
     pub stop_flag: Arc<AtomicBool>,
     pub pause_flag: Arc<AtomicBool>,
     pub data_dir: PathBuf,
+    pub logger: AppLogger,
+    pub project_store: ProjectStore,
+    pub drum_profile_store: DrumProfileStore,
+    pub realm_spot_store: RealmSpotStore,
 }
 
 impl SharedAppState {
     fn new(data_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&data_dir);
+        let logger = AppLogger::new(&data_dir);
+        let project_store = ProjectStore::new(&data_dir);
+        let drum_profile_store = DrumProfileStore::new(&data_dir);
+        let realm_spot_store = RealmSpotStore::new(&data_dir);
+
         let settings_path = data_dir.join("settings.json");
         let settings = fs::read_to_string(&settings_path)
             .ok()
@@ -69,10 +85,18 @@ impl SharedAppState {
             }
         }
 
+        logger.info(&format!(
+            "SharedAppState initialized (data_dir={}, instruments={})",
+            data_dir.display(),
+            registry.len()
+        ));
+
         Self {
             registry: Mutex::new(registry),
             settings: Mutex::new(settings),
             active_project: Mutex::new(None),
+            active_analysis: Mutex::new(None),
+            active_project_id: Mutex::new(None),
             playback_state: Arc::new(Mutex::new(PlaybackState::Idle)),
             live_active_keys: Arc::new(Mutex::new(BTreeSet::new())),
             live_progress_ms: Arc::new(Mutex::new(0)),
@@ -84,11 +108,30 @@ impl SharedAppState {
             stop_flag: Arc::new(AtomicBool::new(false)),
             pause_flag: Arc::new(AtomicBool::new(false)),
             data_dir,
+            logger,
+            project_store,
+            drum_profile_store,
+            realm_spot_store,
         }
     }
 
     fn samples_dir(&self) -> PathBuf {
         self.data_dir.join("user_samples")
+    }
+
+    fn trigger_emergency_stop(&self, reason: &str) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        self.pause_flag.store(false, Ordering::SeqCst);
+        if let Ok(mut st) = self.playback_state.lock() {
+            *st = PlaybackState::Idle;
+        }
+        if let Ok(mut keys) = self.live_active_keys.lock() {
+            keys.clear();
+        }
+        if let Ok(mut msg) = self.live_status_msg.lock() {
+            *msg = "已急停并释放全部按键".to_string();
+        }
+        self.logger.warn(reason);
     }
 }
 
@@ -128,6 +171,7 @@ fn register_custom_instrument(
     profile: InstrumentProfile,
     state: State<'_, SharedAppState>,
 ) -> Result<Vec<InstrumentProfile>, String> {
+    let inst_id = profile.id.clone();
     let mut reg = state.registry.lock().map_err(|e| e.to_string())?;
     reg.register_custom(profile);
     let all: Vec<InstrumentProfile> = reg.list().into_iter().cloned().collect();
@@ -136,6 +180,9 @@ fn register_custom_instrument(
     if let Ok(json) = serde_json::to_string_pretty(&all) {
         let _ = fs::write(custom_path, json);
     }
+    state
+        .logger
+        .info(&format!("Registered custom instrument: {}", inst_id));
     Ok(all)
 }
 
@@ -182,14 +229,19 @@ fn get_settings(state: State<'_, SharedAppState>) -> Result<AppSettings, String>
 
 #[tauri::command]
 fn save_settings(
+    app: AppHandle,
     settings: AppSettings,
     state: State<'_, SharedAppState>,
 ) -> Result<AppSettings, String> {
     let mut guard = state.settings.lock().map_err(|e| e.to_string())?;
     *guard = settings.clone();
+    drop(guard);
+
     let path = state.data_dir.join("settings.json");
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     fs::write(path, json).map_err(|e| e.to_string())?;
+    state.logger.info("Saved user settings");
+    let _ = app.emit("skyduet://settings-updated", &settings);
     Ok(settings)
 }
 
@@ -200,7 +252,10 @@ fn list_audio_devices() -> Result<Vec<AudioDeviceInfo>, String> {
 }
 
 #[tauri::command]
-fn load_demo_project(state: State<'_, SharedAppState>) -> Result<ProjectAnalysisResponse, String> {
+fn load_demo_project(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+) -> Result<ProjectAnalysisResponse, String> {
     let bytes = build_demo_midi_bytes();
     let mut project = MidiImporter
         .import_bytes("SkyDuet 演示曲 (F大调三轨)", &bytes)
@@ -212,11 +267,13 @@ fn load_demo_project(state: State<'_, SharedAppState>) -> Result<ProjectAnalysis
         project.duet_clip.start_ms = top.start_ms;
         project.duet_clip.end_ms = top.end_ms;
     }
-    analyze_and_store(project, &state)
+    state.logger.info("Loaded built-in demo project");
+    analyze_and_store(&app, project, Some("demo_f_major".to_string()), &state)
 }
 
 #[tauri::command]
 fn import_score_base64(
+    app: AppHandle,
     filename: String,
     content_base64: String,
     state: State<'_, SharedAppState>,
@@ -253,19 +310,28 @@ fn import_score_base64(
         }
     }
 
-    analyze_and_store(project, &state)
+    // Importing a new file starts a fresh local library entry
+    if let Ok(mut id_guard) = state.active_project_id.lock() {
+        *id_guard = None;
+    }
+    state
+        .logger
+        .info(&format!("Imported score file: {}", filename));
+    analyze_and_store(&app, project, None, &state)
 }
 
 #[tauri::command]
 fn analyze_project(
+    app: AppHandle,
     project: SkyDuetProject,
     state: State<'_, SharedAppState>,
 ) -> Result<ProjectAnalysisResponse, String> {
-    analyze_and_store(project, &state)
+    analyze_and_store(&app, project, None, &state)
 }
 
 #[tauri::command]
 fn split_track_cmd(
+    app: AppHandle,
     project: SkyDuetProject,
     track_id: String,
     state: State<'_, SharedAppState>,
@@ -278,11 +344,12 @@ fn split_track_cmd(
             updated.tracks.splice(pos..=pos, split);
         }
     }
-    analyze_and_store(updated, &state)
+    analyze_and_store(&app, updated, None, &state)
 }
 
 #[tauri::command]
 fn duplicate_track_cmd(
+    app: AppHandle,
     project: SkyDuetProject,
     track_id: String,
     state: State<'_, SharedAppState>,
@@ -294,11 +361,12 @@ fn duplicate_track_cmd(
         let copy = duplicate_track(&src, &new_id, &new_name);
         updated.tracks.push(copy);
     }
-    analyze_and_store(updated, &state)
+    analyze_and_store(&app, updated, None, &state)
 }
 
 #[tauri::command]
 fn merge_tracks_cmd(
+    app: AppHandle,
     project: SkyDuetProject,
     track_ids: Vec<String>,
     state: State<'_, SharedAppState>,
@@ -318,16 +386,323 @@ fn merge_tracks_cmd(
         updated.tracks.retain(|t| !track_ids.contains(&t.id));
         updated.tracks.insert(0, merged);
     }
-    analyze_and_store(updated, &state)
+    analyze_and_store(&app, updated, None, &state)
+}
+
+#[tauri::command]
+fn get_active_analysis(
+    state: State<'_, SharedAppState>,
+) -> Result<Option<ProjectAnalysisResponse>, String> {
+    let guard = state.active_analysis.lock().map_err(|e| e.to_string())?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+fn list_saved_projects(state: State<'_, SharedAppState>) -> Result<Vec<SavedProjectMeta>, String> {
+    state
+        .project_store
+        .list_projects()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn load_saved_project(
+    app: AppHandle,
+    project_id: String,
+    state: State<'_, SharedAppState>,
+) -> Result<ProjectAnalysisResponse, String> {
+    let project = state
+        .project_store
+        .load_project(&project_id)
+        .map_err(|e| e.to_string())?;
+    state
+        .logger
+        .info(&format!("Loaded saved project: {}", project_id));
+    analyze_and_store(&app, project, Some(project_id), &state)
+}
+
+#[tauri::command]
+fn delete_saved_project(
+    project_id: String,
+    state: State<'_, SharedAppState>,
+) -> Result<Vec<SavedProjectMeta>, String> {
+    let remaining = state
+        .project_store
+        .delete_project(&project_id)
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut active_id) = state.active_project_id.lock() {
+        if active_id.as_deref() == Some(project_id.as_str()) {
+            *active_id = None;
+        }
+    }
+    state
+        .logger
+        .info(&format!("Deleted saved project: {}", project_id));
+    Ok(remaining)
+}
+
+#[tauri::command]
+fn toggle_project_favorite(
+    project_id: String,
+    state: State<'_, SharedAppState>,
+) -> Result<Vec<SavedProjectMeta>, String> {
+    state
+        .project_store
+        .toggle_favorite(&project_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_active_project_json(state: State<'_, SharedAppState>) -> Result<String, String> {
+    let guard = state.active_project.lock().map_err(|e| e.to_string())?;
+    let project = guard
+        .as_ref()
+        .ok_or_else(|| "当前没有打开的编配工程".to_string())?;
+    state
+        .project_store
+        .export_project_json(project)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_drum_profiles(
+    state: State<'_, SharedAppState>,
+) -> Result<BTreeMap<String, DrumInstrumentProfile>, String> {
+    state
+        .drum_profile_store
+        .load_profiles()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_drum_profile(
+    profile: DrumInstrumentProfile,
+    state: State<'_, SharedAppState>,
+) -> Result<BTreeMap<String, DrumInstrumentProfile>, String> {
+    let inst_id = profile.instrument_id.clone();
+    let updated = state
+        .drum_profile_store
+        .save_profile(profile)
+        .map_err(|e| e.to_string())?;
+    state
+        .logger
+        .info(&format!("Saved drum profile for instrument: {}", inst_id));
+    Ok(updated)
+}
+
+#[tauri::command]
+fn get_custom_realm_spots(
+    state: State<'_, SharedAppState>,
+) -> Result<Vec<CustomRealmSpot>, String> {
+    state
+        .realm_spot_store
+        .load_spots()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_custom_realm_spots(
+    spots: Vec<CustomRealmSpot>,
+    state: State<'_, SharedAppState>,
+) -> Result<Vec<CustomRealmSpot>, String> {
+    let saved = state
+        .realm_spot_store
+        .save_spots(spots)
+        .map_err(|e| e.to_string())?;
+    state
+        .logger
+        .info(&format!("Saved {} custom realm spot(s)", saved.len()));
+    Ok(saved)
+}
+
+#[tauri::command]
+fn read_recent_logs(
+    max_lines: usize,
+    state: State<'_, SharedAppState>,
+) -> Result<Vec<String>, String> {
+    Ok(state.logger.read_recent_lines(max_lines))
+}
+
+#[tauri::command]
+fn get_data_dir_path(state: State<'_, SharedAppState>) -> Result<String, String> {
+    Ok(state.data_dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn open_data_dir(state: State<'_, SharedAppState>) -> Result<(), String> {
+    fs::create_dir_all(&state.data_dir).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&state.data_dir)
+            .spawn()
+            .map_err(|e| format!("无法打开数据目录: {}", e))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&state.data_dir)
+            .spawn()
+            .map_err(|e| format!("无法打开数据目录: {}", e))?;
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&state.data_dir)
+            .spawn()
+            .map_err(|e| format!("无法打开数据目录: {}", e))?;
+    }
+    state
+        .logger
+        .info(&format!("Opened data dir: {}", state.data_dir.display()));
+    Ok(())
+}
+
+#[tauri::command]
+fn test_key_sequence(
+    grid: String,
+    delay_sec: u64,
+    state: State<'_, SharedAppState>,
+) -> Result<String, String> {
+    let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
+    let lower = grid.trim().to_lowercase();
+    let key_labels: Vec<String> = if lower == "8" || lower == "8key" || lower == "8_key" {
+        settings.keys_8.to_vec()
+    } else {
+        settings.keys_15.to_vec()
+    };
+    let clamped_delay = delay_sec.min(30);
+    let key_count = key_labels.len();
+
+    // Stop any previous playback / test sequence first
+    state.stop_flag.store(true, Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(25));
+    state.stop_flag.store(false, Ordering::SeqCst);
+    state.pause_flag.store(false, Ordering::SeqCst);
+
+    let playback_state = Arc::clone(&state.playback_state);
+    let active_keys = Arc::clone(&state.live_active_keys);
+    let progress_ms = Arc::clone(&state.live_progress_ms);
+    let status_msg = Arc::clone(&state.live_status_msg);
+    let stop_flag = Arc::clone(&state.stop_flag);
+
+    if let Ok(mut name) = state.live_track_name.lock() {
+        *name = "键位逐键自检".to_string();
+    }
+    if let Ok(mut inst) = state.live_instrument_name.lock() {
+        *inst = format!("{} 键网格", key_count);
+    }
+    if let Ok(mut total) = state.live_total_ms.lock() {
+        *total = (key_count as u64) * 224;
+    }
+    if let Ok(mut prog) = state.live_progress_ms.lock() {
+        *prog = 0;
+    }
+
+    state.logger.info(&format!(
+        "Starting {}key sequence test (delay={}s)",
+        key_count, clamped_delay
+    ));
+
+    thread::spawn(move || {
+        if let Ok(mut st) = playback_state.lock() {
+            *st = PlaybackState::Playing;
+        }
+        // Interruptible countdown so user can switch back to Sky window
+        for remaining in (1..=clamped_delay).rev() {
+            if let Ok(mut msg) = status_msg.lock() {
+                *msg = format!("键位自检倒计时 {}s，请切回光遇窗口...", remaining);
+            }
+            for _ in 0..20 {
+                if stop_flag.load(Ordering::SeqCst) {
+                    if let Ok(mut st) = playback_state.lock() {
+                        *st = PlaybackState::Idle;
+                    }
+                    if let Ok(mut msg) = status_msg.lock() {
+                        *msg = "已取消键位逐键测试".to_string();
+                    }
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        let driver = SafeKeyGuard::new(BoxedKeyDriver(create_default_key_driver()));
+        for (idx, label) in key_labels.iter().enumerate() {
+            if stop_flag.load(Ordering::SeqCst) {
+                driver.release_all_pressed();
+                if let Ok(mut ak) = active_keys.lock() {
+                    ak.clear();
+                }
+                if let Ok(mut st) = playback_state.lock() {
+                    *st = PlaybackState::Idle;
+                }
+                if let Ok(mut msg) = status_msg.lock() {
+                    *msg = "已急停并中止键位测试".to_string();
+                }
+                return;
+            }
+            if let Ok(mut msg) = status_msg.lock() {
+                *msg = format!(
+                    "键位测试 {}/{}：轻按 [{}]",
+                    idx + 1,
+                    key_labels.len(),
+                    label
+                );
+            }
+            let _ = driver.press(label);
+            if let Ok(mut ak) = active_keys.lock() {
+                ak.insert(idx as u8);
+            }
+            if let Ok(mut prog) = progress_ms.lock() {
+                *prog = ((idx + 1) as u64) * 224;
+            }
+            for _ in 0..4 {
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(28));
+            }
+            let _ = driver.release(label);
+            if let Ok(mut ak) = active_keys.lock() {
+                ak.remove(&(idx as u8));
+            }
+            for _ in 0..4 {
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(28));
+            }
+        }
+
+        driver.release_all_pressed();
+        if let Ok(mut ak) = active_keys.lock() {
+            ak.clear();
+        }
+        if let Ok(mut st) = playback_state.lock() {
+            *st = PlaybackState::Idle;
+        }
+        if let Ok(mut msg) = status_msg.lock() {
+            *msg = format!("{} 键逐键测试完成", key_labels.len());
+        }
+    });
+
+    Ok(format!(
+        "已启动 {} 键逐键测试，将在 {} 秒后依次轻按各键",
+        key_count, clamped_delay
+    ))
 }
 
 fn analyze_and_store(
+    app: &AppHandle,
     mut project: SkyDuetProject,
+    explicit_project_id: Option<String>,
     state: &State<'_, SharedAppState>,
 ) -> Result<ProjectAnalysisResponse, String> {
     let reg = state.registry.lock().map_err(|e| e.to_string())?;
     let settings = state.settings.lock().map_err(|e| e.to_string())?;
     let gap_ms = settings.sync.sustain_release_gap_ms;
+    let drum_profiles = state.drum_profile_store.load_profiles().unwrap_or_default();
 
     let key_info = find_optimal_major_key(&project.tracks);
     let highlights = recommend_highlights(&project, 3);
@@ -349,7 +724,18 @@ fn analyze_and_store(
             .get(&track.mapping.target_instrument_id)
             .or_else(|| reg.get("piano_standard"))
             .ok_or_else(|| "default piano_standard instrument missing".to_string())?;
-        let rep = map_track(track, inst, &project.tuning, project.meta.bpm, gap_ms);
+        let rep =
+            if track.mapping.mode == MappingMode::GmDrum8Key && track.mapping.drum_map.is_none() {
+                if let Some(profile) = drum_profiles.get(&inst.id) {
+                    let mut temp = track.clone();
+                    temp.mapping.drum_map = Some(profile.gm_drum_map.clone());
+                    map_track(&temp, inst, &project.tuning, project.meta.bpm, gap_ms)
+                } else {
+                    map_track(track, inst, &project.tuning, project.meta.bpm, gap_ms)
+                }
+            } else {
+                map_track(track, inst, &project.tuning, project.meta.bpm, gap_ms)
+            };
         mapped_tracks.push(rep);
     }
 
@@ -366,12 +752,8 @@ fn analyze_and_store(
         gap_ms,
     );
 
-    if let Ok(mut guard) = state.active_project.lock() {
-        *guard = Some(project.clone());
-    }
-
-    Ok(ProjectAnalysisResponse {
-        project,
+    let res = ProjectAnalysisResponse {
+        project: project.clone(),
         best_key: key_info.best_key,
         best_key_name: key_info.best_key_name.to_string(),
         best_hit_rate: key_info.best_hit_rate,
@@ -381,11 +763,48 @@ fn analyze_and_store(
         anchor_time_ms: anchor.as_ref().map(|(_, t)| *t),
         mapped_tracks,
         solo_mixdown_report: Some(solo_rep),
-    })
+    };
+
+    if let Ok(mut guard) = state.active_project.lock() {
+        *guard = Some(project);
+    }
+    if let Ok(mut guard) = state.active_analysis.lock() {
+        *guard = Some(res.clone());
+    }
+
+    let target_id = explicit_project_id.or_else(|| {
+        state
+            .active_project_id
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    });
+
+    match state
+        .project_store
+        .save_project(target_id.as_deref(), &res.project, &res.best_key_name)
+    {
+        Ok(meta) => {
+            if let Ok(mut id_guard) = state.active_project_id.lock() {
+                *id_guard = Some(meta.id);
+            }
+        }
+        Err(e) => {
+            state
+                .logger
+                .warn(&format!("Failed to auto-persist project: {}", e));
+        }
+    }
+
+    let _ = app.emit("skyduet://project-updated", &res);
+    Ok(res)
 }
 
 #[tauri::command]
-fn calibrate_scene_key(state: State<'_, SharedAppState>) -> Result<CalibrationResponse, String> {
+fn calibrate_scene_key(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+) -> Result<CalibrationResponse, String> {
     if let Ok(mut st) = state.playback_state.lock() {
         *st = PlaybackState::Calibrating;
     }
@@ -414,10 +833,22 @@ fn calibrate_scene_key(state: State<'_, SharedAppState>) -> Result<CalibrationRe
         );
     }
 
-    if let Ok(mut s) = state.settings.lock() {
+    let updated_settings = if let Ok(mut s) = state.settings.lock() {
         s.sync.detected_scene_key = det.key_index;
         s.sync.detected_scene_octave = det.octave;
+        Some(s.clone())
+    } else {
+        None
+    };
+
+    if let Some(s) = updated_settings {
+        let _ = app.emit("skyduet://settings-updated", &s);
     }
+
+    state.logger.info(&format!(
+        "Scene key calibrated: {} (octave {}, f0={:.2}Hz, conf={:.3})",
+        det.key_name, det.octave, det.f0_hz, det.confidence
+    ));
 
     Ok(CalibrationResponse {
         f0_hz: (det.f0_hz * 100.0).round() / 100.0,
@@ -472,6 +903,11 @@ fn run_auto_sampler_cmd(
         }
     }
 
+    state.logger.info(&format!(
+        "Auto-sampler completed for {} ({} keys, {} bytes)",
+        instrument_id, res.key_count, res.total_bytes
+    ));
+
     Ok(res)
 }
 
@@ -485,10 +921,10 @@ fn start_playback_cmd(
     state: State<'_, SharedAppState>,
 ) -> Result<(), String> {
     // Stop any previous run first
-    state.stop_flag.store(true, Ordering::Relaxed);
+    state.stop_flag.store(true, Ordering::SeqCst);
     thread::sleep(Duration::from_millis(25));
-    state.stop_flag.store(false, Ordering::Relaxed);
-    state.pause_flag.store(false, Ordering::Relaxed);
+    state.stop_flag.store(false, Ordering::SeqCst);
+    state.pause_flag.store(false, Ordering::SeqCst);
 
     let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
     let reg = state.registry.lock().map_err(|e| e.to_string())?;
@@ -515,6 +951,11 @@ fn start_playback_cmd(
     *state.live_total_ms.lock().unwrap() = total_ms;
     *state.live_progress_ms.lock().unwrap() = 0;
     *state.live_speed.lock().unwrap() = speed;
+
+    state.logger.info(&format!(
+        "Playback started: track='{}', instrument='{}', armed_sync={}, speed={:.2}",
+        report.track_name, report.instrument_id, armed_audio_sync, speed
+    ));
 
     let playback_state = Arc::clone(&state.playback_state);
     let active_keys = Arc::clone(&state.live_active_keys);
@@ -547,7 +988,7 @@ fn start_playback_cmd(
             // Listen in short chunks up to 15s waiting for anchor onset
             let mut hit_found = false;
             for _ in 0..45 {
-                if stop_flag.load(Ordering::Relaxed) {
+                if stop_flag.load(Ordering::SeqCst) {
                     *playback_state.lock().unwrap() = PlaybackState::Idle;
                     *status_msg.lock().unwrap() = "已取消待命".to_string();
                     return;
@@ -595,8 +1036,8 @@ fn start_playback_cmd(
 
 #[tauri::command]
 fn toggle_pause_cmd(state: State<'_, SharedAppState>) -> Result<PlaybackState, String> {
-    let cur = state.pause_flag.load(Ordering::Relaxed);
-    state.pause_flag.store(!cur, Ordering::Relaxed);
+    let cur = state.pause_flag.load(Ordering::SeqCst);
+    state.pause_flag.store(!cur, Ordering::SeqCst);
     let mut st = state.playback_state.lock().map_err(|e| e.to_string())?;
     if !cur && *st == PlaybackState::Playing {
         *st = PlaybackState::Paused;
@@ -608,17 +1049,7 @@ fn toggle_pause_cmd(state: State<'_, SharedAppState>) -> Result<PlaybackState, S
 
 #[tauri::command]
 fn emergency_stop_cmd(state: State<'_, SharedAppState>) -> Result<(), String> {
-    state.stop_flag.store(true, Ordering::Relaxed);
-    state.pause_flag.store(false, Ordering::Relaxed);
-    if let Ok(mut st) = state.playback_state.lock() {
-        *st = PlaybackState::Idle;
-    }
-    if let Ok(mut keys) = state.live_active_keys.lock() {
-        keys.clear();
-    }
-    if let Ok(mut msg) = state.live_status_msg.lock() {
-        *msg = "已急停并释放全部按键".to_string();
-    }
+    state.trigger_emergency_stop("IPC emergency_stop_cmd triggered");
     Ok(())
 }
 
@@ -831,15 +1262,101 @@ fn build_demo_midi_bytes() -> Vec<u8> {
     out
 }
 
+fn default_global_shortcuts() -> [(&'static str, Shortcut, &'static str); 7] {
+    [
+        ("F7", Shortcut::new(None, Code::F7), "calibrate_key"),
+        ("F8", Shortcut::new(None, Code::F8), "toggle_overlay"),
+        ("F9", Shortcut::new(None, Code::F9), "play_or_arm"),
+        ("F10", Shortcut::new(None, Code::F10), "emergency_stop"),
+        (
+            "Alt+[",
+            Shortcut::new(Some(Modifiers::ALT), Code::BracketLeft),
+            "prev_track",
+        ),
+        (
+            "Alt+]",
+            Shortcut::new(Some(Modifiers::ALT), Code::BracketRight),
+            "next_track",
+        ),
+        (
+            "Alt+V",
+            Shortcut::new(Some(Modifiers::ALT), Code::KeyV),
+            "toggle_guide",
+        ),
+    ]
+}
+
+fn handle_global_shortcut(app: &AppHandle, shortcut: &Shortcut, event_state: ShortcutState) {
+    if event_state != ShortcutState::Pressed {
+        return;
+    }
+    let shortcuts = default_global_shortcuts();
+    let Some((_, _, action)) = shortcuts.iter().find(|(_, sc, _)| sc == shortcut) else {
+        return;
+    };
+
+    match *action {
+        "emergency_stop" => {
+            // Highest priority: stop directly in Rust backend before emitting event
+            if let Some(state) = app.try_state::<SharedAppState>() {
+                state.trigger_emergency_stop("Global hotkey F10 triggered emergency stop");
+            }
+            let _ = app.emit("skyduet://hotkey", "emergency_stop");
+        }
+        "toggle_overlay" => {
+            if let Some(win) = app.get_webview_window("overlay") {
+                if win.is_visible().unwrap_or(false) {
+                    let _ = win.hide();
+                } else {
+                    let _ = win.show();
+                }
+            }
+            let _ = app.emit("skyduet://hotkey", "toggle_overlay");
+        }
+        other => {
+            let _ = app.emit("skyduet://hotkey", other);
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| {
+                    handle_global_shortcut(app, shortcut, event.state());
+                })
+                .build(),
+        )
         .setup(|app| {
             let data_dir = app
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| PathBuf::from("./skyduet_data"));
-            app.manage(SharedAppState::new(data_dir));
+            let state = SharedAppState::new(data_dir);
+
+            let mut registered_count = 0usize;
+            for (label, shortcut, _) in default_global_shortcuts() {
+                match app.global_shortcut().register(shortcut) {
+                    Ok(()) => {
+                        registered_count += 1;
+                    }
+                    Err(err) => {
+                        state.logger.warn(&format!(
+                            "Global shortcut '{}' registration failed (non-fatal): {}",
+                            label, err
+                        ));
+                    }
+                }
+            }
+            state.logger.info(&format!(
+                "Registered {}/{} default global shortcuts",
+                registered_count,
+                default_global_shortcuts().len()
+            ));
+
+            app.manage(state);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -865,7 +1382,57 @@ pub fn run() {
             set_overlay_visibility,
             set_overlay_click_through,
             get_platform_info,
+            get_active_analysis,
+            list_saved_projects,
+            load_saved_project,
+            delete_saved_project,
+            toggle_project_favorite,
+            export_active_project_json,
+            get_drum_profiles,
+            save_drum_profile,
+            get_custom_realm_spots,
+            save_custom_realm_spots,
+            read_recent_logs,
+            get_data_dir_path,
+            open_data_dir,
+            test_key_sequence,
         ])
         .run(tauri::generate_context!())
         .expect("error while running SkyDuet desktop application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_global_shortcuts_unique_and_complete() {
+        let list = default_global_shortcuts();
+        assert_eq!(list.len(), 7);
+        let actions: BTreeSet<&str> = list.iter().map(|(_, _, a)| *a).collect();
+        assert_eq!(actions.len(), 7);
+        assert!(actions.contains("calibrate_key"));
+        assert!(actions.contains("toggle_overlay"));
+        assert!(actions.contains("play_or_arm"));
+        assert!(actions.contains("emergency_stop"));
+        assert!(actions.contains("prev_track"));
+        assert!(actions.contains("next_track"));
+        assert!(actions.contains("toggle_guide"));
+    }
+
+    #[test]
+    fn test_shared_app_state_emergency_stop_resets_state() {
+        let dir = std::env::temp_dir().join("skyduet_desktop_state_test");
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+        *state.playback_state.lock().unwrap() = PlaybackState::Playing;
+        state.live_active_keys.lock().unwrap().insert(3);
+
+        state.trigger_emergency_stop("unit test stop");
+        assert!(state.stop_flag.load(Ordering::SeqCst));
+        assert_eq!(*state.playback_state.lock().unwrap(), PlaybackState::Idle);
+        assert!(state.live_active_keys.lock().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

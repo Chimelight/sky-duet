@@ -11,6 +11,10 @@ pub enum PlatformError {
     AudioLoopback(String),
     #[error("platform unsupported: {0}")]
     Unsupported(String),
+    #[error("storage error: {0}")]
+    Storage(String),
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

@@ -2,6 +2,7 @@ pub mod config;
 pub mod driver;
 pub mod sampler;
 pub mod scheduler;
+pub mod storage;
 
 #[cfg(test)]
 mod tests {

@@ -209,10 +209,22 @@ mod tests {
     #[test]
     fn test_instrument_registry_and_custom_registration() {
         let mut reg = InstrumentRegistry::load_embedded().expect("load embedded instruments");
-        assert!(reg.len() >= 20);
+        assert!(reg.len() >= 30, "expected >= 30 mainstream instruments");
         assert!(reg.get("piano_standard").is_some());
+        assert!(reg.get("piano_upright").is_some());
+        assert!(reg.get("cello_duets").unwrap().supports_sustain);
         assert!(reg.get("violin_triumph").unwrap().supports_sustain);
+        assert!(reg.get("harmonica").unwrap().supports_sustain);
         assert_eq!(reg.get("drum_prophecy").unwrap().key_count, 8);
+        assert_eq!(reg.get("drum_large").unwrap().key_count, 8);
+        assert_eq!(reg.get("handpan_triumph").unwrap().key_count, 8);
+        assert_eq!(
+            reg.get("handpan_triumph")
+                .unwrap()
+                .custom_pitches_c
+                .as_deref(),
+            Some([50, 57, 60, 62, 65, 67, 69, 72].as_slice())
+        );
 
         // Register a brand new seasonal instrument dynamically
         reg.register_custom(InstrumentProfile {
