@@ -3,6 +3,7 @@ pub mod driver;
 pub mod sampler;
 pub mod scheduler;
 pub mod storage;
+pub mod transcriber;
 
 #[cfg(test)]
 mod tests {

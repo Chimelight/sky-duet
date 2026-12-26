@@ -27,13 +27,17 @@ use skyduet_platform::storage::{
     AppLogger, CustomRealmSpot, DrumInstrumentProfile, DrumProfileStore, ProjectStore,
     RealmSpotStore, SavedProjectMeta,
 };
+use skyduet_platform::transcriber::{
+    install_runtime, is_supported_audio_ext, probe_status, run_transcribe_audio, AiInstallOptions,
+    AiProgressEvent, AiTranscribeOptions, AiTranscriberStatus,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
@@ -53,6 +57,9 @@ pub struct SharedAppState {
     pub live_status_msg: Arc<Mutex<String>>,
     pub stop_flag: Arc<AtomicBool>,
     pub pause_flag: Arc<AtomicBool>,
+    pub ai_installing: Arc<AtomicBool>,
+    pub ai_busy: Arc<AtomicBool>,
+    pub ai_cancel_flag: Arc<AtomicBool>,
     pub data_dir: PathBuf,
     pub logger: AppLogger,
     pub project_store: ProjectStore,
@@ -107,6 +114,9 @@ impl SharedAppState {
             live_status_msg: Arc::new(Mutex::new("待机中".to_string())),
             stop_flag: Arc::new(AtomicBool::new(false)),
             pause_flag: Arc::new(AtomicBool::new(false)),
+            ai_installing: Arc::new(AtomicBool::new(false)),
+            ai_busy: Arc::new(AtomicBool::new(false)),
+            ai_cancel_flag: Arc::new(AtomicBool::new(false)),
             data_dir,
             logger,
             project_store,
@@ -697,7 +707,7 @@ fn analyze_and_store(
     app: &AppHandle,
     mut project: SkyDuetProject,
     explicit_project_id: Option<String>,
-    state: &State<'_, SharedAppState>,
+    state: &SharedAppState,
 ) -> Result<ProjectAnalysisResponse, String> {
     let reg = state.registry.lock().map_err(|e| e.to_string())?;
     let settings = state.settings.lock().map_err(|e| e.to_string())?;
@@ -1115,6 +1125,387 @@ fn get_platform_info() -> serde_json::Value {
     })
 }
 
+struct AtomicFlagGuard(Arc<AtomicBool>);
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn sanitize_cache_filename(raw: &str) -> String {
+    let base = PathBuf::from(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("audio.mp3")
+        .to_string();
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "audio.mp3".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn now_epoch_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+#[tauri::command]
+fn get_ai_transcriber_status(
+    state: State<'_, SharedAppState>,
+) -> Result<AiTranscriberStatus, String> {
+    let mut status = probe_status(&state.data_dir);
+    let installing = state.ai_installing.load(Ordering::SeqCst);
+    let busy = state.ai_busy.load(Ordering::SeqCst);
+    status.installing = installing;
+    status.busy = busy;
+    if installing {
+        status.message = "正在安装 AI 扒谱插件运行环境...".to_string();
+    } else if busy {
+        status.message = "AI 音频扒谱任务正在运行中...".to_string();
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+fn install_ai_transcriber(
+    app: AppHandle,
+    options: AiInstallOptions,
+    state: State<'_, SharedAppState>,
+) -> Result<String, String> {
+    if state.ai_busy.load(Ordering::SeqCst) {
+        return Err("当前有 AI 扒谱任务正在运行，请等待完成或先取消后再安装".to_string());
+    }
+    if state
+        .ai_installing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("AI 扒谱插件正在安装中，请勿重复启动".to_string());
+    }
+
+    state.ai_cancel_flag.store(false, Ordering::SeqCst);
+    let data_dir = state.data_dir.clone();
+    let installing_flag = Arc::clone(&state.ai_installing);
+    let cancel_flag = Arc::clone(&state.ai_cancel_flag);
+
+    state.logger.info(&format!(
+        "Starting AI transcriber runtime install (china_mirror={}, enable_cuda={})",
+        options.use_china_mirror, options.enable_cuda
+    ));
+
+    thread::spawn(move || {
+        let _guard = AtomicFlagGuard(installing_flag);
+        let result = install_runtime(&data_dir, &options, &cancel_flag, |ev| {
+            let _ = app.emit("skyduet://ai-progress", &ev);
+        });
+
+        match result {
+            Ok(status) => {
+                if let Some(st) = app.try_state::<SharedAppState>() {
+                    st.logger.info(&format!(
+                        "AI transcriber runtime installed successfully (demucs={}, basic_pitch={}, onnx={}, gpu={})",
+                        status.has_demucs, status.has_basic_pitch, status.has_onnx, status.gpu_available
+                    ));
+                }
+            }
+            Err(err) => {
+                let err_msg = err.to_string();
+                if let Some(st) = app.try_state::<SharedAppState>() {
+                    st.logger.warn(&format!(
+                        "AI transcriber install aborted/failed: {}",
+                        err_msg
+                    ));
+                }
+                let _ = app.emit(
+                    "skyduet://ai-progress",
+                    &AiProgressEvent {
+                        task: "install".to_string(),
+                        stage: "error".to_string(),
+                        progress: 0,
+                        message: err_msg.clone(),
+                        done: true,
+                        error: Some(err_msg),
+                    },
+                );
+            }
+        }
+    });
+
+    Ok("已启动 AI 扒谱插件后台安装任务".to_string())
+}
+
+fn spawn_audio_transcribe_task(
+    app: AppHandle,
+    input_audio_path: PathBuf,
+    title: String,
+    options: AiTranscribeOptions,
+    busy_guard: AtomicFlagGuard,
+) {
+    let state_ref = app.state::<SharedAppState>();
+    let data_dir = state_ref.data_dir.clone();
+    let cancel_flag = Arc::clone(&state_ref.ai_cancel_flag);
+    state_ref.logger.info(&format!(
+        "Starting AI audio transcription: input='{}', title='{}', mode='{}', min_note_ms={}, min_vel={}",
+        input_audio_path.display(),
+        title,
+        options.mode,
+        options.min_note_ms,
+        options.min_vel
+    ));
+
+    thread::spawn(move || {
+        let _guard = busy_guard;
+        let cache_dir = data_dir.join("audio_cache");
+        let _ = fs::create_dir_all(&cache_dir);
+        let safe_stem = sanitize_cache_filename(&title);
+        let output_midi_path = cache_dir.join(format!("{}_{}.mid", now_epoch_millis(), safe_stem));
+
+        let _ = app.emit(
+            "skyduet://ai-progress",
+            &AiProgressEvent {
+                task: "transcribe".to_string(),
+                stage: "decoding".to_string(),
+                progress: 2,
+                message: format!("正在启动 AI 扒谱引擎：{}", title),
+                done: false,
+                error: None,
+            },
+        );
+
+        let transcribe_res = run_transcribe_audio(
+            &data_dir,
+            &input_audio_path,
+            &output_midi_path,
+            &options,
+            &cancel_flag,
+            |ev| {
+                // Hold the final "done" event until MIDI is imported into SkyDuet project store.
+                if ev.stage == "done" {
+                    let _ = app.emit(
+                        "skyduet://ai-progress",
+                        &AiProgressEvent {
+                            task: "transcribe".to_string(),
+                            stage: "importing".to_string(),
+                            progress: 96,
+                            message: "AI 扒谱完成，正在自动导入曲库并分析最优调性...".to_string(),
+                            done: false,
+                            error: None,
+                        },
+                    );
+                } else if ev.stage != "error" {
+                    let _ = app.emit("skyduet://ai-progress", &ev);
+                }
+            },
+        );
+
+        let midi_path = match transcribe_res {
+            Ok(p) => p,
+            Err(err) => {
+                let err_msg = err.to_string();
+                if let Some(st) = app.try_state::<SharedAppState>() {
+                    st.logger.warn(&format!(
+                        "AI audio transcription failed/cancelled: {}",
+                        err_msg
+                    ));
+                }
+                let _ = app.emit(
+                    "skyduet://ai-progress",
+                    &AiProgressEvent {
+                        task: "transcribe".to_string(),
+                        stage: "error".to_string(),
+                        progress: 0,
+                        message: err_msg.clone(),
+                        done: true,
+                        error: Some(err_msg),
+                    },
+                );
+                return;
+            }
+        };
+
+        let import_result: Result<ProjectAnalysisResponse, String> = (|| {
+            let bytes =
+                fs::read(&midi_path).map_err(|e| format!("读取 AI 生成 MIDI 文件失败: {}", e))?;
+            let mut project = MidiImporter
+                .import_bytes(&title, &bytes)
+                .map_err(|e| format!("解析 AI 生成 MIDI 失败: {}", e))?;
+
+            let key_info = find_optimal_major_key(&project.tracks);
+            project.tuning.target_key = key_info.best_key;
+            let highlights = recommend_highlights(&project, 3);
+            if let Some(top) = highlights.first() {
+                project.duet_clip.start_ms = top.start_ms;
+                project.duet_clip.end_ms = top.end_ms;
+            }
+
+            let state = app.state::<SharedAppState>();
+            if let Ok(mut id_guard) = state.active_project_id.lock() {
+                *id_guard = None;
+            }
+            analyze_and_store(&app, project, None, &state)
+        })();
+
+        match import_result {
+            Ok(analysis) => {
+                if let Some(st) = app.try_state::<SharedAppState>() {
+                    st.logger.info(&format!(
+                        "AI transcribed audio imported into library: title='{}', tracks={}, best_key={}",
+                        analysis.project.meta.title,
+                        analysis.project.tracks.len(),
+                        analysis.best_key_name
+                    ));
+                }
+                let _ = app.emit(
+                    "skyduet://ai-progress",
+                    &AiProgressEvent {
+                        task: "transcribe".to_string(),
+                        stage: "done".to_string(),
+                        progress: 100,
+                        message: format!(
+                            "AI 扒谱完成：共导入 {} 轨（推荐 {} 大调）",
+                            analysis.project.tracks.len(),
+                            analysis.best_key_name
+                        ),
+                        done: true,
+                        error: None,
+                    },
+                );
+            }
+            Err(err_msg) => {
+                if let Some(st) = app.try_state::<SharedAppState>() {
+                    st.logger.warn(&format!(
+                        "Failed to import AI-transcribed MIDI: {}",
+                        err_msg
+                    ));
+                }
+                let _ = app.emit(
+                    "skyduet://ai-progress",
+                    &AiProgressEvent {
+                        task: "transcribe".to_string(),
+                        stage: "error".to_string(),
+                        progress: 0,
+                        message: err_msg.clone(),
+                        done: true,
+                        error: Some(err_msg),
+                    },
+                );
+            }
+        }
+    });
+}
+
+#[tauri::command]
+fn import_audio_base64(
+    app: AppHandle,
+    filename: String,
+    content_base64: String,
+    options: AiTranscribeOptions,
+    state: State<'_, SharedAppState>,
+) -> Result<String, String> {
+    if !is_supported_audio_ext(&filename) {
+        return Err(format!(
+            "不支持的音频格式: {}（支持 .mp3 / .wav / .flac / .m4a / .ogg）",
+            filename
+        ));
+    }
+    if state.ai_installing.load(Ordering::SeqCst) {
+        return Err("AI 扒谱插件正在安装中，请等待安装完成后再导入音频".to_string());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(content_base64)
+        .map_err(|e| format!("音频 base64 解码失败: {}", e))?;
+
+    if state
+        .ai_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("已有 AI 音频扒谱任务正在运行，请等待完成或先取消".to_string());
+    }
+    let busy_guard = AtomicFlagGuard(Arc::clone(&state.ai_busy));
+    state.ai_cancel_flag.store(false, Ordering::SeqCst);
+
+    let cache_dir = state.data_dir.join("audio_cache");
+    fs::create_dir_all(&cache_dir).map_err(|e| format!("创建音频缓存目录失败: {}", e))?;
+    let safe_name = sanitize_cache_filename(&filename);
+    let cached_path = cache_dir.join(format!("{}_{}", now_epoch_millis(), safe_name));
+    fs::write(&cached_path, bytes).map_err(|e| format!("写入音频缓存文件失败: {}", e))?;
+
+    let title = filename
+        .rsplit_once('.')
+        .map(|(stem, _)| stem.to_string())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "AI 扒谱音频".to_string());
+
+    spawn_audio_transcribe_task(app, cached_path, title.clone(), options, busy_guard);
+    Ok(format!("已开始 AI 音频扒谱：{}", title))
+}
+
+#[tauri::command]
+fn import_audio_path(
+    app: AppHandle,
+    file_path: String,
+    options: AiTranscribeOptions,
+    state: State<'_, SharedAppState>,
+) -> Result<String, String> {
+    let path = PathBuf::from(&file_path);
+    if !path.is_file() {
+        return Err(format!("音频文件不存在: {}", file_path));
+    }
+    if !is_supported_audio_ext(&file_path) {
+        return Err(format!(
+            "不支持的音频格式: {}（支持 .mp3 / .wav / .flac / .m4a / .ogg）",
+            file_path
+        ));
+    }
+    if state.ai_installing.load(Ordering::SeqCst) {
+        return Err("AI 扒谱插件正在安装中，请等待安装完成后再导入音频".to_string());
+    }
+    if state
+        .ai_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("已有 AI 音频扒谱任务正在运行，请等待完成或先取消".to_string());
+    }
+    let busy_guard = AtomicFlagGuard(Arc::clone(&state.ai_busy));
+    state.ai_cancel_flag.store(false, Ordering::SeqCst);
+
+    let title = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "AI 扒谱音频".to_string());
+
+    spawn_audio_transcribe_task(app, path, title.clone(), options, busy_guard);
+    Ok(format!("已开始 AI 音频扒谱：{}", title))
+}
+
+#[tauri::command]
+fn cancel_ai_task(state: State<'_, SharedAppState>) -> Result<(), String> {
+    state.ai_cancel_flag.store(true, Ordering::SeqCst);
+    state
+        .logger
+        .warn("IPC cancel_ai_task triggered: cancelling active AI task");
+    Ok(())
+}
+
 struct BoxedKeyDriver(Box<dyn skyduet_platform::driver::KeyOutputDriver>);
 
 impl skyduet_platform::driver::KeyOutputDriver for BoxedKeyDriver {
@@ -1396,6 +1787,11 @@ pub fn run() {
             get_data_dir_path,
             open_data_dir,
             test_key_sequence,
+            get_ai_transcriber_status,
+            install_ai_transcriber,
+            import_audio_base64,
+            import_audio_path,
+            cancel_ai_task,
         ])
         .run(tauri::generate_context!())
         .expect("error while running SkyDuet desktop application");
@@ -1434,5 +1830,21 @@ mod tests {
         assert!(state.live_active_keys.lock().unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sanitize_cache_filename_strips_traversal_and_illegal_chars() {
+        assert_eq!(
+            sanitize_cache_filename("../../evil:song?.mp3"),
+            "evil_song_.mp3"
+        );
+        assert_eq!(
+            sanitize_cache_filename("My Song (Live).wav"),
+            "My Song (Live).wav"
+        );
+        assert_eq!(
+            sanitize_cache_filename("光遇合奏曲.flac"),
+            "光遇合奏曲.flac"
+        );
     }
 }

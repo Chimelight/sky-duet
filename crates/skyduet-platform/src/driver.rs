@@ -13,6 +13,8 @@ pub enum PlatformError {
     Unsupported(String),
     #[error("storage error: {0}")]
     Storage(String),
+    #[error("AI transcriber error: {0}")]
+    Transcriber(String),
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("I/O error: {0}")]
