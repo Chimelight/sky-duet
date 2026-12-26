@@ -408,10 +408,35 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
         gmDrumMap,
       });
       setCalibratingDrum(null);
+    } catch {
+      // Parent callback reports the error; keep wizard open for retry or cancel
     } finally {
       setSavingWizard(false);
     }
   };
+
+  const isDrumWizardOpen = Boolean(calibratingDrum);
+
+  const closeDrumWizard = useCallback(() => {
+    if (savingWizard) return;
+    setCalibratingDrum(null);
+  }, [savingWizard]);
+
+  // Close 8-key drum calibration wizard on Escape (unless currently saving)
+  useEffect(() => {
+    if (!isDrumWizardOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeDrumWizard();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [isDrumWizardOpen, closeDrumWizard]);
 
   const builtInSpots = DEFAULT_REALM_SPOTS.filter(
     (s) => s.keyIndex === selectedKey
@@ -1274,7 +1299,14 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
 
       {/* 8-Key Drum Auditory Calibration Wizard Modal */}
       {calibratingDrum && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              closeDrumWizard();
+            }
+          }}
+        >
           <div className="w-full max-w-2xl rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] shadow-2xl overflow-hidden">
             <div className="flex items-center justify-between px-5 py-3.5 border-b border-[var(--border-subtle)]">
               <div className="flex items-center gap-2">
@@ -1291,8 +1323,10 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                 </div>
               </div>
               <button
-                onClick={() => setCalibratingDrum(null)}
-                className="p-1.5 rounded hover:bg-[var(--bg-muted)] text-[var(--text-muted)] cursor-pointer"
+                type="button"
+                disabled={savingWizard}
+                onClick={closeDrumWizard}
+                className="p-1.5 rounded hover:bg-[var(--bg-muted)] text-[var(--text-muted)] cursor-pointer disabled:opacity-40"
                 title={t("common.close")}
               >
                 <X className="w-4 h-4" />
@@ -1420,8 +1454,10 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
 
               <div className="flex items-center gap-2">
                 <button
-                  onClick={() => setCalibratingDrum(null)}
-                  className="rounded border border-[var(--border-subtle)] px-3 py-1.5 text-xs hover:bg-[var(--bg-muted)] cursor-pointer"
+                  type="button"
+                  disabled={savingWizard}
+                  onClick={closeDrumWizard}
+                  className="rounded border border-[var(--border-subtle)] px-3 py-1.5 text-xs hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40"
                 >
                   {t("common.cancel")}
                 </button>

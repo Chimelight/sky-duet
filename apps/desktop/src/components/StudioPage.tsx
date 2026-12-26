@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ClipboardCopy,
@@ -240,6 +240,30 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       analysis.mappedTracks.find((r) => r.trackId === activeTrack.id) ?? null
     );
   }, [analysis, activeTrack]);
+
+  const closePicker = useCallback(() => {
+    setPickerOpen(false);
+    setPickerQuery("");
+    setPickerFilter("all");
+  }, []);
+
+  const isPickerVisible = pickerOpen && Boolean(activeTrack);
+
+  // Close visual instrument picker modal on Escape
+  useEffect(() => {
+    if (!isPickerVisible) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closePicker();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [isPickerVisible, closePicker]);
 
   // Subscribe to real-time AuditionEngine state
   useEffect(() => {
@@ -1611,7 +1635,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       {pickerOpen && activeTrack && (
         <div
           className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
-          onClick={() => setPickerOpen(false)}
+          onClick={closePicker}
         >
           <div
             className="w-full max-w-3xl max-h-[82vh] flex flex-col rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-primary)] shadow-2xl overflow-hidden"
@@ -1633,7 +1657,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setPickerOpen(false)}
+                onClick={closePicker}
                 className="p-1.5 rounded hover:bg-[var(--bg-muted)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                 title={t("common.close")}
               >
@@ -1720,7 +1744,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                         type="button"
                         onClick={() => {
                           handleInstrumentChange(inst.id);
-                          setPickerOpen(false);
+                          closePicker();
                         }}
                         className={`text-left rounded-lg border p-2.5 flex items-center gap-2.5 transition cursor-pointer ${
                           isCurrent
