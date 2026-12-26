@@ -31,6 +31,22 @@ cd apps/desktop && pnpm install && pnpm build
 cd apps/desktop && pnpm tauri dev
 ```
 
+### Windows Real-Desktop Proactive Audit
+
+After changes affecting window lifecycle, cross-window sync, local persistence, diagnostic redaction, or bilingual UI, you can run the WebView2 CDP proactive audit against the compiled Windows binary:
+
+```bash
+# 1. Headless self-test (validates CLI parsing, i18n leak filtering, privacy redaction checks, and path resolution; no GUI launch or AppData access)
+cd apps/desktop && pnpm test:desktop:win:self-test
+
+# 2. Build the unbundled desktop binary and run the live audit
+cd apps/desktop && pnpm tauri build --no-bundle
+cd apps/desktop && pnpm test:desktop:win
+```
+
+- **Data safety**: The script aborts immediately if an existing `skyduet-desktop.exe` process is running to protect your active session. Before launching, it snapshots core config files under `%APPDATA%\com.chimelight.skyduet`, restores them on exit or `SIGINT`/`SIGTERM`, and removes only temporary project/diagnostic files created during the audit.
+- **Verification scope**: This audit (and the manual `Windows Desktop Proactive Audit` workflow) covers the compiled Tauri + WebView2 runtime, cross-window sync, restart persistence, diagnostic redaction, bilingual and Atlas icon checks, 8-cycle resource stability, and multi-state clean exit (zero lingering processes). It does not replace local live testing with *Sky* running for in-game WASAPI loopback auto-sampling, game-window focus and `SendInput` key delivery, or global hotkey handling while the game holds foreground focus.
+
 ## 3. Commits & Pull Requests
 
 - Follow Conventional Commits for commit messages and PR titles (such as `feat(studio): ...`, `fix(win): ...`, `docs: ...`) so `git-cliff` can generate accurate release notes.

@@ -10,6 +10,8 @@
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test:e2e": "playwright test",
+    "test:desktop:win": "node scripts/win-desktop-audit.mjs",
+    "test:desktop:win:self-test": "node scripts/win-desktop-audit.mjs --self-test",
     "tauri": "tauri"
   },
   "dependencies": {

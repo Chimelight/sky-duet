@@ -31,6 +31,22 @@ cd apps/desktop && pnpm install && pnpm build
 cd apps/desktop && pnpm tauri dev
 ```
 
+### Windows 桌面端真机主动巡检
+
+在改动窗口生命周期、跨窗同步、本地持久化、诊断脱敏或双语界面后，可在 Windows 上对编译后的桌面可执行文件运行 WebView2 CDP 主动巡检：
+
+```bash
+# 1. 无头自检（校验参数解析、i18n 漏键过滤、隐私脱敏检测与仓库路径解析，不启动界面、不读写 AppData）
+cd apps/desktop && pnpm test:desktop:win:self-test
+
+# 2. 构建无打包的桌面二进制并运行实机主动巡检
+cd apps/desktop && pnpm tauri build --no-bundle
+cd apps/desktop && pnpm test:desktop:win
+```
+
+- **数据保护**：运行前若检测到已有 `skyduet-desktop.exe` 实例，脚本会直接退出以保护当前会话；执行前会备份 `%APPDATA%\com.chimelight.skyduet` 下的核心配置文件，并在结束或收到 `SIGINT`/`SIGTERM` 中断时恢复原状、仅清理巡检期间新产生的临时工程与诊断文件。
+- **验证边界**：该巡检与手动触发的 `Windows Desktop Proactive Audit` 工作流覆盖真实 Tauri + WebView2 运行时、跨窗同步、重启持久化、诊断脱敏、双语与图鉴图标加载、8 轮资源稳定性及多状态退出（零残留进程）；但无法替代在 Windows 本机开启《光·遇》后的联机实测（如游戏内 WASAPI 回环自动采音、前台窗口聚焦与 `SendInput` 硬件按键投递、游戏前台全局热键响应）。
+
 ## 三、提交与 PR 规范
 
 - 提交信息与 PR 标题请遵循 Conventional Commits（如 `feat(studio): ...`、`fix(win): ...`、`docs: ...`），便于发版时由 `git-cliff` 自动生成更新日志。
