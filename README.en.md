@@ -13,7 +13,7 @@ A desktop auto-player and solo Shared Memory multi-track duet assistant for *Sky
 - **Automatic Highlight Picker**: Scores candidate slices by melodic density, chorus self-similarity, multi-track richness, and phrase boundaries to surface the Top 3 clips within your Shared Memory window.
 - **Pitch-Based Scene Key Calibration & Loopback Auto-Sync**: Uses YIN pitch detection and narrowband harmonic onset detection via system key input and WASAPI audio loopback to identify the current realm key and lock overdub tracks in sync, without reading or injecting into game memory.
 - **Dual-Window Bilingual Desktop UI**: Built with Tauri 2, React, TypeScript, and Tailwind CSS. Supports System / Light / Dark themes, real-time **English / 简体中文** switching (synchronized across both the main Studio window and the in-game 3-state click-through overlay).
-- **Local Project Workflow & One-Click Redacted Feedback**: Copy the local `.skyduet` path directly from Studio and safely hot-reload edits from disk (preserving in-memory state if the file is malformed) for external editors or local AI arrangement tools; generate redacted diagnostic reports and submit GitHub Issues via browser pre-fill or an optional local PAT.
+- **Local Project Workflow, In-App Updates & Redacted Feedback**: Copy the local `.skyduet` path directly from Studio and safely hot-reload edits from disk (preserving in-memory state if the file is malformed) for external editors or local AI tools; check GitHub Releases directly inside the app (with an optional Alpha pre-release channel), verify downloaded installers against `SHA256SUMS.txt`, and launch upgrades in place; generate redacted diagnostic reports and submit GitHub Issues via browser pre-fill or an optional local PAT.
 
 ## Security & Privacy
 

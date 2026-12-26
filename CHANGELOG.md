@@ -5,6 +5,7 @@ All notable changes to **SkyDuet** are documented here. Release notes for tagged
 ## [Unreleased]
 
 ### Features
+- **updater**: Added in-app GitHub Releases update checker (with optional Alpha pre-release channel), streaming installer/portable download with mandatory `SHA256SUMS.txt` verification, Windows installer launch & graceful exit, and automatic tag-to-manifest version sync in `release.yml` (Closes #4).
 - **i18n**: Added full `zh-CN` / `en-US` localization across the Desktop Studio and In-Game Overlay with system-language detection, compile-time key parity, live cross-window switching, and bilingual repository documentation (`README.md` & `README.en.md`) (Closes #3).
 - **studio**: Added `.skyduet` disk path copy and safe hot-reload from disk (preserving in-memory project state on malformed edits) to pair with local AI arrangement workflows (Closes #2).
 - **feedback**: Added one-click redacted diagnostic report export and GitHub Issue submission (browser prefill flow + optional local Fine-grained PAT direct API submission stored in isolated `github_token.secret`) (Closes #1).
