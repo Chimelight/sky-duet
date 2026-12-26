@@ -92,6 +92,60 @@ struct OverlayBannerPayload {
     tone: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OverlayWindowSpec {
+    label: &'static str,
+    url: &'static str,
+    title: &'static str,
+    width: f64,
+    height: f64,
+    decorations: bool,
+    transparent: bool,
+    always_on_top: bool,
+    skip_taskbar: bool,
+    shadow: bool,
+}
+
+fn overlay_window_spec() -> OverlayWindowSpec {
+    OverlayWindowSpec {
+        label: "overlay",
+        url: "index.html?window=overlay",
+        title: "SkyDuet Overlay",
+        width: 436.0,
+        height: 340.0,
+        decorations: false,
+        transparent: true,
+        always_on_top: true,
+        skip_taskbar: true,
+        shadow: false,
+    }
+}
+
+fn ensure_overlay_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
+    let spec = overlay_window_spec();
+    if let Some(win) = app.get_webview_window(spec.label) {
+        return Ok(win);
+    }
+    let win =
+        tauri::WebviewWindowBuilder::new(app, spec.label, tauri::WebviewUrl::App(spec.url.into()))
+            .title(spec.title)
+            .inner_size(spec.width, spec.height)
+            .decorations(spec.decorations)
+            .transparent(spec.transparent)
+            .always_on_top(spec.always_on_top)
+            .skip_taskbar(spec.skip_taskbar)
+            .shadow(spec.shadow)
+            .visible(false)
+            .build()
+            .map_err(|e| e.to_string())?;
+    if let Some(state) = app.try_state::<SharedAppState>() {
+        state
+            .logger
+            .info("Lazily created overlay WebView window on demand");
+    }
+    Ok(win)
+}
+
 fn emit_overlay_banner(app: &AppHandle, text: impl Into<String>, tone: &str) {
     let _ = app.emit(
         "skyduet://overlay-banner",
@@ -1183,6 +1237,10 @@ fn test_key_sequence(
     if let Ok(mut prog) = state.live_progress_ms.lock() {
         *prog = 0;
     }
+    if let Ok(mut st) = state.playback_state.lock() {
+        *st = PlaybackState::Playing;
+    }
+    emit_playback_snapshot(&app, &state);
 
     state.logger.info(&format!(
         "Starting {}key sequence test (delay={}s)",
@@ -1191,9 +1249,6 @@ fn test_key_sequence(
 
     let app_for_thread = app.clone();
     thread::spawn(move || {
-        if let Ok(mut st) = playback_state.lock() {
-            *st = PlaybackState::Playing;
-        }
         // Short interruptible countdown
         for remaining in (1..=clamped_delay).rev() {
             if let Ok(mut msg) = status_msg.lock() {
@@ -1207,6 +1262,9 @@ fn test_key_sequence(
                     let cancel_msg = "已取消键位逐键测试".to_string();
                     if let Ok(mut msg) = status_msg.lock() {
                         *msg = cancel_msg.clone();
+                    }
+                    if let Some(st_ref) = app_for_thread.try_state::<SharedAppState>() {
+                        emit_playback_snapshot(&app_for_thread, &st_ref);
                     }
                     let _ = app_for_thread.emit(
                         "skyduet://key-test-done",
@@ -1237,6 +1295,9 @@ fn test_key_sequence(
                 let stop_msg = "已急停并中止键位测试".to_string();
                 if let Ok(mut msg) = status_msg.lock() {
                     *msg = stop_msg.clone();
+                }
+                if let Some(st_ref) = app_for_thread.try_state::<SharedAppState>() {
+                    emit_playback_snapshot(&app_for_thread, &st_ref);
                 }
                 let _ = app_for_thread.emit(
                     "skyduet://key-test-done",
@@ -1293,6 +1354,9 @@ fn test_key_sequence(
         let done_msg = format!("{} 键逐键测试完成", key_labels.len());
         if let Ok(mut msg) = status_msg.lock() {
             *msg = done_msg.clone();
+        }
+        if let Some(st_ref) = app_for_thread.try_state::<SharedAppState>() {
+            emit_playback_snapshot(&app_for_thread, &st_ref);
         }
         let _ = app_for_thread.emit(
             "skyduet://key-test-done",
@@ -1431,6 +1495,7 @@ async fn calibrate_scene_key(
     let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
     let playback_state = Arc::clone(&state.playback_state);
     let settings_for_task = settings.clone();
+    let app_for_task = app.clone();
 
     let capture_outcome = tauri::async_runtime::spawn_blocking(move || {
         let key_driver = SafeKeyGuard::new(BoxedKeyDriver(create_default_key_driver()));
@@ -1441,6 +1506,9 @@ async fn calibrate_scene_key(
 
         if let Ok(mut st) = playback_state.lock() {
             *st = PlaybackState::Calibrating;
+        }
+        if let Some(st_ref) = app_for_task.try_state::<SharedAppState>() {
+            emit_playback_snapshot(&app_for_task, &st_ref);
         }
 
         let audio_source = create_default_audio_source();
@@ -1456,6 +1524,9 @@ async fn calibrate_scene_key(
 
         if let Ok(mut st) = playback_state.lock() {
             *st = PlaybackState::Idle;
+        }
+        if let Some(st_ref) = app_for_task.try_state::<SharedAppState>() {
+            emit_playback_snapshot(&app_for_task, &st_ref);
         }
 
         capture_res.map_err(|e| ("capture", format_platform_error(e)))
@@ -1708,6 +1779,7 @@ fn start_playback_cmd(
         .get(&report.instrument_id)
         .map(|i| i.name_zh.clone())
         .unwrap_or_else(|| report.instrument_id.clone());
+    drop(reg);
     let key_labels: Vec<String> = match report.mode {
         MappingMode::GmDrum8Key | MappingMode::MelodyToDrum8Key | MappingMode::Pitched8Key => {
             settings.keys_8.to_vec()
@@ -1727,6 +1799,14 @@ fn start_playback_cmd(
     *state.live_total_ms.lock().unwrap() = total_ms;
     *state.live_progress_ms.lock().unwrap() = 0;
     *state.live_speed.lock().unwrap() = speed;
+    if armed_audio_sync {
+        *state.playback_state.lock().unwrap() = PlaybackState::Armed;
+        *state.live_status_msg.lock().unwrap() = "音频对拍待命（等待基准轨首音）".to_string();
+    } else {
+        *state.playback_state.lock().unwrap() = PlaybackState::Playing;
+        *state.live_status_msg.lock().unwrap() = "演奏中".to_string();
+    }
+    emit_playback_snapshot(&app, &state);
 
     state.logger.info(&format!(
         "Playback started: track='{}', instrument='{}', armed_sync={}, speed={:.2}",
@@ -1744,12 +1824,10 @@ fn start_playback_cmd(
         build_action_timeline(&report.events, &key_labels, speed, &settings.humanize, 2026);
     let enforce_focus = settings.enforce_focus_guard && cfg!(target_os = "windows");
     let target_proc = settings.target_process_name.clone();
+    let app_for_thread = app.clone();
 
     thread::spawn(move || {
         if armed_audio_sync {
-            *playback_state.lock().unwrap() = PlaybackState::Armed;
-            *status_msg.lock().unwrap() = "音频对拍待命（等待基准轨首音）".to_string();
-
             let key_idx = anchor_first_key.unwrap_or(0).min(14) as usize;
             let scene_base = ((settings.sync.detected_scene_octave + 1) * 12) as u8
                 + (settings.sync.detected_scene_key % 12);
@@ -1767,6 +1845,9 @@ fn start_playback_cmd(
                 if stop_flag.load(Ordering::SeqCst) {
                     *playback_state.lock().unwrap() = PlaybackState::Idle;
                     *status_msg.lock().unwrap() = "已取消待命".to_string();
+                    if let Some(st_ref) = app_for_thread.try_state::<SharedAppState>() {
+                        emit_playback_snapshot(&app_for_thread, &st_ref);
+                    }
                     return;
                 }
                 if let Ok((pcm, _sr)) =
@@ -1782,12 +1863,19 @@ fn start_playback_cmd(
                 *playback_state.lock().unwrap() = PlaybackState::Idle;
                 *status_msg.lock().unwrap() =
                     "待命超时（15s 未命中基准音），请重试或切手动起拍".to_string();
+                if let Some(st_ref) = app_for_thread.try_state::<SharedAppState>() {
+                    emit_playback_snapshot(&app_for_thread, &st_ref);
+                }
                 return;
+            }
+
+            *playback_state.lock().unwrap() = PlaybackState::Playing;
+            *status_msg.lock().unwrap() = "演奏中".to_string();
+            if let Some(st_ref) = app_for_thread.try_state::<SharedAppState>() {
+                emit_playback_snapshot(&app_for_thread, &st_ref);
             }
         }
 
-        *playback_state.lock().unwrap() = PlaybackState::Playing;
-        *status_msg.lock().unwrap() = "演奏中".to_string();
         let driver = SafeKeyGuard::new(BoxedKeyDriver(create_default_key_driver()));
         let finished = run_timeline_blocking(
             &actions,
@@ -1805,70 +1893,96 @@ fn start_playback_cmd(
         } else {
             "已急停并释放全部按键".to_string()
         };
+        if let Some(st_ref) = app_for_thread.try_state::<SharedAppState>() {
+            emit_playback_snapshot(&app_for_thread, &st_ref);
+        }
     });
 
     Ok(())
 }
 
-#[tauri::command]
-fn toggle_pause_cmd(state: State<'_, SharedAppState>) -> Result<PlaybackState, String> {
-    let cur = state.pause_flag.load(Ordering::SeqCst);
-    state.pause_flag.store(!cur, Ordering::SeqCst);
-    let mut st = state.playback_state.lock().map_err(|e| e.to_string())?;
-    if !cur && *st == PlaybackState::Playing {
-        *st = PlaybackState::Paused;
-    } else if cur && *st == PlaybackState::Paused {
-        *st = PlaybackState::Playing;
+fn build_playback_snapshot(state: &SharedAppState) -> PlaybackSnapshot {
+    PlaybackSnapshot {
+        state: state
+            .playback_state
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(PlaybackState::Idle),
+        track_name: state
+            .live_track_name
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default(),
+        instrument_name: state
+            .live_instrument_name
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default(),
+        current_ms: state.live_progress_ms.lock().map(|g| *g).unwrap_or(0),
+        total_ms: state.live_total_ms.lock().map(|g| *g).unwrap_or(0),
+        speed: state.live_speed.lock().map(|g| *g).unwrap_or(1.0),
+        active_keys: state
+            .live_active_keys
+            .lock()
+            .map(|g| g.iter().copied().collect())
+            .unwrap_or_default(),
+        status_message: state
+            .live_status_msg
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default(),
     }
-    Ok(*st)
+}
+
+fn emit_playback_snapshot(app: &AppHandle, state: &SharedAppState) {
+    let snap = build_playback_snapshot(state);
+    let _ = app.emit("skyduet://playback-snapshot", &snap);
 }
 
 #[tauri::command]
-fn emergency_stop_cmd(state: State<'_, SharedAppState>) -> Result<(), String> {
+fn toggle_pause_cmd(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+) -> Result<PlaybackState, String> {
+    let cur = state.pause_flag.load(Ordering::SeqCst);
+    state.pause_flag.store(!cur, Ordering::SeqCst);
+    let next_state = {
+        let mut st = state.playback_state.lock().map_err(|e| e.to_string())?;
+        if !cur && *st == PlaybackState::Playing {
+            *st = PlaybackState::Paused;
+        } else if cur && *st == PlaybackState::Paused {
+            *st = PlaybackState::Playing;
+        }
+        *st
+    };
+    emit_playback_snapshot(&app, &state);
+    Ok(next_state)
+}
+
+#[tauri::command]
+fn emergency_stop_cmd(app: AppHandle, state: State<'_, SharedAppState>) -> Result<(), String> {
     state.trigger_emergency_stop("IPC emergency_stop_cmd triggered");
+    emit_playback_snapshot(&app, &state);
     Ok(())
 }
 
 #[tauri::command]
 fn get_playback_snapshot(state: State<'_, SharedAppState>) -> Result<PlaybackSnapshot, String> {
-    Ok(PlaybackSnapshot {
-        state: *state.playback_state.lock().map_err(|e| e.to_string())?,
-        track_name: state
-            .live_track_name
-            .lock()
-            .map_err(|e| e.to_string())?
-            .clone(),
-        instrument_name: state
-            .live_instrument_name
-            .lock()
-            .map_err(|e| e.to_string())?
-            .clone(),
-        current_ms: *state.live_progress_ms.lock().map_err(|e| e.to_string())?,
-        total_ms: *state.live_total_ms.lock().map_err(|e| e.to_string())?,
-        speed: *state.live_speed.lock().map_err(|e| e.to_string())?,
-        active_keys: state
-            .live_active_keys
-            .lock()
-            .map_err(|e| e.to_string())?
-            .iter()
-            .copied()
-            .collect(),
-        status_message: state
-            .live_status_msg
-            .lock()
-            .map_err(|e| e.to_string())?
-            .clone(),
-    })
+    Ok(build_playback_snapshot(&state))
 }
 
 #[tauri::command]
 fn set_overlay_visibility(app: AppHandle, visible: bool) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window("overlay") {
-        if visible {
-            win.show().map_err(|e| e.to_string())?;
-        } else {
-            win.hide().map_err(|e| e.to_string())?;
+    if visible {
+        let win = ensure_overlay_window(&app)?;
+        win.show().map_err(|e| e.to_string())?;
+        let _ = app.emit("skyduet://overlay-visibility", true);
+    } else {
+        if let Some(win) = app.get_webview_window("overlay") {
+            let _ = win.set_ignore_cursor_events(false);
+            let _ = win.hide();
         }
+        let _ = app.emit("skyduet://overlay-visibility", false);
     }
     Ok(())
 }
@@ -1903,11 +2017,11 @@ fn set_overlay_window_size(app: AppHandle, width: f64, height: f64) -> Result<()
 
 #[tauri::command]
 fn recover_overlay_window(app: AppHandle) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window("overlay") {
-        let _ = win.set_ignore_cursor_events(false);
-        let _ = win.show();
-        let _ = win.unminimize();
-    }
+    let win = ensure_overlay_window(&app)?;
+    let _ = win.set_ignore_cursor_events(false);
+    let _ = win.unminimize();
+    win.show().map_err(|e| e.to_string())?;
+    let _ = app.emit("skyduet://overlay-visibility", true);
     let _ = app.emit("skyduet://hotkey", "toggle_overlay");
     emit_overlay_banner(&app, "悬浮窗已恢复并解除点击穿透", "success");
     if let Some(state) = app.try_state::<SharedAppState>() {
@@ -2779,26 +2893,52 @@ fn build_demo_midi_bytes() -> Vec<u8> {
     out
 }
 
+const DEFAULT_HOTKEY_ACTIONS: [&str; 7] = [
+    "calibrate_key",
+    "toggle_overlay",
+    "play_or_arm",
+    "emergency_stop",
+    "prev_track",
+    "next_track",
+    "toggle_guide",
+];
+
 fn default_global_shortcuts() -> [(&'static str, Shortcut, &'static str); 7] {
     [
-        ("F7", Shortcut::new(None, Code::F7), "calibrate_key"),
-        ("F8", Shortcut::new(None, Code::F8), "toggle_overlay"),
-        ("F9", Shortcut::new(None, Code::F9), "play_or_arm"),
-        ("F10", Shortcut::new(None, Code::F10), "emergency_stop"),
+        (
+            "F7",
+            Shortcut::new(None, Code::F7),
+            DEFAULT_HOTKEY_ACTIONS[0],
+        ),
+        (
+            "F8",
+            Shortcut::new(None, Code::F8),
+            DEFAULT_HOTKEY_ACTIONS[1],
+        ),
+        (
+            "F9",
+            Shortcut::new(None, Code::F9),
+            DEFAULT_HOTKEY_ACTIONS[2],
+        ),
+        (
+            "F10",
+            Shortcut::new(None, Code::F10),
+            DEFAULT_HOTKEY_ACTIONS[3],
+        ),
         (
             "Alt+[",
             Shortcut::new(Some(Modifiers::ALT), Code::BracketLeft),
-            "prev_track",
+            DEFAULT_HOTKEY_ACTIONS[4],
         ),
         (
             "Alt+]",
             Shortcut::new(Some(Modifiers::ALT), Code::BracketRight),
-            "next_track",
+            DEFAULT_HOTKEY_ACTIONS[5],
         ),
         (
             "Alt+V",
             Shortcut::new(Some(Modifiers::ALT), Code::KeyV),
-            "toggle_guide",
+            DEFAULT_HOTKEY_ACTIONS[6],
         ),
     ]
 }
@@ -2809,16 +2949,33 @@ fn dispatch_hotkey_action(app: &AppHandle, action: &str) {
             // Highest priority: stop directly in Rust backend before emitting event
             if let Some(state) = app.try_state::<SharedAppState>() {
                 state.trigger_emergency_stop("Global hotkey F10 triggered emergency stop");
+                emit_playback_snapshot(app, &state);
             }
             let _ = app.emit("skyduet://hotkey", "emergency_stop");
         }
         "toggle_overlay" => {
-            // Issue #14: never hide() here (which traps click-through overlay); always ensure visible
-            // and let frontend toggle expanded/compact + unlock click-through cleanly.
-            if let Some(win) = app.get_webview_window("overlay") {
-                if !win.is_visible().unwrap_or(false) {
-                    let _ = win.show();
-                    let _ = win.set_ignore_cursor_events(false);
+            // Issue #14 & #26: lazily create overlay when absent; never hide() here (which traps
+            // click-through overlay); always ensure visible and interactive, then let frontend
+            // toggle expanded/compact cleanly.
+            let needs_show = match app.get_webview_window("overlay") {
+                Some(win) => !win.is_visible().unwrap_or(false),
+                None => true,
+            };
+            if needs_show {
+                match ensure_overlay_window(app) {
+                    Ok(win) => {
+                        let _ = win.set_ignore_cursor_events(false);
+                        let _ = win.show();
+                        let _ = app.emit("skyduet://overlay-visibility", true);
+                    }
+                    Err(err) => {
+                        if let Some(state) = app.try_state::<SharedAppState>() {
+                            state.logger.warn(&format!(
+                                "Failed to lazily create overlay window on toggle_overlay: {}",
+                                err
+                            ));
+                        }
+                    }
                 }
             }
             let _ = app.emit("skyduet://hotkey", "toggle_overlay");
@@ -2862,6 +3019,26 @@ fn handle_global_shortcut(app: &AppHandle, shortcut: &Shortcut, event_state: Sho
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .on_window_event(|window, event| match (window.label(), event) {
+            ("main", tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed) => {
+                let app = window.app_handle();
+                if let Some(state) = app.try_state::<SharedAppState>() {
+                    state.trigger_emergency_stop("Main window closing");
+                }
+                if let Some(overlay) = app.get_webview_window("overlay") {
+                    let _ = overlay.destroy();
+                }
+            }
+            ("overlay", tauri::WindowEvent::CloseRequested { api, .. }) => {
+                api.prevent_close();
+                let _ = window.set_ignore_cursor_events(false);
+                let _ = window.hide();
+                let _ = window
+                    .app_handle()
+                    .emit("skyduet://overlay-visibility", false);
+            }
+            _ => {}
+        })
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
@@ -2913,28 +3090,35 @@ pub fn run() {
             {
                 let app_handle = app.handle().clone();
                 let guard_arc = Arc::clone(&state.hotkey_guard);
-                let actions: Vec<&'static str> = default_global_shortcuts()
-                    .iter()
-                    .map(|(_, _, action)| *action)
-                    .collect();
-                thread::spawn(move || loop {
-                    thread::sleep(Duration::from_millis(25));
-                    let now = Instant::now();
-                    let mut triggered: Vec<&'static str> = Vec::new();
-                    if let Ok(mut guard) = guard_arc.lock() {
-                        for &action in &actions {
-                            let Some((key_down, expected_mods, actual_mods)) =
-                                skyduet_platform::hotkeys::poll_hotkey_raw_windows(action)
-                            else {
-                                continue;
-                            };
-                            if guard.poll_edge(action, key_down, expected_mods, actual_mods, now) {
-                                triggered.push(action);
+                thread::spawn(move || {
+                    let mut triggered: [&'static str; DEFAULT_HOTKEY_ACTIONS.len()] =
+                        [""; DEFAULT_HOTKEY_ACTIONS.len()];
+                    loop {
+                        thread::sleep(Duration::from_millis(25));
+                        let now = Instant::now();
+                        let mut triggered_count = 0usize;
+                        if let Ok(mut guard) = guard_arc.lock() {
+                            for &action in &DEFAULT_HOTKEY_ACTIONS {
+                                let Some((key_down, expected_mods, actual_mods)) =
+                                    skyduet_platform::hotkeys::poll_hotkey_raw_windows(action)
+                                else {
+                                    continue;
+                                };
+                                if guard.poll_edge(
+                                    action,
+                                    key_down,
+                                    expected_mods,
+                                    actual_mods,
+                                    now,
+                                ) {
+                                    triggered[triggered_count] = action;
+                                    triggered_count += 1;
+                                }
                             }
                         }
-                    }
-                    for action in triggered {
-                        dispatch_hotkey_action(&app_handle, action);
+                        for &action in &triggered[..triggered_count] {
+                            dispatch_hotkey_action(&app_handle, action);
+                        }
                     }
                 });
             }
@@ -3356,6 +3540,63 @@ mod tests {
         let json = serde_json::to_string(&statuses[0]).unwrap();
         assert!(json.contains("\"nativeRegistered\""));
         assert!(json.contains("\"fallbackActive\""));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_overlay_window_spec_matches_lazy_overlay_contract() {
+        let spec = overlay_window_spec();
+        assert_eq!(spec.label, "overlay");
+        assert_eq!(spec.url, "index.html?window=overlay");
+        assert_eq!(spec.title, "SkyDuet Overlay");
+        assert!((spec.width - 436.0).abs() < f64::EPSILON);
+        assert!((spec.height - 340.0).abs() < f64::EPSILON);
+        assert!(!spec.decorations);
+        assert!(spec.transparent);
+        assert!(spec.always_on_top);
+        assert!(spec.skip_taskbar);
+        assert!(!spec.shadow);
+    }
+
+    #[test]
+    fn test_build_playback_snapshot_idle_and_playing_states() {
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_snapshot_test_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+
+        let idle = build_playback_snapshot(&state);
+        assert_eq!(idle.state, PlaybackState::Idle);
+        assert_eq!(idle.track_name, "");
+        assert_eq!(idle.instrument_name, "");
+        assert_eq!(idle.current_ms, 0);
+        assert_eq!(idle.total_ms, 0);
+        assert!((idle.speed - 1.0).abs() < f64::EPSILON);
+        assert!(idle.active_keys.is_empty());
+        assert_eq!(idle.status_message, "待机中");
+
+        *state.playback_state.lock().unwrap() = PlaybackState::Playing;
+        *state.live_track_name.lock().unwrap() = "Piano Main".to_string();
+        *state.live_instrument_name.lock().unwrap() = "电子琴".to_string();
+        *state.live_progress_ms.lock().unwrap() = 12_340;
+        *state.live_total_ms.lock().unwrap() = 60_000;
+        *state.live_speed.lock().unwrap() = 1.25;
+        state.live_active_keys.lock().unwrap().insert(2);
+        state.live_active_keys.lock().unwrap().insert(7);
+        *state.live_status_msg.lock().unwrap() = "演奏中".to_string();
+
+        let playing = build_playback_snapshot(&state);
+        assert_eq!(playing.state, PlaybackState::Playing);
+        assert_eq!(playing.track_name, "Piano Main");
+        assert_eq!(playing.instrument_name, "电子琴");
+        assert_eq!(playing.current_ms, 12_340);
+        assert_eq!(playing.total_ms, 60_000);
+        assert!((playing.speed - 1.25).abs() < f64::EPSILON);
+        assert_eq!(playing.active_keys, vec![2, 7]);
+        assert_eq!(playing.status_message, "演奏中");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
