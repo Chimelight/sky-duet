@@ -37,6 +37,10 @@ import {
   type Track,
 } from "../types";
 import { auditionEngine, type AuditionTrack } from "../lib/auditionEngine";
+import {
+  resolveCanonicalInstrumentId,
+  resolveInstrument,
+} from "../lib/instrumentResolve";
 import { useI18n, type TranslationKey } from "../lib/i18n";
 import { InstrumentIcon } from "./InstrumentIcon";
 
@@ -287,7 +291,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     );
 
     if (project.playMode === "solo" && analysis.soloMixdownReport) {
-      const piano = instMap.get("piano_standard") ?? instruments[0];
+      const piano =
+        resolveInstrument(instMap, "piano_standard") ?? instruments[0];
       const soloTracks: AuditionTrack[] = [
         {
           id: "solo_mixdown",
@@ -314,7 +319,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
     const multiTracks: AuditionTrack[] = analysis.mappedTracks.map((rep) => {
       const tr = project.tracks.find((x) => x.id === rep.trackId);
-      const inst = instMap.get(rep.instrumentId) ?? instruments[0];
+      const inst = resolveInstrument(instMap, rep.instrumentId) ?? instruments[0];
       return {
         id: rep.trackId,
         muted: Boolean(tr?.muted),
@@ -419,8 +424,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   };
 
   const handleInstrumentChange = (newInstId: string) => {
-    const inst = instMap.get(newInstId);
+    const inst = resolveInstrument(instMap, newInstId);
     if (!inst || !activeTrack) return;
+    const canonicalId = inst.id;
     let nextMode: MappingMode = activeTrack.mapping.mode;
     if (inst.archetype === "unpitched_8key_percussion") {
       nextMode =
@@ -433,9 +439,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       nextMode = "melody_15key";
     }
 
-    const savedDrum = drumProfiles[newInstId];
+    const savedDrum = drumProfiles[canonicalId] ?? drumProfiles[newInstId];
     updateTrackMapping({
-      targetInstrumentId: newInstId,
+      targetInstrumentId: canonicalId,
       mode: nextMode,
       drumMap:
         nextMode === "gm_drum_8key" && savedDrum
@@ -448,11 +454,15 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     });
   };
 
+  const activeCanonicalInstId = activeTrack
+    ? resolveCanonicalInstrumentId(activeTrack.mapping.targetInstrumentId)
+    : "";
   const activeDrumProfile = activeTrack
-    ? drumProfiles[activeTrack.mapping.targetInstrumentId]
+    ? drumProfiles[activeCanonicalInstId] ??
+      drumProfiles[activeTrack.mapping.targetInstrumentId]
     : undefined;
   const activeInst = activeTrack
-    ? instMap.get(activeTrack.mapping.targetInstrumentId)
+    ? resolveInstrument(instMap, activeTrack.mapping.targetInstrumentId)
     : undefined;
   const activeDrumPadLabels: [
     string,
@@ -808,9 +818,15 @@ export const StudioPage: React.FC<StudioPageProps> = ({
           <div className="flex-1 overflow-y-auto divide-y divide-[var(--border-subtle)]">
             {project.tracks.map((tr) => {
               const rep = analysis.mappedTracks.find((r) => r.trackId === tr.id);
-              const inst = instMap.get(tr.mapping.targetInstrumentId);
+              const inst = resolveInstrument(
+                instMap,
+                tr.mapping.targetInstrumentId
+              );
               const isSelected = activeTrack?.id === tr.id;
-              const isSampled = sampledIds.has(tr.mapping.targetInstrumentId);
+              const isSampled = sampledIds.has(
+                inst?.id ??
+                  resolveCanonicalInstrumentId(tr.mapping.targetInstrumentId)
+              );
               const isDrumMode =
                 tr.mapping.mode === "gm_drum_8key" ||
                 tr.mapping.mode === "melody_to_drum_8key";
@@ -1240,7 +1256,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                 </button>
 
                 <select
-                  value={activeTrack.mapping.targetInstrumentId}
+                  value={activeInst?.id ?? activeTrack.mapping.targetInstrumentId}
                   onChange={(e) => handleInstrumentChange(e.target.value)}
                   className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs"
                 >
@@ -1281,7 +1297,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     </div>
                     <div className="grid grid-cols-4 gap-1">
                       {activeDrumPadLabels.map((lbl, idx) => {
-                        const drumInst = instMap.get(
+                        const drumInst = resolveInstrument(
+                          instMap,
                           activeTrack.mapping.targetInstrumentId
                         );
                         const displayLbl = drumPadLabel(lbl);
@@ -1438,7 +1455,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                             const effectiveMap =
                               resolveEffectiveDrumMap(activeTrack);
                             const currentPad = effectiveMap[gm] ?? 0;
-                            const drumInst = instMap.get(
+                            const drumInst = resolveInstrument(
+                              instMap,
                               activeTrack.mapping.targetInstrumentId
                             );
                             return (
@@ -1693,7 +1711,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
                   {pickerInstruments.map((inst) => {
                     const isCurrent =
-                      inst.id === activeTrack.mapping.targetInstrumentId;
+                      inst.id ===
+                      (activeInst?.id ?? activeTrack.mapping.targetInstrumentId);
                     const isSampled = sampledIds.has(inst.id);
                     return (
                       <button

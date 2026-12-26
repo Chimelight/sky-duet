@@ -42,6 +42,7 @@ function assertZeroErrors(collector: ErrorCollector): void {
 
 interface MockTauriOptions {
   updateCheckResult?: Record<string, unknown>;
+  rejectCommands?: Record<string, string>;
 }
 
 async function installMockTauriRuntime(
@@ -52,9 +53,11 @@ async function installMockTauriRuntime(
     ({
       instruments,
       updateCheckResultOverride,
+      rejectCommands,
     }: {
       instruments: unknown[];
       updateCheckResultOverride?: Record<string, unknown>;
+      rejectCommands?: Record<string, string>;
     }) => {
       let nextCbId = 1;
       let nextEventId = 1;
@@ -290,6 +293,12 @@ async function installMockTauriRuntime(
       convertFileSrc: (p: string) => p,
       invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
         ipcCounts[cmd] = (ipcCounts[cmd] ?? 0) + 1;
+        if (
+          rejectCommands &&
+          Object.prototype.hasOwnProperty.call(rejectCommands, cmd)
+        ) {
+          throw new Error(rejectCommands[cmd]);
+        }
         switch (cmd) {
           case "plugin:event|listen": {
             const eventId = nextEventId++;
@@ -386,6 +395,8 @@ async function installMockTauriRuntime(
             return false;
           case "get_data_dir_path":
             return "/tmp/skyduet-e2e";
+          case "read_recent_logs":
+            return ["[INFO] skyduet e2e mock log line"];
           case "load_demo_project":
             activeAnalysis = buildDemoAnalysis();
             savedProjects = [
@@ -449,11 +460,12 @@ async function installMockTauriRuntime(
     {
       instruments: BUILTIN_INSTRUMENTS,
       updateCheckResultOverride: options?.updateCheckResult,
+      rejectCommands: options?.rejectCommands,
     }
   );
 }
 
-test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-10)", () => {
+test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-12)", () => {
   test("E2E-1 (#14): overlay window keeps html/body transparent and main container translucent rgba", async ({
     page,
   }) => {
@@ -1098,6 +1110,113 @@ test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-10)", () => {
     expect(idleSnapshotCalls).toBe(0);
 
     await cdp.detach();
+    assertZeroErrors(errors);
+  });
+
+  test("E2E-11 (#31): Atlas full-key audition modal renders 15-key (3x5) and 8-key (2x4) pads with scale sequence and clean unmount", async ({
+    page,
+  }) => {
+    const errors = attachZeroErrorGuards(page);
+    await installMockTauriRuntime(page);
+
+    await page.goto("/");
+    await page.locator("nav").getByRole("button", { name: "导航" }).click();
+
+    // 1. Open 15-key instrument audition modal (piano_standard)
+    const pianoPreviewBtn = page.getByTestId("atlas-preview-piano_standard");
+    await expect(pianoPreviewBtn).toBeVisible();
+    await pianoPreviewBtn.click();
+
+    const modal = page.getByTestId("audition-modal");
+    await expect(modal).toBeVisible();
+
+    // Verify all 15 clickable keys (0..14) render
+    for (let idx = 0; idx < 15; idx += 1) {
+      await expect(page.getByTestId(`audition-key-${idx}`)).toBeVisible();
+    }
+    await expect(page.getByTestId("audition-key-15")).toHaveCount(0);
+
+    // Click several keys directly
+    await page.getByTestId("audition-key-0").click();
+    await page.getByTestId("audition-key-7").click();
+    await page.getByTestId("audition-key-14").click();
+
+    // Start scale sequence playback and stop it cleanly
+    const seqBtn = page.getByTestId("audition-sequence-btn");
+    await expect(seqBtn).toContainText("音阶连播");
+    await seqBtn.click();
+    await expect(seqBtn).toContainText("停止连播");
+    await seqBtn.click();
+    await expect(seqBtn).toContainText("音阶连播");
+
+    // Close via Escape and verify modal unmounts cleanly
+    await page.keyboard.press("Escape");
+    await expect(modal).toHaveCount(0);
+
+    // 2. Open 8-key instrument audition modal (drum_standard)
+    const drumPreviewBtn = page.getByTestId("atlas-preview-drum_standard");
+    await expect(drumPreviewBtn).toBeVisible();
+    await drumPreviewBtn.click();
+
+    await expect(modal).toBeVisible();
+    for (let idx = 0; idx < 8; idx += 1) {
+      await expect(page.getByTestId(`audition-key-${idx}`)).toBeVisible();
+    }
+    await expect(page.getByTestId("audition-key-8")).toHaveCount(0);
+
+    await page.getByTestId("audition-key-0").click();
+    await page.getByTestId("audition-key-5").click();
+
+    // Close via close button and verify modal unmounts cleanly
+    await page.getByTestId("audition-close-btn").click();
+    await expect(modal).toHaveCount(0);
+
+    assertZeroErrors(errors);
+  });
+
+  test("E2E-12 (#29 & #33): overlay open failure shows explicit toast and failed log refresh recovers button state", async ({
+    page,
+  }) => {
+    const errors = attachZeroErrorGuards(page);
+    await installMockTauriRuntime(page, {
+      rejectCommands: {
+        set_overlay_visibility: "Overlay window handle missing",
+        read_recent_logs: "Failed to lock diagnostic log file",
+      },
+    });
+
+    await page.goto("/");
+    await expect(
+      page.getByRole("button", { name: "加载 F 大调三轨演示曲" })
+    ).toBeVisible();
+
+    // 1. Clicking sidebar Overlay when set_overlay_visibility rejects must surface an explicit Toast (never silent)
+    await page.getByTestId("nav-overlay-btn").click();
+    const toast = page.getByTestId("app-toast");
+    await expect(toast).toBeVisible();
+    await expect(toast).toContainText("打开悬浮窗失败");
+    await expect(toast).toContainText("Overlay window handle missing");
+    await expect(page.getByTestId("in-page-overlay-preview")).toHaveCount(0);
+
+    // 2. Settings -> Developer Mode -> Refresh Logs failure recovers button & shows error banner
+    await page.getByTestId("nav-settings-btn").click();
+    const devToggle = page.getByTestId("developer-mode-toggle");
+    await devToggle.click();
+    await expect(page.getByTestId("developer-toolbox")).toBeVisible();
+
+    const refreshLogsBtn = page.getByTestId("refresh-logs-btn");
+    await expect(refreshLogsBtn).toBeEnabled();
+    await refreshLogsBtn.click();
+
+    const diagError = page.getByTestId("diag-error-banner");
+    await expect(diagError).toBeVisible();
+    await expect(diagError).toContainText("读取日志失败");
+    await expect(diagError).toContainText("Failed to lock diagnostic log file");
+
+    // Button recovers to clickable state and spinner stops
+    await expect(refreshLogsBtn).toBeEnabled();
+    await expect(refreshLogsBtn.locator("svg.animate-spin")).toHaveCount(0);
+
     assertZeroErrors(errors);
   });
 });

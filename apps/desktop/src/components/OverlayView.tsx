@@ -23,12 +23,14 @@ import {
   type SamplerProgressEvent,
 } from "../types";
 import {
+  formatIpcError,
   onHotkey,
   onOverlayBanner,
   onSamplerProgress,
   setOverlayClickThrough,
   setOverlayWindowSize,
 } from "../lib/bridge";
+import { resolveInstrument } from "../lib/instrumentResolve";
 import { useI18n } from "../lib/i18n";
 import { InstrumentIcon } from "./InstrumentIcon";
 
@@ -130,8 +132,8 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     [instruments]
   );
   const activeInst = activeTrack
-    ? instMap.get(activeTrack.mapping.targetInstrumentId)
-    : null;
+    ? resolveInstrument(instMap, activeTrack.mapping.targetInstrumentId)
+    : undefined;
 
   // Keep selected track valid whenever project updates from Main Window
   useEffect(() => {
@@ -284,7 +286,11 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       );
     } catch (err) {
       flashNotice(
-        t("overlay.notice.calibrateFailed", { error: String(err) }),
+        t("overlay.notice.calibrateFailed", {
+          error: formatIpcError(err, (command, seconds) =>
+            t("common.ipcTimeout", { command, seconds })
+          ),
+        }),
         "danger",
         4000
       );
@@ -294,32 +300,49 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   };
 
   const handlePrimaryAction = async () => {
-    if (snapshot.state === "playing" || snapshot.state === "paused") {
-      await onTogglePause();
-      return;
-    }
-    if (!activeTrack) {
-      flashNotice(t("overlay.notice.noProject"), "danger");
-      return;
-    }
-    const isDuetOverdub =
-      project?.playMode === "duet" && !activeTrack.isAnchorTrack && useAudioSync;
-    await onStartTrack({
-      trackId: activeTrack.id,
-      speed,
-      armedAudioSync: isDuetOverdub,
-    });
-    if (isDuetOverdub) {
-      setExpanded(false);
-      setClickThroughLocked(true);
-      flashNotice(t("overlay.notice.armed", { track: activeTrack.name }), "info");
-    } else {
+    try {
+      if (snapshot.state === "playing" || snapshot.state === "paused") {
+        await onTogglePause();
+        return;
+      }
+      if (!activeTrack) {
+        flashNotice(t("overlay.notice.noProject"), "danger");
+        return;
+      }
+      const isDuetOverdub =
+        project?.playMode === "duet" &&
+        !activeTrack.isAnchorTrack &&
+        useAudioSync;
+      await onStartTrack({
+        trackId: activeTrack.id,
+        speed,
+        armedAudioSync: isDuetOverdub,
+      });
+      if (isDuetOverdub) {
+        setExpanded(false);
+        setClickThroughLocked(true);
+        flashNotice(
+          t("overlay.notice.armed", { track: activeTrack.name }),
+          "info"
+        );
+      } else {
+        flashNotice(
+          t("overlay.notice.started", { track: activeTrack.name }),
+          "success"
+        );
+      }
+      setRecordedIds((prev) => new Set(prev).add(activeTrack.id));
+    } catch (err) {
       flashNotice(
-        t("overlay.notice.started", { track: activeTrack.name }),
-        "success"
+        t("overlay.notice.playbackFailed", {
+          error: formatIpcError(err, (command, seconds) =>
+            t("common.ipcTimeout", { command, seconds })
+          ),
+        }),
+        "danger",
+        4000
       );
     }
-    setRecordedIds((prev) => new Set(prev).add(activeTrack.id));
   };
 
   // Ref always holds latest state & handlers so global hotkey callbacks never read stale closures
@@ -458,7 +481,12 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
               </div>
               <div className="truncate text-[10px] text-slate-300/85 font-mono-num">
                 {activeTrack
-                  ? `${activeTrack.name} · ${instrumentName(activeInst)}`
+                  ? `${activeTrack.name} · ${
+                      instrumentName(
+                        activeInst,
+                        activeTrack.mapping.targetInstrumentId
+                      ) || t("overlay.unknownInstrument")
+                    }`
                   : statusLabel}
               </div>
             </div>
@@ -486,7 +514,17 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
             <button
               type="button"
               onClick={() => {
-                void onEmergencyStop();
+                void onEmergencyStop().catch((err) => {
+                  flashNotice(
+                    t("overlay.notice.playbackFailed", {
+                      error: formatIpcError(err, (command, seconds) =>
+                        t("common.ipcTimeout", { command, seconds })
+                      ),
+                    }),
+                    "danger",
+                    4000
+                  );
+                });
                 flashNotice(t("overlay.notice.stoppedManual"), "danger");
               }}
               className="p-1.5 rounded-md bg-red-500/20 hover:bg-red-500/35 text-red-300 cursor-pointer transition"
@@ -640,7 +678,10 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
             </div>
             <div className="space-y-1 max-h-28 overflow-y-auto pr-0.5">
               {tracks.map((tr) => {
-                const inst = instMap.get(tr.mapping.targetInstrumentId);
+                const inst = resolveInstrument(
+                  instMap,
+                  tr.mapping.targetInstrumentId
+                );
                 const selected = activeTrack?.id === tr.id;
                 const done = recordedIds.has(tr.id);
                 return (
@@ -671,7 +712,8 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                       </span>
                       <span className="truncate font-medium">{tr.name}</span>
                       <span className="text-[10px] text-slate-400 truncate">
-                        {instrumentName(inst)}
+                        {instrumentName(inst, tr.mapping.targetInstrumentId) ||
+                          t("overlay.unknownInstrument")}
                       </span>
                     </div>
                     <span className="text-[10px] text-emerald-400 shrink-0 ml-1">

@@ -215,6 +215,8 @@ const FallbackGlyph: React.FC<{ category: FallbackCategory }> = ({
   }
 };
 
+const RETRY_DELAYS_MS = [400, 1200] as const;
+
 export const InstrumentIcon: React.FC<InstrumentIconProps> = ({
   instrument,
   customIconUrl,
@@ -222,18 +224,95 @@ export const InstrumentIcon: React.FC<InstrumentIconProps> = ({
   className = "",
 }) => {
   const [customFailed, setCustomFailed] = useState(false);
+  const [customRetriesUsed, setCustomRetriesUsed] = useState(0);
+  const [customRetry, setCustomRetry] = useState(0);
+
   const [assetFailed, setAssetFailed] = useState(false);
+  const [assetRetriesUsed, setAssetRetriesUsed] = useState(0);
+  const [assetRetry, setAssetRetry] = useState(0);
 
   const instrumentId = instrument?.id ?? "";
   const iconAsset = instrument?.iconAsset ?? null;
 
   useEffect(() => {
     setCustomFailed(false);
+    setCustomRetriesUsed(0);
+    setCustomRetry(0);
     setAssetFailed(false);
+    setAssetRetriesUsed(0);
+    setAssetRetry(0);
   }, [instrumentId, iconAsset, customIconUrl]);
 
   const showCustom = Boolean(customIconUrl && !customFailed);
   const showBuiltInAsset = Boolean(!showCustom && iconAsset && !assetFailed);
+
+  // Bounded backoff auto-retry for transient custom icon failures
+  useEffect(() => {
+    if (
+      !customFailed ||
+      !customIconUrl ||
+      customRetriesUsed >= RETRY_DELAYS_MS.length
+    ) {
+      return;
+    }
+    const delay = RETRY_DELAYS_MS[customRetriesUsed];
+    const timerId = window.setTimeout(() => {
+      setCustomRetriesUsed((n) => n + 1);
+      setCustomRetry((n) => n + 1);
+      setCustomFailed(false);
+    }, delay);
+    return () => {
+      window.clearTimeout(timerId);
+    };
+  }, [customFailed, customIconUrl, customRetriesUsed]);
+
+  // Bounded backoff auto-retry for transient built-in asset failures
+  useEffect(() => {
+    if (
+      !assetFailed ||
+      !iconAsset ||
+      showCustom ||
+      assetRetriesUsed >= RETRY_DELAYS_MS.length
+    ) {
+      return;
+    }
+    const delay = RETRY_DELAYS_MS[assetRetriesUsed];
+    const timerId = window.setTimeout(() => {
+      setAssetRetriesUsed((n) => n + 1);
+      setAssetRetry((n) => n + 1);
+      setAssetFailed(false);
+    }, delay);
+    return () => {
+      window.clearTimeout(timerId);
+    };
+  }, [assetFailed, iconAsset, showCustom, assetRetriesUsed]);
+
+  // Only subscribe to visibilitychange while degraded, so healthy icons attach 0 listeners
+  const isDegraded = Boolean(
+    (customIconUrl && customFailed) || (!showCustom && iconAsset && assetFailed)
+  );
+
+  useEffect(() => {
+    if (!isDegraded || typeof document === "undefined") return;
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      if (customIconUrl && customFailed) {
+        setCustomRetriesUsed(0);
+        setCustomRetry((n) => n + 1);
+        setCustomFailed(false);
+      }
+      if (iconAsset && assetFailed) {
+        setAssetRetriesUsed(0);
+        setAssetRetry((n) => n + 1);
+        setAssetFailed(false);
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [isDegraded, customIconUrl, customFailed, iconAsset, assetFailed]);
+
   const altText = instrument?.nameEn || instrument?.nameZh || "";
   const fallbackCategory = resolveFallbackCategory(instrument);
 
@@ -243,17 +322,21 @@ export const InstrumentIcon: React.FC<InstrumentIconProps> = ({
     >
       {showCustom && customIconUrl ? (
         <img
+          key={`custom:${customIconUrl}:${customRetry}`}
           src={customIconUrl}
           alt={altText}
           draggable={false}
+          onLoad={() => setCustomRetriesUsed(0)}
           onError={() => setCustomFailed(true)}
           className="h-full w-full object-contain pointer-events-none"
         />
       ) : showBuiltInAsset && iconAsset ? (
         <img
+          key={`asset:${iconAsset}:${assetRetry}`}
           src={`/instrument-icons/${iconAsset}`}
           alt={altText}
           draggable={false}
+          onLoad={() => setAssetRetriesUsed(0)}
           onError={() => setAssetFailed(true)}
           className="h-full w-full object-contain pointer-events-none"
         />

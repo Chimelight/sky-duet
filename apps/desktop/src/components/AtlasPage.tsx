@@ -1,13 +1,15 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Compass,
   Drum,
   ImagePlus,
   Mic,
+  Play,
   Plus,
   RotateCcw,
   Search,
+  Square,
   Trash2,
   Volume2,
   X,
@@ -17,6 +19,7 @@ import {
   DEFAULT_REALM_SPOTS,
   DRUM_ROLE_PRESETS,
   KEY_NAMES,
+  MAJOR_SCALE_OFFSETS_15,
   deriveGmDrumMapFromPadLabels,
   type CustomRealmSpot,
   type DrumInstrumentProfile,
@@ -36,6 +39,7 @@ interface AtlasPageProps {
   sampledIds: Set<string>;
   drumProfiles: Record<string, DrumInstrumentProfile>;
   customSpots: CustomRealmSpot[];
+  keys15Labels: string[];
   keys8Labels: string[];
   samplerProgress?: SamplerProgressEvent | null;
   onRegisterInstrument: (profile: InstrumentProfile) => Promise<void>;
@@ -58,6 +62,60 @@ interface AtlasPageProps {
 }
 
 const PRESET_ROLE_SET = new Set<string>(DRUM_ROLE_PRESETS);
+
+const DEFAULT_KEYS_15 = [
+  "Y",
+  "U",
+  "I",
+  "O",
+  "P",
+  "H",
+  "J",
+  "K",
+  "L",
+  ";",
+  "N",
+  "M",
+  ",",
+  ".",
+  "/",
+];
+
+const DEFAULT_KEYS_8 = ["Y", "U", "I", "O", "P", "H", "J", "K"];
+
+const AUDITION_SEQUENCE_STEP_MS = 220;
+const AUDITION_KEY_FLASH_MS = 200;
+
+function formatMidiNoteName(midi: number): string {
+  const pitchClass = ((midi % 12) + 12) % 12;
+  const octave = Math.floor(midi / 12) - 1;
+  return `${KEY_NAMES[pitchClass]}${octave}`;
+}
+
+function getAuditionKeyNoteLabel(
+  inst: InstrumentProfile,
+  keyIndex: number,
+  drumProfiles: Record<string, DrumInstrumentProfile>,
+  drumPadLabel: (rawLabel: string) => string
+): string {
+  if (inst.archetype === "unpitched_8key_percussion") {
+    const raw =
+      drumProfiles[inst.id]?.padLabels[keyIndex] ??
+      DEFAULT_DRUM_PAD_LABELS[keyIndex] ??
+      `#${keyIndex}`;
+    return drumPadLabel(raw);
+  }
+  if (
+    inst.customPitchesC &&
+    keyIndex >= 0 &&
+    keyIndex < inst.customPitchesC.length
+  ) {
+    return formatMidiNoteName(inst.customPitchesC[keyIndex]);
+  }
+  const offset = MAJOR_SCALE_OFFSETS_15[keyIndex] ?? 0;
+  const baseMidi = (inst.baseOctave + 1) * 12;
+  return formatMidiNoteName(baseMidi + offset);
+}
 
 const QUIETNESS_OPTIONS: QuietnessLevel[] = [
   "high",
@@ -83,6 +141,7 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
   sampledIds,
   drumProfiles,
   customSpots,
+  keys15Labels,
   keys8Labels,
   samplerProgress,
   onRegisterInstrument,
@@ -130,6 +189,170 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
     null
   );
   const [savingWizard, setSavingWizard] = useState(false);
+
+  // Full-Key Audition Panel state (Issue #31: 15-key 3x5 / 8-key 2x4)
+  const [auditioningInst, setAuditioningInst] =
+    useState<InstrumentProfile | null>(null);
+  const [activeAuditionKeys, setActiveAuditionKeys] = useState<Set<number>>(
+    () => new Set()
+  );
+  const [sequencePlaying, setSequencePlaying] = useState(false);
+  const [sequenceCurrentKey, setSequenceCurrentKey] = useState<number | null>(
+    null
+  );
+  const auditionKeyTimersRef = useRef<Map<number, number>>(new Map());
+  const auditionSequenceTimersRef = useRef<number[]>([]);
+
+  const effectiveKeys15 = useMemo(
+    () =>
+      DEFAULT_KEYS_15.map((fallback, idx) => keys15Labels[idx] || fallback),
+    [keys15Labels]
+  );
+
+  const effectiveKeys8 = useMemo(
+    () => DEFAULT_KEYS_8.map((fallback, idx) => keys8Labels[idx] || fallback),
+    [keys8Labels]
+  );
+
+  const stopAuditionSequence = useCallback(() => {
+    for (const id of auditionSequenceTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    auditionSequenceTimersRef.current = [];
+    setSequencePlaying(false);
+    setSequenceCurrentKey(null);
+  }, []);
+
+  const clearAllAuditionTimers = useCallback(() => {
+    stopAuditionSequence();
+    for (const id of auditionKeyTimersRef.current.values()) {
+      window.clearTimeout(id);
+    }
+    auditionKeyTimersRef.current.clear();
+    setActiveAuditionKeys(new Set());
+  }, [stopAuditionSequence]);
+
+  const closeAuditionModal = useCallback(() => {
+    clearAllAuditionTimers();
+    setAuditioningInst(null);
+  }, [clearAllAuditionTimers]);
+
+  const openAuditionModal = useCallback(
+    (inst: InstrumentProfile) => {
+      clearAllAuditionTimers();
+      setAuditioningInst(inst);
+    },
+    [clearAllAuditionTimers]
+  );
+
+  const triggerAuditionKey = useCallback(
+    (inst: InstrumentProfile, keyIndex: number) => {
+      setActiveAuditionKeys((prev) => {
+        const next = new Set(prev);
+        next.add(keyIndex);
+        return next;
+      });
+      const prevTimer = auditionKeyTimersRef.current.get(keyIndex);
+      if (prevTimer !== undefined) {
+        window.clearTimeout(prevTimer);
+      }
+      const timerId = window.setTimeout(() => {
+        auditionKeyTimersRef.current.delete(keyIndex);
+        setActiveAuditionKeys((prev) => {
+          if (!prev.has(keyIndex)) return prev;
+          const next = new Set(prev);
+          next.delete(keyIndex);
+          return next;
+        });
+      }, AUDITION_KEY_FLASH_MS);
+      auditionKeyTimersRef.current.set(keyIndex, timerId);
+      void auditionEngine.previewKey(inst, keyIndex, 0).catch(() => {});
+    },
+    []
+  );
+
+  const handleToggleAuditionSequence = useCallback(() => {
+    if (!auditioningInst) return;
+    if (sequencePlaying) {
+      stopAuditionSequence();
+      return;
+    }
+    stopAuditionSequence();
+    const totalKeys = auditioningInst.keyCount === 8 ? 8 : 15;
+    setSequencePlaying(true);
+    const timers: number[] = [];
+    for (let idx = 0; idx < totalKeys; idx += 1) {
+      const id = window.setTimeout(() => {
+        setSequenceCurrentKey(idx);
+        triggerAuditionKey(auditioningInst, idx);
+      }, idx * AUDITION_SEQUENCE_STEP_MS);
+      timers.push(id);
+    }
+    const endTimer = window.setTimeout(() => {
+      auditionSequenceTimersRef.current = [];
+      setSequencePlaying(false);
+      setSequenceCurrentKey(null);
+    }, totalKeys * AUDITION_SEQUENCE_STEP_MS + AUDITION_KEY_FLASH_MS);
+    timers.push(endTimer);
+    auditionSequenceTimersRef.current = timers;
+  }, [
+    auditioningInst,
+    sequencePlaying,
+    stopAuditionSequence,
+    triggerAuditionKey,
+  ]);
+
+  // Live keyboard play & Escape-to-close while full-key audition modal is open
+  useEffect(() => {
+    if (!auditioningInst) return;
+    const is8Key = auditioningInst.keyCount === 8;
+    const activeLabels = is8Key ? effectiveKeys8 : effectiveKeys15;
+    const keyLookup = new Map<string, number>();
+    activeLabels.forEach((lbl, idx) => {
+      const normalized = lbl.trim().toUpperCase();
+      if (normalized && !keyLookup.has(normalized)) {
+        keyLookup.set(normalized, idx);
+      }
+    });
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeAuditionModal();
+        return;
+      }
+      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const normalizedKey = e.key.trim().toUpperCase();
+      const matchedIdx = keyLookup.get(normalizedKey);
+      if (matchedIdx !== undefined) {
+        e.preventDefault();
+        triggerAuditionKey(auditioningInst, matchedIdx);
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      clearAllAuditionTimers();
+    };
+  }, [
+    auditioningInst,
+    effectiveKeys15,
+    effectiveKeys8,
+    closeAuditionModal,
+    triggerAuditionKey,
+    clearAllAuditionTimers,
+  ]);
 
   const filterCounts = useMemo(
     () => ({
@@ -538,6 +761,7 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
               return (
                 <div
                   key={inst.id}
+                  data-testid={`atlas-card-${inst.id}`}
                   className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-3.5 flex flex-col justify-between gap-2.5"
                 >
                   <div className="flex items-start justify-between gap-2">
@@ -666,7 +890,8 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => void auditionEngine.previewKey(inst, 0, 0)}
+                        data-testid={`atlas-preview-${inst.id}`}
+                        onClick={() => openAuditionModal(inst)}
                         className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2 py-1 text-xs hover:bg-[var(--bg-muted)] cursor-pointer"
                       >
                         <Volume2 className="w-3.5 h-3.5" />
@@ -869,6 +1094,183 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
           </button>
         </div>
       </section>
+
+      {/* Full-Key Audition Panel Modal (15-Key 3x5 / 8-Key 2x4) */}
+      {auditioningInst && (() => {
+        const is8Key = auditioningInst.keyCount === 8;
+        const keyCount = is8Key ? 8 : 15;
+        const keyLabels = is8Key ? effectiveKeys8 : effectiveKeys15;
+        const isUnpitched =
+          auditioningInst.archetype === "unpitched_8key_percussion";
+        const firstNote = isUnpitched
+          ? ""
+          : getAuditionKeyNoteLabel(
+              auditioningInst,
+              0,
+              drumProfiles,
+              drumPadLabel
+            );
+        const lastNote = isUnpitched
+          ? ""
+          : getAuditionKeyNoteLabel(
+              auditioningInst,
+              keyCount - 1,
+              drumProfiles,
+              drumPadLabel
+            );
+        return (
+          <div
+            data-testid="audition-modal"
+            className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) {
+                closeAuditionModal();
+              }
+            }}
+          >
+            <div className="w-full max-w-2xl rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-primary)] shadow-2xl overflow-hidden">
+              <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-[var(--border-subtle)]">
+                <div className="flex items-center gap-3 min-w-0">
+                  <InstrumentIcon
+                    instrument={auditioningInst}
+                    customIconUrl={customInstrumentIcons[auditioningInst.id]}
+                    size="md"
+                  />
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-semibold truncate">
+                      {t("atlas.audition.title", {
+                        name: instrumentName(auditioningInst),
+                      })}
+                    </h3>
+                    <p className="text-[11px] text-[var(--text-muted)] truncate">
+                      {is8Key
+                        ? t("atlas.audition.subtitle8")
+                        : t("atlas.audition.subtitle15")}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid="audition-close-btn"
+                  onClick={closeAuditionModal}
+                  className="p-1.5 rounded hover:bg-[var(--bg-muted)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
+                  title={t("common.close")}
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-1.5 font-mono-num">
+                    <span className="px-2 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-muted)]">
+                      {isUnpitched
+                        ? t("atlas.audition.percussionLabel")
+                        : t("atlas.audition.rangeLabel", {
+                            range: `${firstNote}–${lastNote}`,
+                          })}
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded font-medium ${
+                        sampledIds.has(auditioningInst.id)
+                          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                          : "bg-[var(--bg-muted)] text-[var(--text-muted)]"
+                      }`}
+                    >
+                      {sampledIds.has(auditioningInst.id)
+                        ? t("atlas.card.sampled")
+                        : t("atlas.card.synthFallback")}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid="audition-sequence-btn"
+                    onClick={handleToggleAuditionSequence}
+                    className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
+                      sequencePlaying
+                        ? "bg-amber-500/15 border border-amber-500/45 text-amber-600 dark:text-amber-400 hover:bg-amber-500/25"
+                        : "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:opacity-90"
+                    }`}
+                  >
+                    {sequencePlaying ? (
+                      <>
+                        <Square className="w-3.5 h-3.5" />
+                        {t("atlas.audition.stopScale")}
+                      </>
+                    ) : (
+                      <>
+                        <Play className="w-3.5 h-3.5" />
+                        {t("atlas.audition.playScale")}
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <div
+                  className={`grid gap-2.5 ${
+                    is8Key ? "grid-cols-4" : "grid-cols-5"
+                  }`}
+                >
+                  {Array.from({ length: keyCount }, (_, idx) => {
+                    const isLit =
+                      activeAuditionKeys.has(idx) || sequenceCurrentKey === idx;
+                    const keyCap = keyLabels[idx] ?? `#${idx}`;
+                    const subLabel = getAuditionKeyNoteLabel(
+                      auditioningInst,
+                      idx,
+                      drumProfiles,
+                      drumPadLabel
+                    );
+                    return (
+                      <button
+                        key={idx}
+                        type="button"
+                        data-testid={`audition-key-${idx}`}
+                        onClick={() => triggerAuditionKey(auditioningInst, idx)}
+                        className={`rounded-lg border px-2 py-3 flex flex-col items-center justify-center gap-1 transition cursor-pointer select-none ${
+                          isLit
+                            ? "border-[var(--accent-primary)] bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] scale-[0.97] shadow-sm"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-muted)] hover:border-[var(--accent-primary)]/50"
+                        }`}
+                      >
+                        <span
+                          className={`text-[10px] font-mono-num ${
+                            isLit ? "opacity-85" : "text-[var(--text-muted)]"
+                          }`}
+                        >
+                          {t("atlas.audition.keyIndex", { index: idx })}
+                        </span>
+                        <span className="text-base font-bold font-mono-num leading-none">
+                          {keyCap}
+                        </span>
+                        <span
+                          className={`text-[11px] font-medium truncate max-w-full ${
+                            isLit ? "opacity-95" : "text-[var(--text-muted)]"
+                          }`}
+                        >
+                          {subLabel}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/50 text-[11px] text-[var(--text-muted)]">
+                <span>{t("atlas.audition.keyboardHint")}</span>
+                <button
+                  type="button"
+                  onClick={closeAuditionModal}
+                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] px-3 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
+                >
+                  {t("common.close")}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* 8-Key Drum Auditory Calibration Wizard Modal */}
       {calibratingDrum && (

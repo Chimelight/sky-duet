@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Bug,
@@ -20,6 +20,7 @@ import type {
   SubmittedIssueResult,
 } from "../types";
 import {
+  formatIpcError,
   isTauriRuntime,
   openExternalUrl,
   prepareDiagnosticIssueDraft,
@@ -70,6 +71,22 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [submittedResult, setSubmittedResult] =
     useState<SubmittedIssueResult | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const formatError = useCallback(
+    (err: unknown) =>
+      formatIpcError(err, (command, seconds) =>
+        t("common.ipcTimeout", { command, seconds })
+      ),
+    [t]
+  );
 
   const busy = preparing || openingBrowser || submitting;
 
@@ -125,15 +142,20 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
     setSubmittedResult(null);
     try {
       const nextDraft = await prepareDiagnosticIssueDraft(currentInput);
+      if (!mountedRef.current) return null;
       setDraft(nextDraft);
       setDraftSignature(currentSignature);
       setPreviewExpanded(true);
       return nextDraft;
     } catch (err) {
-      setErrorMsg(t("feedback.prepareFailed", { error: String(err) }));
+      if (mountedRef.current) {
+        setErrorMsg(t("feedback.prepareFailed", { error: formatError(err) }));
+      }
       return null;
     } finally {
-      setPreparing(false);
+      if (mountedRef.current) {
+        setPreparing(false);
+      }
     }
   };
 
@@ -148,15 +170,20 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
       let targetDraft = draft;
       if (!targetDraft || draftOutdated) {
         targetDraft = await prepareDiagnosticIssueDraft(currentInput);
+        if (!mountedRef.current) return;
         setDraft(targetDraft);
         setDraftSignature(currentSignature);
         setPreviewExpanded(true);
       }
       await openExternalUrl(targetDraft.githubNewIssueUrl);
     } catch (err) {
-      setErrorMsg(t("toast.openExternalFailed", { error: String(err) }));
+      if (mountedRef.current) {
+        setErrorMsg(t("toast.openExternalFailed", { error: formatError(err) }));
+      }
     } finally {
-      setOpeningBrowser(false);
+      if (mountedRef.current) {
+        setOpeningBrowser(false);
+      }
     }
   };
 
@@ -174,12 +201,17 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
     setSubmittedResult(null);
     try {
       const result = await submitDiagnosticIssue(currentInput);
+      if (!mountedRef.current) return;
       setSubmittedResult(result);
       onSubmitted?.(result);
     } catch (err) {
-      setErrorMsg(t("feedback.submitFailed", { error: String(err) }));
+      if (mountedRef.current) {
+        setErrorMsg(t("feedback.submitFailed", { error: formatError(err) }));
+      }
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 
@@ -188,7 +220,9 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
     try {
       await openExternalUrl(submittedResult.htmlUrl);
     } catch (err) {
-      setErrorMsg(t("toast.openExternalFailed", { error: String(err) }));
+      if (mountedRef.current) {
+        setErrorMsg(t("toast.openExternalFailed", { error: formatError(err) }));
+      }
     }
   };
 

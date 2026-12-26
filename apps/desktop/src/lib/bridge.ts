@@ -31,6 +31,129 @@ import type {
   UpdateProgressEvent,
 } from "../types";
 
+export const DEFAULT_IPC_TIMEOUT_MS = 12_000;
+export const EXTENDED_IPC_TIMEOUT_MS = 25_000;
+
+const EXTENDED_TIMEOUT_COMMANDS = new Set<string>([
+  "prepare_diagnostic_issue_draft",
+  "submit_diagnostic_issue",
+  "get_ai_transcriber_status",
+  "check_for_updates",
+]);
+
+const LONG_RUNNING_NO_TIMEOUT_COMMANDS = new Set<string>([
+  "run_auto_sampler_cmd",
+  "calibrate_scene_key",
+  "download_and_install_update",
+  "uninstall_ai_transcriber",
+  "install_ai_transcriber",
+  "import_audio_base64",
+  "import_audio_path",
+  "start_audio_transcription",
+  "test_key_sequence",
+]);
+
+let ipcTimeoutOverrideForTest: number | null = null;
+
+export class IpcTimeoutError extends Error {
+  readonly code = "IPC_TIMEOUT";
+  readonly command: string;
+  readonly timeoutMs: number;
+
+  constructor(command: string, timeoutMs: number) {
+    super(`IPC_TIMEOUT: command "${command}" timed out after ${timeoutMs}ms`);
+    this.name = "IpcTimeoutError";
+    this.command = command;
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+export function isIpcTimeoutError(err: unknown): err is IpcTimeoutError {
+  if (err instanceof IpcTimeoutError) return true;
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { code?: unknown }).code === "IPC_TIMEOUT"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function formatIpcError(
+  err: unknown,
+  formatTimeout?: (command: string, seconds: number) => string
+): string {
+  if (isIpcTimeoutError(err)) {
+    const seconds = Math.max(1, Math.round(err.timeoutMs / 1000));
+    if (formatTimeout) {
+      return formatTimeout(err.command, seconds);
+    }
+    return err.message;
+  }
+  if (err instanceof Error) {
+    return err.message || String(err);
+  }
+  return String(err);
+}
+
+export function setIpcTimeoutOverrideForTest(ms: number | null): void {
+  ipcTimeoutOverrideForTest = ms;
+}
+
+function resolveIpcTimeoutMs(cmd: string, timeoutMs?: number): number | null {
+  if (timeoutMs !== undefined) {
+    return timeoutMs > 0 && Number.isFinite(timeoutMs) ? timeoutMs : null;
+  }
+  if (LONG_RUNNING_NO_TIMEOUT_COMMANDS.has(cmd)) {
+    return null;
+  }
+  if (ipcTimeoutOverrideForTest !== null) {
+    return ipcTimeoutOverrideForTest > 0 &&
+      Number.isFinite(ipcTimeoutOverrideForTest)
+      ? ipcTimeoutOverrideForTest
+      : null;
+  }
+  if (EXTENDED_TIMEOUT_COMMANDS.has(cmd)) {
+    return EXTENDED_IPC_TIMEOUT_MS;
+  }
+  return DEFAULT_IPC_TIMEOUT_MS;
+}
+
+export async function invokeWithTimeout<T>(
+  cmd: string,
+  args?: Record<string, unknown>,
+  timeoutMs?: number
+): Promise<T> {
+  const effectiveTimeout = resolveIpcTimeoutMs(cmd, timeoutMs);
+  if (effectiveTimeout === null) {
+    return args === undefined ? invoke<T>(cmd) : invoke<T>(cmd, args);
+  }
+
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timerId = setTimeout(() => {
+      timerId = null;
+      reject(new IpcTimeoutError(cmd, effectiveTimeout));
+    }, effectiveTimeout);
+  });
+
+  const invokePromise =
+    args === undefined ? invoke<T>(cmd) : invoke<T>(cmd, args);
+  // Prevent unhandled rejection if invoke rejects after timeoutPromise already settled
+  void invokePromise.catch(() => {});
+
+  try {
+    return await Promise.race([invokePromise, timeoutPromise]);
+  } finally {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+  }
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
@@ -38,7 +161,7 @@ export function isTauriRuntime(): boolean {
 const previewCustomInstrumentIcons: Record<string, string> = {};
 
 export async function listInstruments(): Promise<InstrumentProfile[]> {
-  return invoke("list_instruments");
+  return invokeWithTimeout("list_instruments");
 }
 
 export async function listCustomInstrumentIcons(): Promise<
@@ -47,7 +170,7 @@ export async function listCustomInstrumentIcons(): Promise<
   if (!isTauriRuntime()) {
     return { ...previewCustomInstrumentIcons };
   }
-  return invoke("list_custom_instrument_icons");
+  return invokeWithTimeout("list_custom_instrument_icons");
 }
 
 export async function saveCustomInstrumentIcon(payload: {
@@ -59,7 +182,7 @@ export async function saveCustomInstrumentIcon(payload: {
     previewCustomInstrumentIcons[payload.instrumentId] = payload.dataBase64;
     return payload.dataBase64;
   }
-  return invoke("save_custom_instrument_icon", payload);
+  return invokeWithTimeout("save_custom_instrument_icon", payload);
 }
 
 export async function deleteCustomInstrumentIcon(
@@ -69,190 +192,193 @@ export async function deleteCustomInstrumentIcon(
     delete previewCustomInstrumentIcons[instrumentId];
     return;
   }
-  return invoke("delete_custom_instrument_icon", { instrumentId });
+  return invokeWithTimeout("delete_custom_instrument_icon", { instrumentId });
 }
 
 export async function registerCustomInstrument(
   profile: InstrumentProfile
 ): Promise<InstrumentProfile[]> {
-  return invoke("register_custom_instrument", { profile });
+  return invokeWithTimeout("register_custom_instrument", { profile });
 }
 
 export async function listSampledInstruments(): Promise<string[]> {
-  return invoke("list_sampled_instruments");
+  return invokeWithTimeout("list_sampled_instruments");
 }
 
 export async function readSampleWavBase64(
   instrumentId: string,
   keyIndex: number
 ): Promise<string | null> {
-  return invoke("read_sample_wav_base64", { instrumentId, keyIndex });
+  return invokeWithTimeout("read_sample_wav_base64", {
+    instrumentId,
+    keyIndex,
+  });
 }
 
 export async function getSettings(): Promise<AppSettings> {
-  return invoke("get_settings");
+  return invokeWithTimeout("get_settings");
 }
 
 export async function saveSettings(settings: AppSettings): Promise<AppSettings> {
-  return invoke("save_settings", { settings });
+  return invokeWithTimeout("save_settings", { settings });
 }
 
 export async function listAudioDevices(): Promise<AudioDeviceInfo[]> {
-  return invoke("list_audio_devices");
+  return invokeWithTimeout("list_audio_devices");
 }
 
 export async function loadDemoProject(): Promise<ProjectAnalysisResponse> {
-  return invoke("load_demo_project");
+  return invokeWithTimeout("load_demo_project");
 }
 
 export async function importScoreBase64(
   filename: string,
   contentBase64: string
 ): Promise<ProjectAnalysisResponse> {
-  return invoke("import_score_base64", { filename, contentBase64 });
+  return invokeWithTimeout("import_score_base64", { filename, contentBase64 });
 }
 
 export async function analyzeProject(
   project: SkyDuetProject
 ): Promise<ProjectAnalysisResponse> {
-  return invoke("analyze_project", { project });
+  return invokeWithTimeout("analyze_project", { project });
 }
 
 export async function splitTrack(
   project: SkyDuetProject,
   trackId: string
 ): Promise<ProjectAnalysisResponse> {
-  return invoke("split_track_cmd", { project, trackId });
+  return invokeWithTimeout("split_track_cmd", { project, trackId });
 }
 
 export async function duplicateTrack(
   project: SkyDuetProject,
   trackId: string
 ): Promise<ProjectAnalysisResponse> {
-  return invoke("duplicate_track_cmd", { project, trackId });
+  return invokeWithTimeout("duplicate_track_cmd", { project, trackId });
 }
 
 export async function mergeTracks(
   project: SkyDuetProject,
   trackIds: string[]
 ): Promise<ProjectAnalysisResponse> {
-  return invoke("merge_tracks_cmd", { project, trackIds });
+  return invokeWithTimeout("merge_tracks_cmd", { project, trackIds });
 }
 
 export async function getActiveAnalysis(): Promise<ProjectAnalysisResponse | null> {
-  return invoke("get_active_analysis");
+  return invokeWithTimeout("get_active_analysis");
 }
 
 export async function listSavedProjects(): Promise<SavedProjectMeta[]> {
-  return invoke("list_saved_projects");
+  return invokeWithTimeout("list_saved_projects");
 }
 
 export async function loadSavedProject(
   projectId: string
 ): Promise<ProjectAnalysisResponse> {
-  return invoke("load_saved_project", { projectId });
+  return invokeWithTimeout("load_saved_project", { projectId });
 }
 
 export async function deleteSavedProject(
   projectId: string
 ): Promise<SavedProjectMeta[]> {
-  return invoke("delete_saved_project", { projectId });
+  return invokeWithTimeout("delete_saved_project", { projectId });
 }
 
 export async function toggleProjectFavorite(
   projectId: string
 ): Promise<SavedProjectMeta[]> {
-  return invoke("toggle_project_favorite", { projectId });
+  return invokeWithTimeout("toggle_project_favorite", { projectId });
 }
 
 export async function exportActiveProjectJson(): Promise<string> {
-  return invoke("export_active_project_json");
+  return invokeWithTimeout("export_active_project_json");
 }
 
 export async function getActiveProjectPath(): Promise<string | null> {
-  return invoke("get_active_project_path");
+  return invokeWithTimeout("get_active_project_path");
 }
 
 export async function reloadActiveProjectFromDisk(): Promise<ProjectAnalysisResponse> {
-  return invoke("reload_active_project_from_disk");
+  return invokeWithTimeout("reload_active_project_from_disk");
 }
 
 export async function getGithubTokenStatus(): Promise<GithubTokenStatus> {
-  return invoke("get_github_token_status");
+  return invokeWithTimeout("get_github_token_status");
 }
 
 export async function saveGithubToken(
   token: string
 ): Promise<GithubTokenStatus> {
-  return invoke("save_github_token_cmd", { token });
+  return invokeWithTimeout("save_github_token_cmd", { token });
 }
 
 export async function prepareDiagnosticIssueDraft(
   input: DiagnosticIssueInput
 ): Promise<DiagnosticDraft> {
-  return invoke("prepare_diagnostic_issue_draft", { input });
+  return invokeWithTimeout("prepare_diagnostic_issue_draft", { input });
 }
 
 export async function submitDiagnosticIssue(
   input: DiagnosticIssueInput
 ): Promise<SubmittedIssueResult> {
-  return invoke("submit_diagnostic_issue", { input });
+  return invokeWithTimeout("submit_diagnostic_issue", { input });
 }
 
 export async function openExternalUrl(url: string): Promise<void> {
-  return invoke("open_external_url", { url });
+  return invokeWithTimeout("open_external_url", { url });
 }
 
 export async function getDrumProfiles(): Promise<
   Record<string, DrumInstrumentProfile>
 > {
-  return invoke("get_drum_profiles");
+  return invokeWithTimeout("get_drum_profiles");
 }
 
 export async function saveDrumProfile(
   profile: DrumInstrumentProfile
 ): Promise<Record<string, DrumInstrumentProfile>> {
-  return invoke("save_drum_profile", { profile });
+  return invokeWithTimeout("save_drum_profile", { profile });
 }
 
 export async function getCustomRealmSpots(): Promise<CustomRealmSpot[]> {
-  return invoke("get_custom_realm_spots");
+  return invokeWithTimeout("get_custom_realm_spots");
 }
 
 export async function saveCustomRealmSpots(
   spots: CustomRealmSpot[]
 ): Promise<CustomRealmSpot[]> {
-  return invoke("save_custom_realm_spots", { spots });
+  return invokeWithTimeout("save_custom_realm_spots", { spots });
 }
 
 export async function readRecentLogs(maxLines: number): Promise<string[]> {
-  return invoke("read_recent_logs", { maxLines });
+  return invokeWithTimeout("read_recent_logs", { maxLines });
 }
 
 export async function getDataDirPath(): Promise<string> {
-  return invoke("get_data_dir_path");
+  return invokeWithTimeout("get_data_dir_path");
 }
 
 export async function openDataDir(): Promise<void> {
-  return invoke("open_data_dir");
+  return invokeWithTimeout("open_data_dir");
 }
 
 export async function testKeySequence(
   grid: "15" | "8",
   delaySec: number
 ): Promise<string> {
-  return invoke("test_key_sequence", { grid, delaySec });
+  return invokeWithTimeout("test_key_sequence", { grid, delaySec });
 }
 
 export async function calibrateSceneKey(): Promise<CalibrationResponse> {
-  return invoke("calibrate_scene_key");
+  return invokeWithTimeout("calibrate_scene_key");
 }
 
 export async function runAutoSampler(
   instrumentId: string,
   keyCount: number
 ): Promise<AutoSampleResult> {
-  return invoke("run_auto_sampler_cmd", { instrumentId, keyCount });
+  return invokeWithTimeout("run_auto_sampler_cmd", { instrumentId, keyCount });
 }
 
 export async function startPlayback(params: {
@@ -262,7 +388,7 @@ export async function startPlayback(params: {
   anchorFirstKey?: number;
   anchorTimeMs?: number;
 }): Promise<void> {
-  return invoke("start_playback_cmd", {
+  return invokeWithTimeout("start_playback_cmd", {
     report: params.report,
     speed: params.speed,
     armedAudioSync: params.armedAudioSync,
@@ -272,25 +398,25 @@ export async function startPlayback(params: {
 }
 
 export async function togglePause(): Promise<string> {
-  return invoke("toggle_pause_cmd");
+  return invokeWithTimeout("toggle_pause_cmd");
 }
 
 export async function emergencyStop(): Promise<void> {
-  return invoke("emergency_stop_cmd");
+  return invokeWithTimeout("emergency_stop_cmd");
 }
 
 export async function getPlaybackSnapshot(): Promise<PlaybackSnapshot> {
-  return invoke("get_playback_snapshot");
+  return invokeWithTimeout("get_playback_snapshot");
 }
 
 export async function setOverlayVisibility(visible: boolean): Promise<void> {
   if (!isTauriRuntime()) return;
-  return invoke("set_overlay_visibility", { visible });
+  return invokeWithTimeout("set_overlay_visibility", { visible });
 }
 
 export async function setOverlayClickThrough(ignore: boolean): Promise<void> {
   if (!isTauriRuntime()) return;
-  return invoke("set_overlay_click_through", { ignore });
+  return invokeWithTimeout("set_overlay_click_through", { ignore });
 }
 
 export async function setOverlayWindowSize(
@@ -298,12 +424,12 @@ export async function setOverlayWindowSize(
   height: number
 ): Promise<void> {
   if (!isTauriRuntime()) return;
-  return invoke("set_overlay_window_size", { width, height });
+  return invokeWithTimeout("set_overlay_window_size", { width, height });
 }
 
 export async function recoverOverlayWindow(): Promise<void> {
   if (!isTauriRuntime()) return;
-  return invoke("recover_overlay_window");
+  return invokeWithTimeout("recover_overlay_window");
 }
 
 export async function getHotkeyStatuses(): Promise<HotkeyRegistrationStatus[]> {
@@ -318,12 +444,12 @@ export async function getHotkeyStatuses(): Promise<HotkeyRegistrationStatus[]> {
       { action: "toggle_guide", shortcut: "Alt+V", nativeRegistered: true, fallbackActive: false },
     ];
   }
-  return invoke("get_hotkey_statuses");
+  return invokeWithTimeout("get_hotkey_statuses");
 }
 
 export async function isRunningAsAdmin(): Promise<boolean> {
   if (!isTauriRuntime()) return false;
-  return invoke("is_running_as_admin");
+  return invokeWithTimeout("is_running_as_admin");
 }
 
 export async function updateInstrumentSustain(
@@ -331,14 +457,17 @@ export async function updateInstrumentSustain(
   supportsSustain: boolean
 ): Promise<InstrumentProfile[]> {
   if (!isTauriRuntime()) return [];
-  return invoke("update_instrument_sustain", { instrumentId, supportsSustain });
+  return invokeWithTimeout("update_instrument_sustain", {
+    instrumentId,
+    supportsSustain,
+  });
 }
 
 export async function loadInstrumentSamplePack(
   instrumentId: string
 ): Promise<InstrumentSamplePackResponse | null> {
   if (!isTauriRuntime()) return null;
-  return invoke("load_instrument_sample_pack", { instrumentId });
+  return invokeWithTimeout("load_instrument_sample_pack", { instrumentId });
 }
 
 export async function onSamplerProgress(
@@ -394,7 +523,7 @@ export async function getPlatformInfo(): Promise<{
   isWindows: boolean;
   keyNames: string[];
 }> {
-  return invoke("get_platform_info");
+  return invokeWithTimeout("get_platform_info");
 }
 
 export async function onHotkey(
@@ -433,6 +562,19 @@ export async function onSettingsUpdated(
   try {
     return await listen<AppSettings>("skyduet://settings-updated", (event) => {
       handler(event.payload);
+    });
+  } catch {
+    return () => {};
+  }
+}
+
+export async function onInstrumentsUpdated(
+  handler: () => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    return await listen("skyduet://instruments-updated", () => {
+      handler();
     });
   } catch {
     return () => {};
@@ -503,7 +645,7 @@ export async function getAiTranscriberStatus(): Promise<AiTranscriberStatus> {
       message: "Browser preview",
     };
   }
-  return invoke("get_ai_transcriber_status");
+  return invokeWithTimeout("get_ai_transcriber_status");
 }
 
 export async function refreshAiTranscriberStatus(
@@ -512,7 +654,7 @@ export async function refreshAiTranscriberStatus(
   if (!isTauriRuntime()) {
     return getAiTranscriberStatus();
   }
-  return invoke("get_ai_transcriber_status", {
+  return invokeWithTimeout("get_ai_transcriber_status", {
     forceRefresh: Boolean(forceRefresh),
   });
 }
@@ -520,7 +662,7 @@ export async function refreshAiTranscriberStatus(
 export async function installAiTranscriber(
   options: AiInstallOptions
 ): Promise<string> {
-  return invoke("install_ai_transcriber", { options });
+  return invokeWithTimeout("install_ai_transcriber", { options });
 }
 
 export async function importAudioBase64(
@@ -528,32 +670,36 @@ export async function importAudioBase64(
   contentBase64: string,
   options: AiTranscribeOptions
 ): Promise<string> {
-  return invoke("import_audio_base64", { filename, contentBase64, options });
+  return invokeWithTimeout("import_audio_base64", {
+    filename,
+    contentBase64,
+    options,
+  });
 }
 
 export async function importAudioPath(
   filePath: string,
   options: AiTranscribeOptions
 ): Promise<string> {
-  return invoke("import_audio_path", { filePath, options });
+  return invokeWithTimeout("import_audio_path", { filePath, options });
 }
 
 export async function cancelAiTask(): Promise<void> {
-  return invoke("cancel_ai_task");
+  return invokeWithTimeout("cancel_ai_task");
 }
 
 export async function uninstallAiTranscriber(): Promise<AiUninstallResult> {
   if (!isTauriRuntime()) {
     throw new Error("Tauri desktop runtime required");
   }
-  return invoke("uninstall_ai_transcriber");
+  return invokeWithTimeout("uninstall_ai_transcriber");
 }
 
 export async function openAiRuntimeDir(): Promise<void> {
   if (!isTauriRuntime()) {
     throw new Error("Tauri desktop runtime required");
   }
-  return invoke("open_ai_runtime_dir");
+  return invokeWithTimeout("open_ai_runtime_dir");
 }
 
 export async function onAiProgress(
@@ -573,7 +719,7 @@ export async function getAppVersion(): Promise<string> {
   if (!isTauriRuntime()) {
     return "0.1.0-preview";
   }
-  return invoke("get_app_version");
+  return invokeWithTimeout("get_app_version");
 }
 
 export async function checkForUpdates(
@@ -595,7 +741,7 @@ export async function checkForUpdates(
       checkedAt: new Date().toISOString(),
     };
   }
-  return invoke("check_for_updates", {
+  return invokeWithTimeout("check_for_updates", {
     includePrereleases: includePrereleases ?? true,
   });
 }
@@ -609,12 +755,12 @@ export async function downloadAndInstallUpdate(payload: {
   if (!isTauriRuntime()) {
     throw new Error("Tauri desktop runtime required");
   }
-  return invoke("download_and_install_update", payload);
+  return invokeWithTimeout("download_and_install_update", payload);
 }
 
 export async function cancelUpdateDownload(): Promise<void> {
   if (!isTauriRuntime()) return;
-  return invoke("cancel_update_download");
+  return invokeWithTimeout("cancel_update_download");
 }
 
 export async function onUpdateProgress(

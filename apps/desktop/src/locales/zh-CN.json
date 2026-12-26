@@ -11,6 +11,7 @@
   "common.quietness.mediumHigh": "中高",
   "common.quietness.medium": "中",
   "common.quietness.low": "低",
+  "common.ipcTimeout": "请求超时（{{command}}，等待 {{seconds}} 秒），请稍后重试",
 
   "drum.role.kick": "底鼓",
   "drum.role.snare": "军鼓",
@@ -122,6 +123,16 @@
   "toast.instrumentSustainFailed": "更新乐器延音设置失败：{{error}}",
   "toast.diagCopied": "已复制脱敏诊断摘要到剪贴板",
   "toast.diagCopyFailed": "复制诊断摘要失败：{{error}}",
+  "toast.overlayOpenFailed": "打开悬浮窗失败：{{error}}",
+  "toast.saveSettingsFailed": "保存设置失败：{{error}}",
+  "toast.updateProjectFailed": "更新工程编配失败：{{error}}",
+  "toast.trackSplitFailed": "拆分轨道失败：{{error}}",
+  "toast.trackDuplicateFailed": "复制轨道失败：{{error}}",
+  "toast.tracksMergeFailed": "合并轨道失败：{{error}}",
+  "toast.instrumentAddFailed": "新增乐器失败：{{error}}",
+  "toast.drumProfileSaveFailed": "保存鼓组档案失败：{{error}}",
+  "toast.customSpotsSaveFailed": "保存自定义打卡点失败：{{error}}",
+  "toast.autoSampleFailed": "自动采音失败：{{error}}",
 
   "library.title": "曲库",
   "library.subtitle": "支持直接拖入 MP3 / WAV / FLAC / M4A 歌曲（本地离线 AI 自动分轨转乐谱），以及 MIDI / Sky Studio 琴谱与 .skyduet 工程",
@@ -324,6 +335,15 @@
   "atlas.drumWizard.previewItem": "{{role}}({{gm}})→键{{pad}}",
   "atlas.drumWizard.resetDefaults": "恢复默认标签",
   "atlas.drumWizard.saveAndGenerate": "保存并生成 GM 鼓件映射",
+  "atlas.audition.title": "全键位试听 · {{name}}",
+  "atlas.audition.subtitle15": "15 键（3×5）· 点击或按键盘对应键帽试听（Esc 关闭）",
+  "atlas.audition.subtitle8": "8 键（2×4）· 点击或按键盘对应键帽试听（Esc 关闭）",
+  "atlas.audition.playScale": "音阶连播",
+  "atlas.audition.stopScale": "停止连播",
+  "atlas.audition.keyIndex": "键 #{{index}}",
+  "atlas.audition.keyboardHint": "键盘弹奏与当前键位设置同步，采音后可用「音阶连播」逐键核验音色",
+  "atlas.audition.rangeLabel": "音域 {{range}}",
+  "atlas.audition.percussionLabel": "8 键打击乐",
 
   "settings.title": "设置与实机校准",
   "settings.subtitle": "配置界面外观与语言、离线 AI 扒谱扩展、Steam 物理键位、WASAPI 音频回环与延迟偏移、软件更新及诊断日志",
@@ -567,5 +587,7 @@
   "overlay.clickThroughHint": "穿透已锁定，按 {{hotkey}} 解锁",
   "overlay.samplerProgress": "正在采音 {{current}}/{{total}} 键",
   "overlay.miniPlayTooltip": "开始 / 暂停 ({{hotkey}})",
-  "overlay.miniStopTooltip": "急停 ({{hotkey}})"
+  "overlay.miniStopTooltip": "急停 ({{hotkey}})",
+  "overlay.unknownInstrument": "未知乐器",
+  "overlay.notice.playbackFailed": "演奏控制失败：{{error}}"
 }

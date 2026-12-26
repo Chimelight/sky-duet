@@ -44,6 +44,7 @@ import {
   duplicateTrack,
   emergencyStop,
   exportActiveProjectJson,
+  formatIpcError,
   getActiveAnalysis,
   getActiveProjectPath,
   getAiTranscriberStatus,
@@ -68,6 +69,7 @@ import {
   onAiProgress,
   onHotkey,
   onInstrumentIconsUpdated,
+  onInstrumentsUpdated,
   onOverlayVisibility,
   onPlaybackSnapshot,
   onProjectUpdated,
@@ -386,78 +388,110 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     );
   }, [settings.overlayOpacity]);
 
+  const formatError = useCallback(
+    (err: unknown) =>
+      formatIpcError(err, (command, seconds) =>
+        tRef.current("common.ipcTimeout", { command, seconds })
+      ),
+    []
+  );
+
   // Bootstrap data from Rust Tauri backend (both main & standalone overlay windows)
   useEffect(() => {
+    let cancelled = false;
     if (!isTauriRuntime()) {
       void getAppVersion()
-        .then(setAppVersion)
+        .then((ver) => {
+          if (!cancelled) setAppVersion(ver);
+        })
         .catch(() => {});
       void listCustomInstrumentIcons()
-        .then(setCustomInstrumentIcons)
+        .then((icons) => {
+          if (!cancelled) setCustomInstrumentIcons(icons);
+        })
         .catch(() => {});
-      return;
+      return () => {
+        cancelled = true;
+      };
     }
+
+    // Load custom instrument icons independently so slow I/O never blocks first-paint core data
+    void listCustomInstrumentIcons()
+      .then((customIcons) => {
+        if (!cancelled) setCustomInstrumentIcons(customIcons);
+      })
+      .catch(() => {});
+
+    if (!isOverlayWindow) {
+      // Enumerate WASAPI/audio devices independently so slow Windows audio stacks never block startup
+      void listAudioDevices()
+        .then((devs) => {
+          if (!cancelled) setAudioDevices(devs);
+        })
+        .catch(() => {});
+    }
+
     void (async () => {
       try {
         if (isOverlayWindow) {
-          const [insts, cfg, active, customIcons] = await Promise.all([
+          const [insts, cfg, active] = await Promise.all([
             listInstruments(),
             getSettings(),
-            getActiveAnalysis(),
-            listCustomInstrumentIcons().catch(() => ({})),
+            getActiveAnalysis().catch(() => null),
           ]);
+          if (cancelled) return;
           setInstruments(insts);
           setSettings(normalizeSettings(cfg));
           if (active) setActiveAnalysis(active);
-          setCustomInstrumentIcons(customIcons);
         } else {
           const [
             insts,
             sampled,
             cfg,
-            devs,
             projects,
             drums,
             spots,
             active,
             ghStatus,
             version,
-            customIcons,
           ] = await Promise.all([
             listInstruments(),
-            listSampledInstruments(),
+            listSampledInstruments().catch(() => []),
             getSettings(),
-            listAudioDevices(),
-            listSavedProjects(),
-            getDrumProfiles(),
-            getCustomRealmSpots(),
-            getActiveAnalysis(),
+            listSavedProjects().catch(() => []),
+            getDrumProfiles().catch(() => ({})),
+            getCustomRealmSpots().catch(() => []),
+            getActiveAnalysis().catch(() => null),
             getGithubTokenStatus().catch(() => ({
               configured: false,
               maskedPreview: null,
             })),
             getAppVersion().catch(() => "0.1.0"),
-            listCustomInstrumentIcons().catch(() => ({})),
           ]);
+          if (cancelled) return;
           setInstruments(insts);
           setSampledIds(new Set(sampled));
           setSettings(normalizeSettings(cfg));
-          setAudioDevices(devs);
           setSavedProjects(projects);
           setDrumProfiles(drums);
           setCustomSpots(spots);
           if (active) setActiveAnalysis(active);
           setGithubTokenStatus(ghStatus);
           setAppVersion(version);
-          setCustomInstrumentIcons(customIcons);
           setSettingsLoaded(true);
           void refreshAiStatus();
         }
       } catch (e) {
-        showToast(tRef.current("toast.initFailed", { error: String(e) }));
+        if (!cancelled) {
+          showToast(tRef.current("toast.initFailed", { error: formatError(e) }));
+        }
       }
     })();
-  }, [isOverlayWindow, refreshAiStatus, showToast]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOverlayWindow, refreshAiStatus, showToast, formatError]);
 
   // Silent startup update check (2500ms after initial settings load)
   useEffect(() => {
@@ -532,9 +566,24 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         unlisteners.push(uSettings);
       }
 
+      const uInstruments = await onInstrumentsUpdated(() => {
+        void listInstruments()
+          .then((insts) => {
+            if (!cancelled) setInstruments(insts);
+          })
+          .catch(() => {});
+      });
+      if (cancelled) {
+        uInstruments();
+      } else {
+        unlisteners.push(uInstruments);
+      }
+
       const uIcons = await onInstrumentIconsUpdated(() => {
         void listCustomInstrumentIcons()
-          .then(setCustomInstrumentIcons)
+          .then((icons) => {
+            if (!cancelled) setCustomInstrumentIcons(icons);
+          })
           .catch(() => {});
       });
       if (cancelled) {
@@ -957,9 +1006,13 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   };
 
   const handleUpdateProject = async (next: SkyDuetProject) => {
-    const res = await analyzeProject(next);
-    setActiveAnalysis(res);
-    await refreshSavedProjects();
+    try {
+      const res = await analyzeProject(next);
+      setActiveAnalysis(res);
+      await refreshSavedProjects();
+    } catch (e) {
+      showToast(t("toast.updateProjectFailed", { error: formatError(e) }));
+    }
   };
 
   const handleExportProject = async () => {
@@ -1221,38 +1274,53 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   }, [showToast]);
 
   const handleSaveDrumProfile = async (profile: DrumInstrumentProfile) => {
-    if (isTauriRuntime()) {
-      const updated = await saveDrumProfile(profile);
-      setDrumProfiles(updated);
-      // Re-analyze active project if any track uses this drum so mapping stays synced
-      if (
-        activeAnalysis?.project.tracks.some(
-          (t) => t.mapping.targetInstrumentId === profile.instrumentId
-        )
-      ) {
-        const res = await analyzeProject(activeAnalysis.project);
-        setActiveAnalysis(res);
+    try {
+      if (isTauriRuntime()) {
+        const updated = await saveDrumProfile(profile);
+        setDrumProfiles(updated);
+        // Re-analyze active project if any track uses this drum so mapping stays synced
+        if (
+          activeAnalysis?.project.tracks.some(
+            (tr) => tr.mapping.targetInstrumentId === profile.instrumentId
+          )
+        ) {
+          const res = await analyzeProject(activeAnalysis.project);
+          setActiveAnalysis(res);
+        }
+      } else {
+        setDrumProfiles((prev) => ({
+          ...prev,
+          [profile.instrumentId]: profile,
+        }));
       }
-    } else {
-      setDrumProfiles((prev) => ({ ...prev, [profile.instrumentId]: profile }));
+      showToast(t("toast.drumProfileSaved"));
+    } catch (e) {
+      showToast(t("toast.drumProfileSaveFailed", { error: formatError(e) }));
     }
-    showToast(t("toast.drumProfileSaved"));
   };
 
   const handleSaveCustomSpots = async (spots: CustomRealmSpot[]) => {
-    if (isTauriRuntime()) {
-      const saved = await saveCustomRealmSpots(spots);
-      setCustomSpots(saved);
-    } else {
-      setCustomSpots(spots);
+    try {
+      if (isTauriRuntime()) {
+        const saved = await saveCustomRealmSpots(spots);
+        setCustomSpots(saved);
+      } else {
+        setCustomSpots(spots);
+      }
+      showToast(t("toast.customSpotsSaved"));
+    } catch (e) {
+      showToast(t("toast.customSpotsSaveFailed", { error: formatError(e) }));
     }
-    showToast(t("toast.customSpotsSaved"));
   };
 
   const handleSaveSettings = async (next: AppSettings) => {
     setSettings(next);
     if (isTauriRuntime()) {
-      await saveSettings(next);
+      try {
+        await saveSettings(next);
+      } catch (e) {
+        showToast(t("toast.saveSettingsFailed", { error: formatError(e) }));
+      }
     }
   };
 
@@ -1360,6 +1428,8 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           sustain: res.detectedSupportsSustain ? t("common.yes") : t("common.no"),
         })
       );
+    } catch (e) {
+      showToast(t("toast.autoSampleFailed", { error: formatError(e) }));
     } finally {
       setSamplerProgress(null);
     }
@@ -1395,9 +1465,9 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     if (isTauriRuntime()) {
       setShowPreviewOverlay(false);
       setStandaloneOverlayOpen(true);
-      void setOverlayVisibility(true).catch(() => {
+      void setOverlayVisibility(true).catch((e) => {
         setStandaloneOverlayOpen(false);
-        setShowPreviewOverlay(true);
+        showToast(t("toast.overlayOpenFailed", { error: formatError(e) }));
       });
       return;
     }
@@ -1610,24 +1680,43 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             onUpdateProject={handleUpdateProject}
             onSplitTrack={async (trackId) => {
               if (!activeAnalysis) return;
-              const res = await splitTrack(activeAnalysis.project, trackId);
-              setActiveAnalysis(res);
-              await refreshSavedProjects();
-              showToast(t("toast.trackSplit"));
+              try {
+                const res = await splitTrack(activeAnalysis.project, trackId);
+                setActiveAnalysis(res);
+                await refreshSavedProjects();
+                showToast(t("toast.trackSplit"));
+              } catch (e) {
+                showToast(t("toast.trackSplitFailed", { error: formatError(e) }));
+              }
             }}
             onDuplicateTrack={async (trackId) => {
               if (!activeAnalysis) return;
-              const res = await duplicateTrack(activeAnalysis.project, trackId);
-              setActiveAnalysis(res);
-              await refreshSavedProjects();
-              showToast(t("toast.trackDuplicated"));
+              try {
+                const res = await duplicateTrack(
+                  activeAnalysis.project,
+                  trackId
+                );
+                setActiveAnalysis(res);
+                await refreshSavedProjects();
+                showToast(t("toast.trackDuplicated"));
+              } catch (e) {
+                showToast(
+                  t("toast.trackDuplicateFailed", { error: formatError(e) })
+                );
+              }
             }}
             onMergeTracks={async (trackIds) => {
               if (!activeAnalysis) return;
-              const res = await mergeTracks(activeAnalysis.project, trackIds);
-              setActiveAnalysis(res);
-              await refreshSavedProjects();
-              showToast(t("toast.tracksMerged"));
+              try {
+                const res = await mergeTracks(activeAnalysis.project, trackIds);
+                setActiveAnalysis(res);
+                await refreshSavedProjects();
+                showToast(t("toast.tracksMerged"));
+              } catch (e) {
+                showToast(
+                  t("toast.tracksMergeFailed", { error: formatError(e) })
+                );
+              }
             }}
             onExportProject={handleExportProject}
             onCopyProjectPath={handleCopyProjectPath}
@@ -1644,14 +1733,21 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             sampledIds={sampledIds}
             drumProfiles={drumProfiles}
             customSpots={customSpots}
+            keys15Labels={settings.keys15}
             keys8Labels={settings.keys8}
             samplerProgress={samplerProgress}
             onRegisterInstrument={async (profile) => {
-              const all = await registerCustomInstrument(profile);
-              setInstruments(all);
-              showToast(
-                t("toast.instrumentAdded", { name: instrumentName(profile) })
-              );
+              try {
+                const all = await registerCustomInstrument(profile);
+                setInstruments(all);
+                showToast(
+                  t("toast.instrumentAdded", { name: instrumentName(profile) })
+                );
+              } catch (e) {
+                showToast(
+                  t("toast.instrumentAddFailed", { error: formatError(e) })
+                );
+              }
             }}
             onToggleInstrumentSustain={handleToggleInstrumentSustain}
             onUploadInstrumentIcon={handleUploadInstrumentIcon}
@@ -1766,7 +1862,12 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
 
         {/* Toast Notification */}
         {toast && (
-          <div className="fixed top-4 right-4 z-50 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-3.5 py-2 text-xs shadow-lg">
+          <div
+            data-testid="app-toast"
+            role="status"
+            aria-live="polite"
+            className="fixed top-4 right-4 z-50 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-3.5 py-2 text-xs shadow-lg"
+          >
             {toast}
           </div>
         )}

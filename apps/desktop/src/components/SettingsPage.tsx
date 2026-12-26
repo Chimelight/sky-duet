@@ -51,6 +51,7 @@ import {
   type UpdateProgressStage,
 } from "../types";
 import {
+  formatIpcError,
   getDataDirPath,
   getHotkeyStatuses,
   isRunningAsAdmin,
@@ -350,6 +351,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setRebinding(null);
   };
 
+  const formatError = (err: unknown) =>
+    formatIpcError(err, (command, seconds) =>
+      t("common.ipcTimeout", { command, seconds })
+    );
+
   const handleRunKeyTest = async (grid: "15" | "8") => {
     if (!isTauriRuntime()) {
       setKeyTestMsg(t("settings.keybinds.testDesktopOnly"));
@@ -363,7 +369,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       setKeyTestMsg(t("settings.keybinds.testStarted", { msg }));
     } catch (err) {
       setKeyTestMsg(
-        t("settings.keybinds.testFailed", { error: String(err) })
+        t("settings.keybinds.testFailed", { error: formatError(err) })
       );
     } finally {
       setTestingGrid(null);
@@ -382,7 +388,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       setLogs(lines);
       setLogsExpanded(true);
     } catch (err) {
-      setDiagMsg(t("settings.diag.logsReadFailed", { error: String(err) }));
+      setDiagMsg(
+        t("settings.diag.logsReadFailed", { error: formatError(err) })
+      );
     } finally {
       setLoadingLogs(false);
     }
@@ -397,7 +405,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     try {
       await openDataDir();
     } catch (err) {
-      setDiagMsg(t("settings.diag.openDirFailed", { error: String(err) }));
+      setDiagMsg(
+        t("settings.diag.openDirFailed", { error: formatError(err) })
+      );
     }
   };
 
@@ -1770,6 +1780,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <button
                 type="button"
                 disabled={loadingLogs}
+                data-testid="refresh-logs-btn"
                 onClick={() => void handleRefreshLogs()}
                 className="inline-flex items-center gap-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
               >
@@ -1940,7 +1951,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           </div>
 
           {diagMsg && (
-            <div className="rounded bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-xs text-amber-600 dark:text-amber-400">
+            <div
+              data-testid="diag-error-banner"
+              className="rounded bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-xs text-amber-600 dark:text-amber-400"
+            >
               {diagMsg}
             </div>
           )}

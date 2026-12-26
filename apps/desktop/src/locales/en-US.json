@@ -11,6 +11,7 @@
   "common.quietness.mediumHigh": "Medium-High",
   "common.quietness.medium": "Medium",
   "common.quietness.low": "Low",
+  "common.ipcTimeout": "Request timed out ({{command}}, waited {{seconds}}s). Please retry.",
 
   "drum.role.kick": "Kick",
   "drum.role.snare": "Snare",
@@ -122,6 +123,16 @@
   "toast.instrumentSustainFailed": "Failed to update instrument sustain: {{error}}",
   "toast.diagCopied": "Copied redacted diagnostic summary to clipboard",
   "toast.diagCopyFailed": "Failed to copy diagnostic summary: {{error}}",
+  "toast.overlayOpenFailed": "Failed to open overlay: {{error}}",
+  "toast.saveSettingsFailed": "Failed to save settings: {{error}}",
+  "toast.updateProjectFailed": "Failed to update project: {{error}}",
+  "toast.trackSplitFailed": "Failed to split track: {{error}}",
+  "toast.trackDuplicateFailed": "Failed to duplicate track: {{error}}",
+  "toast.tracksMergeFailed": "Failed to merge tracks: {{error}}",
+  "toast.instrumentAddFailed": "Failed to add instrument: {{error}}",
+  "toast.drumProfileSaveFailed": "Failed to save drum profile: {{error}}",
+  "toast.customSpotsSaveFailed": "Failed to save custom realm spots: {{error}}",
+  "toast.autoSampleFailed": "Auto-sampling failed: {{error}}",
 
   "library.title": "Library",
   "library.subtitle": "Drop MP3 / WAV / FLAC / M4A songs for offline AI multi-track transcription, or import MIDI, Sky Studio sheets, and .skyduet projects",
@@ -324,6 +335,15 @@
   "atlas.drumWizard.previewItem": "{{role}}({{gm}})→#{{pad}}",
   "atlas.drumWizard.resetDefaults": "Reset Defaults",
   "atlas.drumWizard.saveAndGenerate": "Save & Generate GM Map",
+  "atlas.audition.title": "Full-Key Audition · {{name}}",
+  "atlas.audition.subtitle15": "15-Key (3×5) · Click pads or press mapped keys to play (Esc to close)",
+  "atlas.audition.subtitle8": "8-Key (2×4) · Click pads or press mapped keys to play (Esc to close)",
+  "atlas.audition.playScale": "Play All Keys",
+  "atlas.audition.stopScale": "Stop Sequence",
+  "atlas.audition.keyIndex": "Key #{{index}}",
+  "atlas.audition.keyboardHint": "Keyboard input follows your active keybindings. Use Play All Keys to verify recorded samples.",
+  "atlas.audition.rangeLabel": "Range {{range}}",
+  "atlas.audition.percussionLabel": "8-Key Percussion",
 
   "settings.title": "Settings & Calibration",
   "settings.subtitle": "Configure appearance & language, offline AI transcriber, Steam keybinds, WASAPI audio loopback & sync offset, software updates, and diagnostics",
@@ -567,5 +587,7 @@
   "overlay.clickThroughHint": "Click-through locked, press {{hotkey}} to unlock",
   "overlay.samplerProgress": "Sampling key {{current}}/{{total}}",
   "overlay.miniPlayTooltip": "Play / Pause ({{hotkey}})",
-  "overlay.miniStopTooltip": "Emergency Stop ({{hotkey}})"
+  "overlay.miniStopTooltip": "Emergency Stop ({{hotkey}})",
+  "overlay.unknownInstrument": "Unknown Instrument",
+  "overlay.notice.playbackFailed": "Playback action failed: {{error}}"
 }
