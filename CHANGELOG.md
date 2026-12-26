@@ -5,6 +5,8 @@ All notable changes to **SkyDuet** are documented here. Release notes for tagged
 ## [Unreleased]
 
 ### Features
+- **perf/memory**: Eliminated 24/7 `120ms` idle playback snapshot IPC polling via event-driven `skyduet://playback-snapshot` and `skyduet://overlay-visibility` synchronization with single-flight locking and `isPlaybackSnapshotEqual` deduplication, removed redundant custom icon reloads on settings edits and duplicate overlay listeners, memoized `ReleaseNotesView` Markdown parsing and `OverlayView` instrument lookups, added strict LRU sample-pack eviction (`MAX_CACHED_SAMPLE_PACKS = 6`) + idle `AudioContext.suspend()` + `dispose()` to `AuditionEngine`, removed legacy unused `audioEngine.ts`, and added Chromium CDP heap/DOM/listener memory-leak regression gates `E2E-9` and `E2E-10` (Closes #26).
+- **ui**: Swapped sidebar **Overlay** into the upper primary navigation rail (below Atlas) and moved **Settings** to the bottom-left utility footer with consistent styling and `E2E-8` layout regression coverage (Closes #25).
 - **overlay**: Fixed duplicate in-page preview overlay appearing alongside the standalone Tauri overlay window on desktop and added Playwright E2E regression test `E2E-7` (Closes #24).
 - **audition**: Upgraded Studio local audition to a real-time multi-track Web Audio engine (`AuditionEngine`) with seekable timeline, continuous speed slider (`0.50x–2.00x`) + 7 quick presets, instant live mute/solo/speed switching, and clean voice fade-out on seek (Closes #20).
 - **ui**: Separated Normal User Mode (default) and Developer Mode (`developerMode`), organizing raw logs, GitHub PAT config, `.skyduet` disk path/reload, and one-click redacted diagnostic summary copy into the Developer Toolbox while keeping normal feedback redacted (Closes #22).
@@ -28,6 +30,7 @@ All notable changes to **SkyDuet** are documented here. Release notes for tagged
 - **desktop**: Implemented Tauri 2 + React + TypeScript + Tailwind CSS Studio (persistent Library with favorites & export, Studio with mini piano-roll strips, Atlas with 8-key drum tagging wizard & saved realm spots, Settings with 3-second key-sequence self-test & log viewer) and 3-state transparent click-through Overlay synchronized via global shortcuts (`F7`–`F10`, `Alt+[/]`, `Alt+V`) and live Tauri events (`apps/desktop`).
 
 ### Documentation & CI
+- **test/ci**: Enabled `@vitest/coverage-v8` (`pnpm test:coverage`) for core frontend modules (`auditionEngine.ts`, `playbackSnapshot.ts`, `ReleaseNotesView.tsx`) with 75% line/statement/function CI thresholds in `.github/workflows/ci.yml` and expanded `AuditionEngine` behavioral boundary tests covering WAV sample packs, synth timbres, and playback lifecycle (Closes #27).
 - **test/ci**: Built a 4-layer automated test pyramid (Rust DSP/platform regression, cross-platform Ubuntu + Windows Python UTF-8 tests, Vitest frontend unit tests, and Playwright Chromium UI E2E tests) wired into `.github/workflows/ci.yml` (Closes #23).
 - **docs**: Added English `CONTRIBUTING.en.md` with bilingual navigation links across root docs (Closes #7).
 - **docs**: Completed Phase 1–4 documentation suite (research report, instrument & realm key dictionary, PRD V1.0, UI spec, architecture ADR, PoC report, and Windows integration guide).

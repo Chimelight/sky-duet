@@ -42,9 +42,9 @@ jobs:
         working-directory: apps/desktop
         run: pnpm build
 
-      - name: Run frontend unit tests (Vitest)
+      - name: Run frontend unit tests & coverage (Vitest)
         working-directory: apps/desktop
-        run: pnpm test
+        run: pnpm test:coverage
 
       - name: Install Playwright Chromium browser
         working-directory: apps/desktop

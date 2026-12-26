@@ -9,5 +9,19 @@ export default defineConfig({
     exclude: ["e2e/**", "node_modules/**", "dist/**"],
     restoreMocks: true,
     clearMocks: true,
+    coverage: {
+      provider: "v8",
+      reporter: ["text", "json-summary"],
+      include: [
+        "src/lib/auditionEngine.ts",
+        "src/lib/playbackSnapshot.ts",
+        "src/components/ReleaseNotesView.tsx",
+      ],
+      thresholds: {
+        lines: 75,
+        statements: 75,
+        functions: 75,
+      },
+    },
   },
 });
