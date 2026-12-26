@@ -719,7 +719,7 @@ pub mod windows_impl {
                     && stream_start.elapsed() >= Duration::from_millis(pre_action_delay_ms)
                 {
                     action_fired = true;
-                    if let Some(cb) = on_stream_ready.as_deref_mut() {
+                    if let Some(cb) = on_stream_ready.take() {
                         if let Err(err) = cb() {
                             let _ = audio_client.stop_stream();
                             return Err(err);
@@ -747,7 +747,7 @@ pub mod windows_impl {
 
             // Ensure action fires even if deadline was reached extremely quickly
             if !action_fired {
-                if let Some(cb) = on_stream_ready.as_deref_mut() {
+                if let Some(cb) = on_stream_ready.take() {
                     if let Err(err) = cb() {
                         let _ = audio_client.stop_stream();
                         return Err(err);
