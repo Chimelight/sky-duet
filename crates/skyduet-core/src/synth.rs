@@ -1,7 +1,5 @@
 use crate::dsp::midi_to_freq;
-use crate::model::{
-    InstrumentProfile, MappingMode, TrackMappingReport, MAJOR_SCALE_OFFSETS_15,
-};
+use crate::model::{InstrumentProfile, MappingMode, TrackMappingReport, MAJOR_SCALE_OFFSETS_15};
 use std::f64::consts::PI;
 use std::fs::File;
 use std::io::{self, Write};
@@ -145,7 +143,10 @@ fn synthesize_pitched_note(
                 // Warm bowed string / reed harmonic spectrum with subtle vibrato
                 let vib = (2.0 * PI * 5.2 * t).sin() * 0.004 * (t / 0.2).min(1.0);
                 let p = 2.0 * PI * freq * (1.0 + vib) * t;
-                0.55 * p.sin() + 0.28 * (2.0 * p).sin() + 0.12 * (3.0 * p).sin() + 0.05 * (4.0 * p).sin()
+                0.55 * p.sin()
+                    + 0.28 * (2.0 * p).sin()
+                    + 0.12 * (3.0 * p).sin()
+                    + 0.05 * (4.0 * p).sin()
             }
             "handpan" | "bell_soft" => {
                 0.70 * phase.sin() + 0.22 * (2.0 * phase).sin() + 0.08 * (2.98 * phase).sin()
@@ -155,7 +156,10 @@ fn synthesize_pitched_note(
             }
             _ => {
                 // Standard piano / warm plucked
-                0.65 * phase.sin() + 0.24 * (2.0 * phase).sin() + 0.08 * (3.0 * phase).sin() + 0.03 * (4.0 * phase).sin()
+                0.65 * phase.sin()
+                    + 0.24 * (2.0 * phase).sin()
+                    + 0.08 * (3.0 * phase).sin()
+                    + 0.03 * (4.0 * phase).sin()
             }
         };
 
@@ -236,11 +240,11 @@ fn write_wav_mono_16bit(path: &Path, sample_rate: u32, pcm: &[i16]) -> io::Resul
     f.write_all(b"WAVE")?;
     f.write_all(b"fmt ")?;
     f.write_all(&16u32.to_le_bytes())?; // PCM chunk size
-    f.write_all(&1u16.to_le_bytes())?;  // AudioFormat = PCM
-    f.write_all(&1u16.to_le_bytes())?;  // Mono
+    f.write_all(&1u16.to_le_bytes())?; // AudioFormat = PCM
+    f.write_all(&1u16.to_le_bytes())?; // Mono
     f.write_all(&sample_rate.to_le_bytes())?;
     f.write_all(&(sample_rate * 2).to_le_bytes())?; // ByteRate
-    f.write_all(&2u16.to_le_bytes())?;  // BlockAlign
+    f.write_all(&2u16.to_le_bytes())?; // BlockAlign
     f.write_all(&16u16.to_le_bytes())?; // BitsPerSample
     f.write_all(b"data")?;
     f.write_all(&data_bytes.to_le_bytes())?;

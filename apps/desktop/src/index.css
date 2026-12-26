@@ -1,0 +1,60 @@
+@import "tailwindcss";
+
+:root {
+  --bg-surface: #f8fafc;
+  --bg-card: #ffffff;
+  --bg-muted: #f1f5f9;
+  --border-subtle: #e2e8f0;
+  --text-primary: #0f172a;
+  --text-muted: #64748b;
+  --accent-primary: #2563eb;
+  --accent-primary-fg: #ffffff;
+  --status-ready: #2563eb;
+  --status-ok: #10b981;
+  --status-warn: #f59e0b;
+  --status-danger: #ef4444;
+  --overlay-opacity: 0.86;
+}
+
+.dark {
+  --bg-surface: #0b0f17;
+  --bg-card: #111827;
+  --bg-muted: #1e293b;
+  --border-subtle: rgba(255, 255, 255, 0.1);
+  --text-primary: #f8fafc;
+  --text-muted: #94a3b8;
+  --accent-primary: #3b82f6;
+  --accent-primary-fg: #ffffff;
+  --status-ready: #3b82f6;
+  --status-ok: #34d399;
+  --status-warn: #fbbf24;
+  --status-danger: #f87171;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-family:
+    "Microsoft YaHei UI",
+    "Segoe UI",
+    -apple-system,
+    BlinkMacSystemFont,
+    "PingFang SC",
+    sans-serif;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  -webkit-font-smoothing: antialiased;
+}
+
+body.overlay-mode,
+body.overlay-mode #root {
+  background: transparent !important;
+}
+
+.font-mono-num {
+  font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}

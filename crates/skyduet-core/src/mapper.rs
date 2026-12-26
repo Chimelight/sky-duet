@@ -155,7 +155,12 @@ pub fn refresh_clip_anchor_order(project: &mut SkyDuetProject) -> Option<(String
         .enumerate()
         .filter(|(_, t)| !t.muted && !t.source_notes.is_empty())
         .map(|(idx, t)| {
-            let first = t.source_notes.iter().map(|n| n.time_ms).min().unwrap_or(u64::MAX);
+            let first = t
+                .source_notes
+                .iter()
+                .map(|n| n.time_ms)
+                .min()
+                .unwrap_or(u64::MAX);
             let prio = match t.role {
                 TrackRole::Melody => 0,
                 TrackRole::Harmony => 1,
@@ -191,9 +196,7 @@ pub fn map_track(
     sustain_gap_ms: u64,
 ) -> TrackMappingReport {
     match track.mapping.mode {
-        MappingMode::Melody15Key => {
-            map_melody_15key(track, instrument, tuning, sustain_gap_ms)
-        }
+        MappingMode::Melody15Key => map_melody_15key(track, instrument, tuning, sustain_gap_ms),
         MappingMode::Pitched8Key => map_pitched_8key(track, instrument, tuning),
         MappingMode::GmDrum8Key => map_gm_drum_8key(track, instrument, bpm),
         MappingMode::MelodyToDrum8Key => map_melody_to_drum_8key(track, instrument, bpm),
@@ -320,9 +323,7 @@ fn choose_best_octave_shift(notes: &[SourceNote], min_midi: i16, max_midi: i16) 
         } else {
             0.0
         };
-        if in_range > best_in_range
-            || (in_range == best_in_range && avg_dist < best_center_dist)
-        {
+        if in_range > best_in_range || (in_range == best_in_range && avg_dist < best_center_dist) {
             best_in_range = in_range;
             best_center_dist = avg_dist;
             best_shift = shift;

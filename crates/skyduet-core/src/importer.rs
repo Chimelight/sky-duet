@@ -106,8 +106,7 @@ impl ScoreImporter for MidiImporter {
                                     .or_default()
                                     .push((abs_tick, vel.as_int()));
                             }
-                            MidiMessage::NoteOff { key, .. }
-                            | MidiMessage::NoteOn { key, .. } => {
+                            MidiMessage::NoteOff { key, .. } | MidiMessage::NoteOn { key, .. } => {
                                 if let Some(stack) = active_notes.get_mut(&(ch, key.as_int())) {
                                     if let Some((start_tick, vel)) = stack.pop() {
                                         let start_ms =
@@ -391,8 +390,8 @@ impl ScoreImporter for SkyJsonImporter {
             .trim();
 
         let song: SkyStudioSong = if text.starts_with('[') {
-            let mut list: Vec<SkyStudioSong> = serde_json::from_str(text)
-                .map_err(|e| ImportError::SkyJsonParse(e.to_string()))?;
+            let mut list: Vec<SkyStudioSong> =
+                serde_json::from_str(text).map_err(|e| ImportError::SkyJsonParse(e.to_string()))?;
             if list.is_empty() {
                 return Err(ImportError::NoPlayableNotes);
             }
@@ -426,7 +425,11 @@ impl ScoreImporter for SkyJsonImporter {
             return Err(ImportError::NoPlayableNotes);
         }
         notes.sort_by_key(|n| (n.time_ms, n.midi.unwrap_or(0)));
-        let duration_ms = notes.iter().map(|n| n.time_ms + n.duration_ms).max().unwrap_or(0);
+        let duration_ms = notes
+            .iter()
+            .map(|n| n.time_ms + n.duration_ms)
+            .max()
+            .unwrap_or(0);
 
         let project = SkyDuetProject {
             schema_version: SCHEMA_VERSION.to_string(),

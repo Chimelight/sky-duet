@@ -28,11 +28,11 @@ pub fn recommend_highlights(project: &SkyDuetProject, top_k: usize) -> Vec<Highl
 
     let beat_ms = 60_000.0 / project.meta.bpm.max(40.0);
     let bar_ms = (beat_ms * 4.0).round().max(1_000.0) as u64;
-    let step_ms = bar_ms.min(2_000).max(1_000);
+    let step_ms = bar_ms.clamp(1_000, 2_000);
 
     // Precompute coarse 4-second melodic interval profiles for chorus self-similarity
     let seg_len_ms: u64 = 4_000;
-    let num_segs = ((total_ms + seg_len_ms - 1) / seg_len_ms) as usize;
+    let num_segs = total_ms.div_ceil(seg_len_ms) as usize;
     let seg_profiles: Vec<[f64; 12]> = (0..num_segs)
         .map(|s| {
             let s_start = (s as u64) * seg_len_ms;
@@ -79,8 +79,7 @@ pub fn recommend_highlights(project: &SkyDuetProject, top_k: usize) -> Vec<Highl
             let density_score = (raw_density / max_raw_density).clamp(0.0, 1.0);
 
             let seg_start = (s_ms / seg_len_ms) as usize;
-            let seg_end = ((e_ms + seg_len_ms - 1) / seg_len_ms)
-                .min(num_segs as u64) as usize;
+            let seg_end = e_ms.div_ceil(seg_len_ms).min(num_segs as u64) as usize;
             let chorus_score = if seg_end > seg_start {
                 let sum: f64 = seg_chorus[seg_start..seg_end].iter().sum();
                 (sum / ((seg_end - seg_start) as f64)).clamp(0.0, 1.0)
@@ -96,7 +95,8 @@ pub fn recommend_highlights(project: &SkyDuetProject, top_k: usize) -> Vec<Highl
                 + 0.20 * richness_score
                 + 0.15 * boundary_score;
 
-            let reason = describe_reason(density_score, chorus_score, richness_score, boundary_score);
+            let reason =
+                describe_reason(density_score, chorus_score, richness_score, boundary_score);
             HighlightCandidate {
                 rank: 0,
                 start_ms: s_ms,
@@ -123,9 +123,9 @@ pub fn recommend_highlights(project: &SkyDuetProject, top_k: usize) -> Vec<Highl
         if selected.len() >= top_k {
             break;
         }
-        let overlaps = selected
-            .iter()
-            .any(|kept| overlap_ratio(kept.start_ms, kept.end_ms, cand.start_ms, cand.end_ms) >= 0.50);
+        let overlaps = selected.iter().any(|kept| {
+            overlap_ratio(kept.start_ms, kept.end_ms, cand.start_ms, cand.end_ms) >= 0.50
+        });
         if !overlaps {
             let mut item = cand;
             item.rank = selected.len() + 1;
@@ -142,7 +142,11 @@ fn build_chroma_vector(project: &SkyDuetProject, start_ms: u64, end_ms: u64) -> 
         if t.muted || t.source_kind != SourceKind::Pitched {
             continue;
         }
-        let weight = if t.role == TrackRole::Melody { 2.5 } else { 1.0 };
+        let weight = if t.role == TrackRole::Melody {
+            2.5
+        } else {
+            1.0
+        };
         for n in &t.source_notes {
             if n.time_ms >= start_ms && n.time_ms < end_ms {
                 if let Some(m) = n.midi {

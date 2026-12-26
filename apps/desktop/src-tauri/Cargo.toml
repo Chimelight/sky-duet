@@ -1,0 +1,18 @@
+[package]
+name = "skyduet-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SkyDuet desktop application (Tauri 2)"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+skyduet-core = { path = "../../../crates/skyduet-core" }
+skyduet-platform = { path = "../../../crates/skyduet-platform" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+midly = "0.5"

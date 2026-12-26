@@ -1,5 +1,9 @@
 [workspace]
-members = ["crates/skyduet-core"]
+members = [
+    "crates/skyduet-core",
+    "crates/skyduet-platform",
+    "apps/desktop/src-tauri",
+]
 resolver = "2"
 
 [workspace.package]

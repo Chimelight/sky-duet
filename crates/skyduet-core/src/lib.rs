@@ -9,9 +9,7 @@ pub mod synth;
 
 #[cfg(test)]
 mod tests {
-    use crate::dsp::{
-        detect_pitch_yin, detect_sustain_capability, midi_to_freq, AudioSyncTrigger,
-    };
+    use crate::dsp::{detect_pitch_yin, detect_sustain_capability, midi_to_freq, AudioSyncTrigger};
     use crate::highlight::recommend_highlights;
     use crate::importer::{MidiImporter, ScoreImporter, SkyJsonImporter};
     use crate::instruments::InstrumentRegistry;
@@ -36,7 +34,9 @@ mod tests {
         let beat = tpb as u32; // 500ms at 120 BPM
 
         // F Major scale MIDI notes: F4=65, G4=67, A4=69, Bb4=70, C5=72, D5=74, E5=76, F5=77
-        let chorus_melody = [65u8, 69, 72, 77, 76, 74, 72, 69, 70, 69, 67, 65, 67, 69, 72, 70];
+        let chorus_melody = [
+            65u8, 69, 72, 77, 76, 74, 72, 69, 70, 69, 67, 65, 67, 69, 72, 70,
+        ];
         let verse_melody = [65u8, 67, 69, 65, 67, 69, 70, 69];
 
         // Track 0: Tempo + Piano
@@ -60,7 +60,7 @@ mod tests {
 
         // Add notes at absolute beats then convert to deltas
         let mut piano_abs: Vec<(u32, u32, u8)> = Vec::new(); // (start_tick, dur_tick, midi)
-        // Intro (beats 0..40, sparse half notes)
+                                                             // Intro (beats 0..40, sparse half notes)
         for b in (0..40).step_by(4) {
             piano_abs.push((b * beat, beat * 2, 65));
         }
@@ -147,7 +147,7 @@ mod tests {
             for i in 0..16u32 {
                 let tick = (chorus_start + i * 4) * beat;
                 // Deliberate back-to-back identical note F5 (77) to verify sustain gap enforcement
-                let pitch = if i % 2 == 0 { 77 } else { 77 };
+                let pitch = 77u8;
                 violin_abs.push((tick, beat * 4, pitch));
             }
         }
@@ -243,7 +243,10 @@ mod tests {
 
         assert_eq!(project.tracks.len(), 3);
         assert_eq!(project.tracks[1].source_kind, SourceKind::GmPercussion);
-        assert_eq!(project.tracks[2].mapping.target_instrument_id, "violin_triumph");
+        assert_eq!(
+            project.tracks[2].mapping.target_instrument_id,
+            "violin_triumph"
+        );
 
         // 1. Optimal key detection should discover F Major (key_index = 5) with 100% hit rate
         let key_analysis = find_optimal_major_key(&project.tracks);
@@ -267,8 +270,7 @@ mod tests {
         assert!(anchor.is_some());
 
         // 3. Slice & trim tracks, verify violin sustain gap enforcement (>= 35ms)
-        let (sliced, _trimmed) =
-            slice_and_trim_tracks(&project.tracks, top.start_ms, top.end_ms);
+        let (sliced, _trimmed) = slice_and_trim_tracks(&project.tracks, top.start_ms, top.end_ms);
         let violin_inst = reg.get("violin_triumph").unwrap();
         let violin_rep = map_track(&sliced[2], violin_inst, &project.tuning, 120.0, 35);
         assert!(!violin_rep.events.is_empty());
@@ -277,7 +279,11 @@ mod tests {
                 let gap = pair[1]
                     .time_ms
                     .saturating_sub(pair[0].time_ms + pair[0].duration_ms);
-                assert!(gap >= 35, "Expected sustain release gap >= 35ms, got {}", gap);
+                assert!(
+                    gap >= 35,
+                    "Expected sustain release gap >= 35ms, got {}",
+                    gap
+                );
             }
         }
 
@@ -333,11 +339,41 @@ mod tests {
                 melody_to_drum_strategy: None,
             },
             source_notes: vec![
-                SourceNote { time_ms: 0, duration_ms: 400, midi: Some(48), gm_drum: None, velocity: 90 },
-                SourceNote { time_ms: 0, duration_ms: 400, midi: Some(55), gm_drum: None, velocity: 80 },
-                SourceNote { time_ms: 0, duration_ms: 400, midi: Some(60), gm_drum: None, velocity: 80 },
-                SourceNote { time_ms: 0, duration_ms: 400, midi: Some(64), gm_drum: None, velocity: 85 },
-                SourceNote { time_ms: 0, duration_ms: 400, midi: Some(72), gm_drum: None, velocity: 100 },
+                SourceNote {
+                    time_ms: 0,
+                    duration_ms: 400,
+                    midi: Some(48),
+                    gm_drum: None,
+                    velocity: 90,
+                },
+                SourceNote {
+                    time_ms: 0,
+                    duration_ms: 400,
+                    midi: Some(55),
+                    gm_drum: None,
+                    velocity: 80,
+                },
+                SourceNote {
+                    time_ms: 0,
+                    duration_ms: 400,
+                    midi: Some(60),
+                    gm_drum: None,
+                    velocity: 80,
+                },
+                SourceNote {
+                    time_ms: 0,
+                    duration_ms: 400,
+                    midi: Some(64),
+                    gm_drum: None,
+                    velocity: 85,
+                },
+                SourceNote {
+                    time_ms: 0,
+                    duration_ms: 400,
+                    midi: Some(72),
+                    gm_drum: None,
+                    velocity: 100,
+                },
             ],
         };
 
@@ -415,8 +451,16 @@ mod tests {
             })
             .collect();
 
-        assert!(detect_sustain_capability(&sustained, sr).unwrap().supports_sustain);
-        assert!(!detect_sustain_capability(&plucked, sr).unwrap().supports_sustain);
+        assert!(
+            detect_sustain_capability(&sustained, sr)
+                .unwrap()
+                .supports_sustain
+        );
+        assert!(
+            !detect_sustain_capability(&plucked, sr)
+                .unwrap()
+                .supports_sustain
+        );
     }
 
     #[test]
@@ -439,14 +483,16 @@ mod tests {
         let hit_sample = (sr as usize) * 45 / 10; // 4500ms
         for i in 0..((sr as usize) / 2) {
             let t = (i as f64) / (sr as f64);
-            pcm[hit_sample + i] +=
-                (0.55 * (2.0 * PI * f_anchor * t).sin() + 0.2 * (2.0 * PI * 2.0 * f_anchor * t).sin())
-                    as f32;
+            pcm[hit_sample + i] += (0.55 * (2.0 * PI * f_anchor * t).sin()
+                + 0.2 * (2.0 * PI * 2.0 * f_anchor * t).sin())
+                as f32;
         }
 
         // User configured -35ms latency compensation (fire 35ms earlier)
         let trigger = AudioSyncTrigger::new(f_anchor, 3_000, -35, sr);
-        let hit = trigger.scan_stream(&pcm).expect("must trigger on anchor note");
+        let hit = trigger
+            .scan_stream(&pcm)
+            .expect("must trigger on anchor note");
 
         // Must NOT false-trigger during the 4500ms noisy silence
         assert!(
@@ -486,9 +532,27 @@ mod tests {
                 melody_to_drum_strategy: None,
             },
             source_notes: vec![
-                SourceNote { time_ms: 0, duration_ms: 300, midi: Some(50), gm_drum: None, velocity: 90 }, // D3 -> key 0
-                SourceNote { time_ms: 300, duration_ms: 300, midi: Some(60), gm_drum: None, velocity: 90 }, // C4 -> key 2
-                SourceNote { time_ms: 600, duration_ms: 300, midi: Some(72), gm_drum: None, velocity: 90 }, // C5 -> key 7
+                SourceNote {
+                    time_ms: 0,
+                    duration_ms: 300,
+                    midi: Some(50),
+                    gm_drum: None,
+                    velocity: 90,
+                }, // D3 -> key 0
+                SourceNote {
+                    time_ms: 300,
+                    duration_ms: 300,
+                    midi: Some(60),
+                    gm_drum: None,
+                    velocity: 90,
+                }, // C4 -> key 2
+                SourceNote {
+                    time_ms: 600,
+                    duration_ms: 300,
+                    midi: Some(72),
+                    gm_drum: None,
+                    velocity: 90,
+                }, // C5 -> key 7
             ],
         };
         let tuning = TuningConfig {

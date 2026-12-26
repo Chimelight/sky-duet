@@ -68,17 +68,16 @@ pub fn detect_pitch_yin(samples: &[f32], sample_rate: u32) -> Option<PitchDetect
         Some(t) => t,
         None => {
             // Fallback to global minimum in [min_tau, max_tau]
-            (min_tau..max_tau)
-                .min_by(|&a, &b| {
-                    cmndf[a]
-                        .partial_cmp(&cmndf[b])
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })?
+            (min_tau..max_tau).min_by(|&a, &b| {
+                cmndf[a]
+                    .partial_cmp(&cmndf[b])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })?
         }
     };
 
     // Parabolic interpolation around tau_idx for sub-sample precision
-    let refined_tau = if tau_idx > 1 && tau_idx + 1 <= max_tau {
+    let refined_tau = if tau_idx > 1 && tau_idx < max_tau {
         let s0 = cmndf[tau_idx - 1];
         let s1 = cmndf[tau_idx];
         let s2 = cmndf[tau_idx + 1];
@@ -173,7 +172,12 @@ pub struct SyncTriggerHit {
 }
 
 impl AudioSyncTrigger {
-    pub fn new(target_freq_hz: f64, anchor_time_ms: u64, user_offset_ms: i64, sample_rate: u32) -> Self {
+    pub fn new(
+        target_freq_hz: f64,
+        anchor_time_ms: u64,
+        user_offset_ms: i64,
+        sample_rate: u32,
+    ) -> Self {
         Self {
             target_freq_hz,
             anchor_time_ms,
@@ -188,7 +192,7 @@ impl AudioSyncTrigger {
     pub fn scan_stream(&self, samples: &[f32]) -> Option<SyncTriggerHit> {
         let sr = self.sample_rate as usize;
         let frame_len = (sr * 25) / 1000; // 25ms analysis frame
-        let hop_len = (sr * 10) / 1000;   // 10ms hop step
+        let hop_len = (sr * 10) / 1000; // 10ms hop step
         if samples.len() < frame_len {
             return None;
         }
@@ -202,11 +206,8 @@ impl AudioSyncTrigger {
                 + goertzel_power(frame, self.target_freq_hz * 2.0, self.sample_rate)
                 + goertzel_power(frame, self.target_freq_hz * 3.0, self.sample_rate);
 
-            let total_energy = frame
-                .iter()
-                .map(|&s| (s as f64) * (s as f64))
-                .sum::<f64>()
-                / (frame.len() as f64);
+            let total_energy =
+                frame.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / (frame.len() as f64);
 
             // Narrowband ratio against broadband noise floor
             let noise_floor = (total_energy - target_energy).max(1e-7);

@@ -3,9 +3,7 @@ use std::collections::BTreeMap;
 
 pub const SCHEMA_VERSION: &str = "1.1";
 
-pub const MAJOR_SCALE_OFFSETS_15: [u8; 15] = [
-    0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23, 24,
-];
+pub const MAJOR_SCALE_OFFSETS_15: [u8; 15] = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23, 24];
 
 pub const MAJOR_PITCH_CLASSES: [u8; 7] = [0, 2, 4, 5, 7, 9, 11];
 

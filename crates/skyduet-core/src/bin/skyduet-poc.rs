@@ -1,6 +1,4 @@
-use midly::{
-    Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind,
-};
+use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
 use skyduet_core::highlight::recommend_highlights;
 use skyduet_core::importer::{MidiImporter, ScoreImporter, SkyJsonImporter};
 use skyduet_core::instruments::InstrumentRegistry;
@@ -171,20 +169,42 @@ fn main() {
     let track_refs: Vec<_> = project.tracks.iter().collect();
     let solo_track = solo_mixdown(&track_refs, 4, 35);
     let piano_inst = registry.get("piano_standard").unwrap();
-    let solo_rep = map_track(&solo_track, piano_inst, &project.tuning, project.meta.bpm, 35);
+    let solo_rep = map_track(
+        &solo_track,
+        piano_inst,
+        &project.tuning,
+        project.meta.bpm,
+        35,
+    );
     let solo_wav = out_dir.join("solo_full_preview.wav");
-    let solo_dur = render_mixdown_wav(&[(&solo_rep, piano_inst)], project.tuning.target_key, &solo_wav)
-        .expect("Failed to render solo WAV");
+    let solo_dur = render_mixdown_wav(
+        &[(&solo_rep, piano_inst)],
+        project.tuning.target_key,
+        &solo_wav,
+    )
+    .expect("Failed to render solo WAV");
 
     // 7. Save .skyduet v1.1 project JSON
     let json_path = out_dir.join("project_export.skyduet");
     let json_text = serde_json::to_string_pretty(&project).unwrap();
     fs::write(&json_path, json_text).expect("Failed to write .skyduet JSON");
 
-    println!("\n[5] Generated Artifacts (Key = {} Major):", KEY_NAMES[project.tuning.target_key as usize]);
+    println!(
+        "\n[5] Generated Artifacts (Key = {} Major):",
+        KEY_NAMES[project.tuning.target_key as usize]
+    );
     println!("  - Project JSON : {}", Path::new(&json_path).display());
-    println!("  - Duet Preview : {} ({:.1}s)", duet_wav.display(), duet_dur as f64 / 1000.0);
-    println!("  - Solo Preview : {} ({:.1}s, {} notes)", solo_wav.display(), solo_dur as f64 / 1000.0, solo_rep.mapped_notes);
+    println!(
+        "  - Duet Preview : {} ({:.1}s)",
+        duet_wav.display(),
+        duet_dur as f64 / 1000.0
+    );
+    println!(
+        "  - Solo Preview : {} ({:.1}s, {} notes)",
+        solo_wav.display(),
+        solo_dur as f64 / 1000.0,
+        solo_rep.mapped_notes
+    );
     println!("============================================================");
 }
 
@@ -198,8 +218,7 @@ fn build_rich_demo_midi() -> Vec<u8> {
     // Canon/Pop-like warm progression: F -> C -> Dm -> Am -> Bb -> F -> Gm -> C
     let prog_roots = [53u8, 48, 50, 45, 46, 53, 55, 48];
     let chorus_phrase = [
-        72u8, 74, 72, 69, 70, 72, 69, 65,
-        74, 76, 77, 74, 72, 70, 69, 72,
+        72u8, 74, 72, 69, 70, 72, 69, 65, 74, 76, 77, 74, 72, 70, 69, 72,
     ];
     let verse_phrase = [65u8, 67, 69, 65, 67, 69, 70, 69];
 

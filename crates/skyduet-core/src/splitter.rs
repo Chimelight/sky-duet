@@ -1,6 +1,4 @@
-use crate::model::{
-    MappingMode, SourceKind, SourceNote, Track, TrackMapping, TrackRole,
-};
+use crate::model::{MappingMode, SourceKind, SourceNote, Track, TrackMapping, TrackRole};
 
 /// Splits a single dense piano track into up to 3 independent tracks:
 /// Melody (Skyline highest smooth voice), Bass (lowest root), and Inner Harmony.
@@ -164,11 +162,7 @@ pub fn merge_tracks(tracks: &[&Track], new_id: &str, new_name: &str) -> Track {
 /// Combines selected pitched tracks into a single clean solo track for Public Live Full-Song mode.
 /// Enforces max concurrent notes per cluster, prioritizing highest melody note and lowest bass root,
 /// while removing duplicate pitch classes when over limit.
-pub fn solo_mixdown(
-    tracks: &[&Track],
-    max_concurrent: usize,
-    cluster_window_ms: u64,
-) -> Track {
+pub fn solo_mixdown(tracks: &[&Track], max_concurrent: usize, cluster_window_ms: u64) -> Track {
     let limit = max_concurrent.max(1);
     let mut all_notes: Vec<SourceNote> = tracks
         .iter()
@@ -261,11 +255,7 @@ fn group_into_clusters(notes: &[SourceNote], window_ms: u64) -> Vec<Vec<SourceNo
 }
 
 fn pick_melody_index(cluster: &[SourceNote], prev_melody: Option<i16>) -> usize {
-    let max_midi = cluster
-        .iter()
-        .filter_map(|n| n.midi)
-        .max()
-        .unwrap_or(60) as i16;
+    let max_midi = cluster.iter().filter_map(|n| n.midi).max().unwrap_or(60) as i16;
 
     // Skyline: highest pitch, unless another note within 3 semitones of top is much closer to prev_melody
     let mut best_idx = 0usize;
