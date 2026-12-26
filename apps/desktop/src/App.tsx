@@ -306,6 +306,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   const samplerClearTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const snapshotInFlightRef = useRef(false);
+  const aiStatusReqSeqRef = useRef(0);
 
   useEffect(() => {
     onLocaleChange(settings.locale ?? "system");
@@ -333,10 +334,14 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
 
   const refreshAiStatus = useCallback(async (forceRefresh = false) => {
     if (!isTauriRuntime()) return null;
+    const reqSeq = ++aiStatusReqSeqRef.current;
     try {
       const status = forceRefresh
         ? await refreshAiTranscriberStatus(true)
         : await getAiTranscriberStatus();
+      if (reqSeq !== aiStatusReqSeqRef.current) {
+        return null;
+      }
       setAiStatus(status);
       return status;
     } catch {
@@ -668,6 +673,20 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             return;
           }
 
+          // Invalidate any pre-completion in-flight refreshAiStatus() so a late
+          // `busy: true` / `installing: true` response cannot overwrite this
+          // terminal state, and immediately clear the corresponding flag locally.
+          aiStatusReqSeqRef.current += 1;
+          setAiStatus((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  busy: ev.task === "transcribe" ? false : prev.busy,
+                  installing: ev.task === "install" ? false : prev.installing,
+                }
+              : prev
+          );
+
           if (ev.task === "install") {
             void refreshAiStatus();
             if (ev.error) {
@@ -906,6 +925,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     }
     try {
       const result = await uninstallAiTranscriber();
+      aiStatusReqSeqRef.current += 1;
       setAiStatus(result.status);
       setAiLastError(null);
       showToast(

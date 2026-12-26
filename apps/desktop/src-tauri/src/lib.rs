@@ -2670,6 +2670,22 @@ impl Drop for AtomicFlagGuard {
     }
 }
 
+/// Runs an AI background task while holding `guard`, ensuring the guard (and its
+/// underlying `AtomicBool` busy/installing flag) is dropped BEFORE `emit_final`
+/// broadcasts the terminal `done: true` event. If `work` panics, `guard` is still
+/// released automatically during unwinding.
+fn run_guarded_ai_task<W, E>(guard: AtomicFlagGuard, work: W, emit_final: E)
+where
+    W: FnOnce() -> AiProgressEvent,
+    E: FnOnce(AiProgressEvent),
+{
+    let final_event = {
+        let _guard = guard;
+        work()
+    };
+    emit_final(final_event);
+}
+
 fn sanitize_cache_filename(raw: &str) -> String {
     let base = PathBuf::from(raw)
         .file_name()
@@ -2756,48 +2772,75 @@ fn install_ai_transcriber(
         options.use_china_mirror, options.enable_cuda, ai_shared_dir
     ));
 
+    let installing_guard = AtomicFlagGuard(installing_flag);
     thread::spawn(move || {
-        let _guard = AtomicFlagGuard(installing_flag);
-        let result = install_runtime_with_shared(
-            &data_dir,
-            ai_shared_dir.as_deref(),
-            &options,
-            &cancel_flag,
-            |ev| {
-                let _ = app.emit("skyduet://ai-progress", &ev);
-            },
-        );
-
-        match result {
-            Ok(status) => {
-                if let Some(st) = app.try_state::<SharedAppState>() {
-                    st.logger.info(&format!(
-                        "AI transcriber runtime installed successfully (demucs={}, basic_pitch={}, onnx={}, gpu={})",
-                        status.has_demucs, status.has_basic_pitch, status.has_onnx, status.gpu_available
-                    ));
-                }
-            }
-            Err(err) => {
-                let err_msg = err.to_string();
-                if let Some(st) = app.try_state::<SharedAppState>() {
-                    st.logger.warn(&format!(
-                        "AI transcriber install aborted/failed: {}",
-                        err_msg
-                    ));
-                }
-                let _ = app.emit(
-                    "skyduet://ai-progress",
-                    &AiProgressEvent {
-                        task: "install".to_string(),
-                        stage: "error".to_string(),
-                        progress: 0,
-                        message: err_msg.clone(),
-                        done: true,
-                        error: Some(err_msg),
+        let emit_app = app.clone();
+        run_guarded_ai_task(
+            installing_guard,
+            move || {
+                let mut deferred_done_event: Option<AiProgressEvent> = None;
+                let result = install_runtime_with_shared(
+                    &data_dir,
+                    ai_shared_dir.as_deref(),
+                    &options,
+                    &cancel_flag,
+                    |ev| {
+                        // Hold terminal progress events until `ai_installing` has been cleared.
+                        if ev.stage == "error" {
+                            // Error will be emitted as the final `done: true` event after guard drop.
+                        } else if ev.stage == "done" || ev.done {
+                            deferred_done_event = Some(ev);
+                        } else {
+                            let _ = app.emit("skyduet://ai-progress", &ev);
+                        }
                     },
                 );
-            }
-        }
+
+                match result {
+                    Ok(status) => {
+                        if let Some(st) = app.try_state::<SharedAppState>() {
+                            st.logger.info(&format!(
+                                "AI transcriber runtime installed successfully (demucs={}, basic_pitch={}, onnx={}, gpu={})",
+                                status.has_demucs, status.has_basic_pitch, status.has_onnx, status.gpu_available
+                            ));
+                        }
+                        deferred_done_event
+                            .map(|mut ev| {
+                                ev.done = true;
+                                ev
+                            })
+                            .unwrap_or(AiProgressEvent {
+                                task: "install".to_string(),
+                                stage: "done".to_string(),
+                                progress: 100,
+                                message: status.message,
+                                done: true,
+                                error: None,
+                            })
+                    }
+                    Err(err) => {
+                        let err_msg = err.to_string();
+                        if let Some(st) = app.try_state::<SharedAppState>() {
+                            st.logger.warn(&format!(
+                                "AI transcriber install aborted/failed: {}",
+                                err_msg
+                            ));
+                        }
+                        AiProgressEvent {
+                            task: "install".to_string(),
+                            stage: "error".to_string(),
+                            progress: 0,
+                            message: err_msg.clone(),
+                            done: true,
+                            error: Some(err_msg),
+                        }
+                    }
+                }
+            },
+            move |final_event| {
+                let _ = emit_app.emit("skyduet://ai-progress", &final_event);
+            },
+        );
     });
 
     Ok("已启动 AI 扒谱插件后台安装任务".to_string())
@@ -2824,144 +2867,146 @@ fn spawn_audio_transcribe_task(
     ));
 
     thread::spawn(move || {
-        let _guard = busy_guard;
-        let cache_dir = data_dir.join("audio_cache");
-        let _ = fs::create_dir_all(&cache_dir);
-        let safe_stem = sanitize_cache_filename(&title);
-        let output_midi_path = cache_dir.join(format!("{}_{}.mid", now_epoch_millis(), safe_stem));
+        let emit_app = app.clone();
+        run_guarded_ai_task(
+            busy_guard,
+            move || {
+                let cache_dir = data_dir.join("audio_cache");
+                let _ = fs::create_dir_all(&cache_dir);
+                let safe_stem = sanitize_cache_filename(&title);
+                let output_midi_path =
+                    cache_dir.join(format!("{}_{}.mid", now_epoch_millis(), safe_stem));
 
-        let _ = app.emit(
-            "skyduet://ai-progress",
-            &AiProgressEvent {
-                task: "transcribe".to_string(),
-                stage: "decoding".to_string(),
-                progress: 2,
-                message: format!("正在启动 AI 扒谱引擎：{}", title),
-                done: false,
-                error: None,
-            },
-        );
-
-        let transcribe_res = run_transcribe_audio_with_shared(
-            &data_dir,
-            ai_shared_dir.as_deref(),
-            &input_audio_path,
-            &output_midi_path,
-            &options,
-            &cancel_flag,
-            |ev| {
-                // Hold the final "done" event until MIDI is imported into SkyDuet project store.
-                if ev.stage == "done" {
-                    let _ = app.emit(
-                        "skyduet://ai-progress",
-                        &AiProgressEvent {
-                            task: "transcribe".to_string(),
-                            stage: "importing".to_string(),
-                            progress: 96,
-                            message: "AI 扒谱完成，正在自动导入曲库并分析最优调性...".to_string(),
-                            done: false,
-                            error: None,
-                        },
-                    );
-                } else if ev.stage != "error" {
-                    let _ = app.emit("skyduet://ai-progress", &ev);
-                }
-            },
-        );
-
-        let midi_path = match transcribe_res {
-            Ok(p) => p,
-            Err(err) => {
-                let err_msg = err.to_string();
-                if let Some(st) = app.try_state::<SharedAppState>() {
-                    st.logger.warn(&format!(
-                        "AI audio transcription failed/cancelled: {}",
-                        err_msg
-                    ));
-                }
                 let _ = app.emit(
                     "skyduet://ai-progress",
                     &AiProgressEvent {
                         task: "transcribe".to_string(),
-                        stage: "error".to_string(),
-                        progress: 0,
-                        message: err_msg.clone(),
-                        done: true,
-                        error: Some(err_msg),
-                    },
-                );
-                return;
-            }
-        };
-
-        let import_result: Result<ProjectAnalysisResponse, String> = (|| {
-            let bytes =
-                fs::read(&midi_path).map_err(|e| format!("读取 AI 生成 MIDI 文件失败: {}", e))?;
-            let mut project = MidiImporter
-                .import_bytes(&title, &bytes)
-                .map_err(|e| format!("解析 AI 生成 MIDI 失败: {}", e))?;
-
-            let key_info = find_optimal_major_key(&project.tracks);
-            project.tuning.target_key = key_info.best_key;
-            let highlights = recommend_highlights(&project, 3);
-            if let Some(top) = highlights.first() {
-                project.duet_clip.start_ms = top.start_ms;
-                project.duet_clip.end_ms = top.end_ms;
-            }
-
-            let state = app.state::<SharedAppState>();
-            if let Ok(mut id_guard) = state.active_project_id.lock() {
-                *id_guard = None;
-            }
-            analyze_and_store(&app, project, None, &state)
-        })();
-
-        match import_result {
-            Ok(analysis) => {
-                if let Some(st) = app.try_state::<SharedAppState>() {
-                    st.logger.info(&format!(
-                        "AI transcribed audio imported into library: title='{}', tracks={}, best_key={}",
-                        analysis.project.meta.title,
-                        analysis.project.tracks.len(),
-                        analysis.best_key_name
-                    ));
-                }
-                let _ = app.emit(
-                    "skyduet://ai-progress",
-                    &AiProgressEvent {
-                        task: "transcribe".to_string(),
-                        stage: "done".to_string(),
-                        progress: 100,
-                        message: format!(
-                            "AI 扒谱完成：共导入 {} 轨（推荐 {} 大调）",
-                            analysis.project.tracks.len(),
-                            analysis.best_key_name
-                        ),
-                        done: true,
+                        stage: "decoding".to_string(),
+                        progress: 2,
+                        message: format!("正在启动 AI 扒谱引擎：{}", title),
+                        done: false,
                         error: None,
                     },
                 );
-            }
-            Err(err_msg) => {
-                if let Some(st) = app.try_state::<SharedAppState>() {
-                    st.logger.warn(&format!(
-                        "Failed to import AI-transcribed MIDI: {}",
-                        err_msg
-                    ));
-                }
-                let _ = app.emit(
-                    "skyduet://ai-progress",
-                    &AiProgressEvent {
-                        task: "transcribe".to_string(),
-                        stage: "error".to_string(),
-                        progress: 0,
-                        message: err_msg.clone(),
-                        done: true,
-                        error: Some(err_msg),
+
+                let transcribe_res = run_transcribe_audio_with_shared(
+                    &data_dir,
+                    ai_shared_dir.as_deref(),
+                    &input_audio_path,
+                    &output_midi_path,
+                    &options,
+                    &cancel_flag,
+                    |ev| {
+                        // Hold terminal "done"/"error" events until MIDI is imported and `ai_busy` is cleared.
+                        if ev.stage == "error" {
+                            // Error will be emitted as the final `done: true` event after guard drop.
+                        } else if ev.stage == "done" || ev.done {
+                            let _ = app.emit(
+                                "skyduet://ai-progress",
+                                &AiProgressEvent {
+                                    task: "transcribe".to_string(),
+                                    stage: "importing".to_string(),
+                                    progress: 96,
+                                    message: "AI 扒谱完成，正在自动导入曲库并分析最优调性..."
+                                        .to_string(),
+                                    done: false,
+                                    error: None,
+                                },
+                            );
+                        } else {
+                            let _ = app.emit("skyduet://ai-progress", &ev);
+                        }
                     },
                 );
-            }
-        }
+
+                let midi_path = match transcribe_res {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let err_msg = err.to_string();
+                        if let Some(st) = app.try_state::<SharedAppState>() {
+                            st.logger.warn(&format!(
+                                "AI audio transcription failed/cancelled: {}",
+                                err_msg
+                            ));
+                        }
+                        return AiProgressEvent {
+                            task: "transcribe".to_string(),
+                            stage: "error".to_string(),
+                            progress: 0,
+                            message: err_msg.clone(),
+                            done: true,
+                            error: Some(err_msg),
+                        };
+                    }
+                };
+
+                let import_result: Result<ProjectAnalysisResponse, String> = (|| {
+                    let bytes = fs::read(&midi_path)
+                        .map_err(|e| format!("读取 AI 生成 MIDI 文件失败: {}", e))?;
+                    let mut project = MidiImporter
+                        .import_bytes(&title, &bytes)
+                        .map_err(|e| format!("解析 AI 生成 MIDI 失败: {}", e))?;
+
+                    let key_info = find_optimal_major_key(&project.tracks);
+                    project.tuning.target_key = key_info.best_key;
+                    let highlights = recommend_highlights(&project, 3);
+                    if let Some(top) = highlights.first() {
+                        project.duet_clip.start_ms = top.start_ms;
+                        project.duet_clip.end_ms = top.end_ms;
+                    }
+
+                    let state = app.state::<SharedAppState>();
+                    if let Ok(mut id_guard) = state.active_project_id.lock() {
+                        *id_guard = None;
+                    }
+                    analyze_and_store(&app, project, None, &state)
+                })();
+
+                match import_result {
+                    Ok(analysis) => {
+                        if let Some(st) = app.try_state::<SharedAppState>() {
+                            st.logger.info(&format!(
+                                "AI transcribed audio imported into library: title='{}', tracks={}, best_key={}",
+                                analysis.project.meta.title,
+                                analysis.project.tracks.len(),
+                                analysis.best_key_name
+                            ));
+                        }
+                        AiProgressEvent {
+                            task: "transcribe".to_string(),
+                            stage: "done".to_string(),
+                            progress: 100,
+                            message: format!(
+                                "AI 扒谱完成：共导入 {} 轨（推荐 {} 大调）",
+                                analysis.project.tracks.len(),
+                                analysis.best_key_name
+                            ),
+                            done: true,
+                            error: None,
+                        }
+                    }
+                    Err(err_msg) => {
+                        if let Some(st) = app.try_state::<SharedAppState>() {
+                            st.logger.warn(&format!(
+                                "Failed to import AI-transcribed MIDI: {}",
+                                err_msg
+                            ));
+                        }
+                        AiProgressEvent {
+                            task: "transcribe".to_string(),
+                            stage: "error".to_string(),
+                            progress: 0,
+                            message: err_msg.clone(),
+                            done: true,
+                            error: Some(err_msg),
+                        }
+                    }
+                }
+            },
+            move |final_event| {
+                let _ = emit_app.emit("skyduet://ai-progress", &final_event);
+            },
+        );
     });
 }
 
@@ -4707,5 +4752,133 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_run_guarded_ai_task_releases_flag_before_final_done_emit() {
+        // 1. Success path: flag is true during work, guaranteed false when `done: true` is observed.
+        let busy_flag = Arc::new(AtomicBool::new(true));
+        let mut observed_busy_during_work = false;
+        let mut observed_busy_at_done_emit = true;
+        let mut observed_event: Option<AiProgressEvent> = None;
+
+        let flag_in_work = Arc::clone(&busy_flag);
+        let flag_in_emit = Arc::clone(&busy_flag);
+        run_guarded_ai_task(
+            AtomicFlagGuard(Arc::clone(&busy_flag)),
+            || {
+                observed_busy_during_work = flag_in_work.load(Ordering::SeqCst);
+                AiProgressEvent {
+                    task: "transcribe".to_string(),
+                    stage: "done".to_string(),
+                    progress: 100,
+                    message: "AI 扒谱完成".to_string(),
+                    done: true,
+                    error: None,
+                }
+            },
+            |ev| {
+                observed_busy_at_done_emit = flag_in_emit.load(Ordering::SeqCst);
+                observed_event = Some(ev);
+            },
+        );
+
+        assert!(
+            observed_busy_during_work,
+            "flag must remain true while task work is executing"
+        );
+        assert!(
+            !observed_busy_at_done_emit,
+            "flag must already be false BEFORE final done:true event is emitted (Issue #38)"
+        );
+        assert!(!busy_flag.load(Ordering::SeqCst));
+        assert!(observed_event
+            .as_ref()
+            .is_some_and(|e| e.done && e.error.is_none()));
+
+        // 2. Error / cancel path: flag is also guaranteed false when error `done: true` is emitted.
+        let install_flag = Arc::new(AtomicBool::new(true));
+        let mut observed_installing_at_error_emit = true;
+        let flag_in_err_emit = Arc::clone(&install_flag);
+        run_guarded_ai_task(
+            AtomicFlagGuard(Arc::clone(&install_flag)),
+            || AiProgressEvent {
+                task: "install".to_string(),
+                stage: "error".to_string(),
+                progress: 0,
+                message: "cancelled".to_string(),
+                done: true,
+                error: Some("cancelled".to_string()),
+            },
+            |ev| {
+                assert!(ev.done);
+                assert_eq!(ev.error.as_deref(), Some("cancelled"));
+                observed_installing_at_error_emit = flag_in_err_emit.load(Ordering::SeqCst);
+            },
+        );
+        assert!(
+            !observed_installing_at_error_emit,
+            "install flag must be false BEFORE error done:true event is emitted"
+        );
+        assert!(!install_flag.load(Ordering::SeqCst));
+
+        // 3. Panic path: RAII guard still clears flag during unwinding.
+        let panic_flag = Arc::new(AtomicBool::new(true));
+        let guard = AtomicFlagGuard(Arc::clone(&panic_flag));
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_guarded_ai_task(
+                guard,
+                || -> AiProgressEvent { panic!("simulated worker panic") },
+                |_| unreachable!("emit_final must not run after panic"),
+            );
+        }));
+        assert!(panic_res.is_err());
+        assert!(
+            !panic_flag.load(Ordering::SeqCst),
+            "RAII guard must still clear atomic flag if worker panics"
+        );
+    }
+
+    #[test]
+    fn test_ai_background_tasks_release_guard_before_done_emit_contract() {
+        let src = include_str!("lib.rs");
+        let runtime_src = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("lib.rs must contain #[cfg(test)]");
+
+        let install_start = runtime_src
+            .find("fn install_ai_transcriber(")
+            .expect("install_ai_transcriber must exist");
+        let transcribe_start = runtime_src
+            .find("fn spawn_audio_transcribe_task(")
+            .expect("spawn_audio_transcribe_task must exist");
+        let import_b64_start = runtime_src
+            .find("async fn import_audio_base64(")
+            .expect("import_audio_base64 must exist");
+
+        let install_src = &runtime_src[install_start..transcribe_start];
+        let transcribe_src = &runtime_src[transcribe_start..import_b64_start];
+
+        assert!(
+            install_src.contains("run_guarded_ai_task("),
+            "install_ai_transcriber must release ai_installing via run_guarded_ai_task before final emit"
+        );
+        assert!(
+            install_src.contains("deferred_done_event"),
+            "install_ai_transcriber must defer install_runtime_with_shared's done:true event until after guard drop"
+        );
+        assert!(
+            transcribe_src.contains("run_guarded_ai_task("),
+            "spawn_audio_transcribe_task must release ai_busy via run_guarded_ai_task before final emit"
+        );
+        assert!(
+            !install_src.contains("let _guard = AtomicFlagGuard("),
+            "install_ai_transcriber must not hold _guard across done:true emit"
+        );
+        assert!(
+            !transcribe_src.contains("let _guard = busy_guard;"),
+            "spawn_audio_transcribe_task must not hold _guard across done:true emit"
+        );
     }
 }
