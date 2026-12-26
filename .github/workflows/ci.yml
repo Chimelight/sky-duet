@@ -68,6 +68,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Exclude build paths from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath @(
+              $env:GITHUB_WORKSPACE,
+              "$env:USERPROFILE\.cargo",
+              "$env:USERPROFILE\.rustup"
+            ) -ErrorAction Stop
+            Write-Host "Excluded build paths from Windows Defender."
+          } catch {
+            Write-Host "Skip Defender exclusion: $_"
+          }
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -75,6 +90,9 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "skyduet-ci-${{ matrix.os }}"
+          cache-on-failure: true
 
       - name: Prepare frontendDist placeholder for Tauri context macro
         shell: bash

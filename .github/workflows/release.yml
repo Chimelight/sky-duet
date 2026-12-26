@@ -24,6 +24,20 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Exclude build paths from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath @(
+              $env:GITHUB_WORKSPACE,
+              "$env:USERPROFILE\.cargo",
+              "$env:USERPROFILE\.rustup"
+            ) -ErrorAction Stop
+            Write-Host "Excluded build paths from Windows Defender."
+          } catch {
+            Write-Host "Skip Defender exclusion: $_"
+          }
+
       - name: Determine release metadata
         id: meta
         shell: bash
@@ -55,6 +69,10 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "skyduet-win-release"
+          cache-on-failure: true
+          save-if: "true"
 
       - name: Sync version from release tag
         shell: pwsh
@@ -99,9 +117,8 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
 
-      - name: Run Rust tests on Windows
-        run: cargo test --workspace
-
+      # ci.yml 已在推送 main 时对 windows-latest 执行全量 fmt / clippy / cargo test --workspace，
+      # 发版流程不再重复编译 debug profile，直接专注 release 构建。
       - name: Build Tauri NSIS installer
         working-directory: apps/desktop
         run: pnpm tauri build --bundles nsis
