@@ -1311,10 +1311,13 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
 
   const handleOpenOverlay = () => {
     if (isTauriRuntime()) {
+      setShowPreviewOverlay(false);
       setStandaloneOverlayOpen(true);
       void setOverlayVisibility(true).catch(() => {
         setStandaloneOverlayOpen(false);
+        setShowPreviewOverlay(true);
       });
+      return;
     }
     setShowPreviewOverlay(true);
   };
@@ -1604,9 +1607,12 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           />
         )}
 
-        {/* Built-in Overlay Preview Drawer (hotkeys disabled whenever standalone Tauri overlay owns them) */}
+        {/* Built-in Overlay Preview Drawer (browser-preview fallback only; never duplicated alongside native Tauri overlay) */}
         {showPreviewOverlay && (
-          <div className="fixed bottom-4 right-4 z-50">
+          <div
+            className="fixed bottom-4 right-4 z-50"
+            data-testid="in-page-overlay-preview"
+          >
             <OverlayView
               analysis={activeAnalysis}
               instruments={instruments}

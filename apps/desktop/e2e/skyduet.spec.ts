@@ -219,7 +219,11 @@ async function installMockTauriRuntime(page: Page): Promise<void> {
 
     let activeAnalysis: ReturnType<typeof buildDemoAnalysis> | null = null;
     let savedProjects: Array<Record<string, unknown>> = [];
-    const overlayState = { clickThrough: false, lastSize: { width: 0, height: 0 } };
+    const overlayState = {
+      clickThrough: false,
+      lastSize: { width: 0, height: 0 },
+      visibilityCalls: [] as boolean[],
+    };
 
     (window as unknown as Record<string, unknown>).__MOCK_OVERLAY_STATE__ =
       overlayState;
@@ -340,6 +344,8 @@ async function installMockTauriRuntime(page: Page): Promise<void> {
             };
             return null;
           case "set_overlay_visibility":
+            overlayState.visibilityCalls.push(Boolean(args.visible));
+            return null;
           case "recover_overlay_window":
           case "emergency_stop_cmd":
             return null;
@@ -366,7 +372,7 @@ async function installMockTauriRuntime(page: Page): Promise<void> {
   }, BUILTIN_INSTRUMENTS);
 }
 
-test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-6)", () => {
+test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-7)", () => {
   test("E2E-1 (#14): overlay window keeps html/body transparent and main container translucent rgba", async ({
     page,
   }) => {
@@ -631,6 +637,56 @@ test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-6)", () => {
         });
       })
       .toBe(37);
+
+    assertZeroErrors(errors);
+  });
+
+  test("E2E-7 (#24): opening overlay in Tauri desktop shows only the standalone native window without duplicating an in-page preview overlay", async ({
+    page,
+  }) => {
+    const errors = attachZeroErrorGuards(page);
+    await installMockTauriRuntime(page);
+
+    await page.goto("/");
+
+    // Click sidebar "悬浮窗" button
+    await page.locator("nav").getByRole("button", { name: "悬浮窗" }).click();
+
+    await expect
+      .poll(async () => {
+        return page.evaluate(() => {
+          const st = (
+            window as unknown as {
+              __MOCK_OVERLAY_STATE__: { visibilityCalls: boolean[] };
+            }
+          ).__MOCK_OVERLAY_STATE__;
+          return st.visibilityCalls;
+        });
+      })
+      .toEqual([true]);
+
+    // Must NOT render the browser-preview fallback overlay inside the main window
+    await expect(page.getByTestId("in-page-overlay-preview")).toHaveCount(0);
+
+    // Also load demo and click Library card "悬浮窗开弹"
+    await page.getByRole("button", { name: "加载 F 大调三轨演示曲" }).click();
+    await page.locator("nav").getByRole("button", { name: "曲库" }).click();
+    await page.getByRole("button", { name: "悬浮窗开弹" }).click();
+
+    await expect
+      .poll(async () => {
+        return page.evaluate(() => {
+          const st = (
+            window as unknown as {
+              __MOCK_OVERLAY_STATE__: { visibilityCalls: boolean[] };
+            }
+          ).__MOCK_OVERLAY_STATE__;
+          return st.visibilityCalls;
+        });
+      })
+      .toEqual([true, true]);
+
+    await expect(page.getByTestId("in-page-overlay-preview")).toHaveCount(0);
 
     assertZeroErrors(errors);
   });

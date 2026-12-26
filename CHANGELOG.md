@@ -5,6 +5,7 @@ All notable changes to **SkyDuet** are documented here. Release notes for tagged
 ## [Unreleased]
 
 ### Features
+- **overlay**: Fixed duplicate in-page preview overlay appearing alongside the standalone Tauri overlay window on desktop and added Playwright E2E regression test `E2E-7` (Closes #24).
 - **audition**: Upgraded Studio local audition to a real-time multi-track Web Audio engine (`AuditionEngine`) with seekable timeline, continuous speed slider (`0.50x–2.00x`) + 7 quick presets, instant live mute/solo/speed switching, and clean voice fade-out on seek (Closes #20).
 - **ui**: Separated Normal User Mode (default) and Developer Mode (`developerMode`), organizing raw logs, GitHub PAT config, `.skyduet` disk path/reload, and one-click redacted diagnostic summary copy into the Developer Toolbox while keeping normal feedback redacted (Closes #22).
 - **overlay/hotkeys**: Redesigned the in-game overlay as a compact mini music-player capsule (fixing `html.overlay-mode` transparency and removing collapse click-through deadlock), added an explicit click-through lock + main-window recovery action, and added a Windows dual-channel global hotkey fallback with registration status badges (Closes #14, Closes #15).
