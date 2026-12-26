@@ -1,0 +1,147 @@
+name: Issue Triage & Log Check
+
+on:
+  issues:
+    types: [opened, edited]
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  issues: write
+
+jobs:
+  triage:
+    name: Auto Label & Diagnostic Log Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Triage issue and verify diagnostic logs
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const issue = context.payload.issue;
+            if (!issue || issue.pull_request) return;
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const issue_number = issue.number;
+            const title = issue.title || "";
+            const body = issue.body || "";
+            const commentBody = context.payload.comment?.body || "";
+            const combined = `${title}\n${body}\n${commentBody}`;
+            const lower = combined.toLowerCase();
+
+            const existingLabels = new Set((issue.labels || []).map((l) => l.name));
+            const labelsToAdd = [];
+
+            // Ensure standard labels exist cleanly on first run
+            const labelDefs = {
+              "triage: needs-diagnosis": { color: "fbca04", description: "等待主控按 issue-diagnosis 规范完成初诊" },
+              "triage: ready": { color: "0e8a16", description: "信息齐全且初诊完成，可进入开发" },
+              "status: needs-logs": { color: "d93f0b", description: "Bug 反馈缺少脱敏诊断日志或环境信息" },
+              "area: ai-audio": { color: "5319e7", description: "离线 AI 音频分轨与扒谱模块" },
+              "area: ui-i18n": { color: "1d76db", description: "桌面 UI、悬浮窗、文案与多语言国际化" },
+              "area: platform-win": { color: "006b75", description: "Windows 键鼠模拟、WASAPI、采音与热键" },
+              "area: core-music": { color: "0052cc", description: "曲谱拆分、移调、Highlight 与编配精修" },
+              "area: feedback-ops": { color: "c5def5", description: "日志自动上报、CI/CD 与工程工作流" },
+            };
+
+            async function ensureLabel(name) {
+              const def = labelDefs[name];
+              if (!def) return;
+              try {
+                await github.rest.issues.getLabel({ owner, repo, name });
+              } catch {
+                try {
+                  await github.rest.issues.createLabel({
+                    owner,
+                    repo,
+                    name,
+                    color: def.color,
+                    description: def.description,
+                  });
+                } catch {
+                  // Ignore concurrent creation race
+                }
+              }
+            }
+
+            // 1. Module area routing
+            if (/(\bmp3\b|\bwav\b|\bflac\b|\bm4a\b|demucs|basic.?pitch|\bai\b|扒谱|转谱|sidecar)/i.test(lower)) {
+              labelsToAdd.push("area: ai-audio");
+            }
+            if (/(\bi18n\b|多语言|双语|英文|文案|\bui\b|界面|悬浮窗|overlay|studio|卷帘)/i.test(lower)) {
+              labelsToAdd.push("area: ui-i18n");
+            }
+            if (/(windows|wasapi|sendinput|热键|hotkey|采音|sampler|驱动|校\s*key|对拍)/i.test(lower)) {
+              labelsToAdd.push("area: platform-win");
+            }
+            if (/(\bmidi\b|highlight|移调|八度|分轨|合奏|留影|鼓|\.skyduet|精修|重载)/i.test(lower)) {
+              labelsToAdd.push("area: core-music");
+            }
+            if (/(日志|上报|feedback|\bissue\b|\bbot\b|workflow|\bci\b|\brelease\b)/i.test(lower)) {
+              labelsToAdd.push("area: feedback-ops");
+            }
+
+            // 2. Bug diagnostic log check
+            const isBug = existingLabels.has("bug") || /^\[bug\]/i.test(title.trim());
+            const hasLogEvidence =
+              /(skyduet\.log|\[INFO\]|\[WARN\]|\[ERROR\]|诊断报告|diagnostic|https:\/\/github\.com\/.+\/files\/\d+\/)/i.test(
+                combined
+              );
+
+            if (isBug && !hasLogEvidence) {
+              labelsToAdd.push("status: needs-logs");
+            } else if (isBug && hasLogEvidence && existingLabels.has("status: needs-logs")) {
+              try {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number,
+                  name: "status: needs-logs",
+                });
+              } catch {}
+            }
+
+            // 3. Initial triage state on opened issue
+            if (context.eventName === "issues" && context.payload.action === "opened") {
+              if (!existingLabels.has("triage: ready")) {
+                labelsToAdd.push("triage: needs-diagnosis");
+              }
+            }
+
+            const uniqueNew = [...new Set(labelsToAdd)].filter((l) => !existingLabels.has(l));
+            for (const name of uniqueNew) {
+              await ensureLabel(name);
+            }
+            if (uniqueNew.length > 0) {
+              await github.rest.issues.addLabels({
+                owner,
+                repo,
+                issue_number,
+                labels: uniqueNew,
+              });
+            }
+
+            // 4. First-time acknowledgment comment on opened issue
+            if (context.eventName === "issues" && context.payload.action === "opened") {
+              const lines = [
+                "### SkyDuet Issue 自动分拣已就绪",
+                "",
+                `- **自动分配模块标签**：${uniqueNew.length > 0 ? uniqueNew.map((l) => "`" + l + "`").join("、") : "暂无（待人工补充）"}`,
+              ];
+              if (isBug && !hasLogEvidence) {
+                lines.push(
+                  "- **日志校验提醒**：未检测到 `skyduet.log` 摘要或附件，请使用软件内「一键脱敏上报」或在评论补充最近日志，补齐后会自动移除 `status: needs-logs`。"
+                );
+              }
+              lines.push(
+                "- **下一步**：主控 AI 将按 `.agents/skills/issue-diagnosis/SKILL.md` 完成源码定位与初诊报告并回写到本 Issue 评论区，经确认后派发 Subagent 实现并关联 PR / `Closes #" + issue_number + "`。"
+              );
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body: lines.join("\n"),
+              });
+            }

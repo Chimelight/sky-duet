@@ -21,7 +21,7 @@ sky-duet/
 - **Lossless track model (`.skyduet` v1.1)**: Always keep original imported notes in `sourceNotes` separate from dynamic `mapping` rules (`melody_15key`, `pitched_8key`, `gm_drum_8key`, `melody_to_drum_8key`).
 - **Real-sample first audition**: Local audition prefers user-recorded WAV samples captured by Auto-Sampler under `user_samples/<instrument_id>/key_XX.wav` and falls back to built-in Web Audio synthesis when unsampled. Do not commit copyrighted game audio assets into this repository.
 
-## 3. Verification Commands
+## 3. Verification & Quality Gates
 
 Run these checks before opening a PR or committing changes:
 
@@ -29,11 +29,16 @@ Run these checks before opening a PR or committing changes:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+python3 -m unittest discover -s plugins/audio-transcriber/tests -v
 cd apps/desktop && pnpm build
 ```
+
+- **GitHub Issue-Driven Delivery**: All new features and bug fixes start from a GitHub Issue. Before coding, run `.agents/skills/issue-diagnosis/SKILL.md` to post a structured diagnosis comment on the Issue and wait for maintainer approval, then dispatch implementation to dedicated subagents and link commits/PRs with `Closes #<N>`.
+- **Mandatory Helium Copywriting & i18n Review Gate**: Any change to user-facing UI text (including bilingual `zh-CN` / `en-US` locale dictionaries, error messages, and documentation) must be blind-reviewed by an independent **Gemini Helium** subagent for natural wording, bilingual parity, zero hardcoded text leaks, and style compliance before delivery.
+- **Role Separation**: The coordinator focuses on architecture, interface contracts, issue diagnosis, and verification; delegate hands-on coding to focused subagents.
 
 ## 4. Commit & Release Convention
 
 - Follow Conventional Commits (`feat`, `fix`, `docs`, `refactor`, `test`, `ci`, `chore`) with concise summaries so `git-cliff` (`cliff.toml`) generates accurate release notes.
-- Daily pushes and PRs are gated by `.github/workflows/ci.yml` (`windows-latest` + `macos-latest`).
-- Push a semantic version tag (`v0.1.0`, etc.) or dispatch `.github/workflows/release.yml` to publish Windows NSIS installer (`.exe`), portable archive (`.zip`), and `SHA256SUMS.txt` to GitHub Releases.
+- Daily pushes and PRs are gated by `.github/workflows/ci.yml` (`windows-latest` + `macos-latest` + frontend + Python plugin tests).
+- Push a semantic version tag (`v0.2.0-alpha.1`, etc.) or dispatch `.github/workflows/release.yml` to publish Windows NSIS installer (`.exe`), portable archive (`.zip`), and `SHA256SUMS.txt` to GitHub Releases.
