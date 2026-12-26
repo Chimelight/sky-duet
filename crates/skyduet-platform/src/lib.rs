@@ -1,6 +1,7 @@
 pub mod config;
 pub mod diagnostics;
 pub mod driver;
+pub mod hotkeys;
 pub mod sampler;
 pub mod scheduler;
 pub mod storage;

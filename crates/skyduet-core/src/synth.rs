@@ -1,11 +1,171 @@
 use crate::dsp::midi_to_freq;
 use crate::model::{InstrumentProfile, MappingMode, TrackMappingReport, MAJOR_SCALE_OFFSETS_15};
+use std::collections::HashMap;
 use std::f64::consts::PI;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
 
 pub const SAMPLE_RATE: u32 = 44_100;
+
+#[derive(Debug, Clone)]
+pub struct LoadedWavSample {
+    pub sample_rate: u32,
+    pub samples: Vec<f32>,
+}
+
+/// Parses a standard RIFF/WAVE file (PCM 16/24/32-bit or IEEE Float 32-bit, mono or multi-channel)
+/// into mono `f32` samples while preserving the exact sample rate declared in the WAV header.
+pub fn read_wav_mono_f32(path: &Path) -> io::Result<LoadedWavSample> {
+    let bytes = fs::read(path)?;
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid RIFF/WAVE header",
+        ));
+    }
+
+    let mut pos = 12usize;
+    let mut audio_format = 1u16;
+    let mut num_channels = 1u16;
+    let mut sample_rate = 0u32;
+    let mut bits_per_sample = 16u16;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= bytes.len() {
+        let chunk_id = &bytes[pos..pos + 4];
+        let chunk_size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let data_start = pos + 8;
+        let data_end = data_start.saturating_add(chunk_size).min(bytes.len());
+
+        if chunk_id == b"fmt " && chunk_size >= 16 && data_end - data_start >= 16 {
+            audio_format = u16::from_le_bytes([bytes[data_start], bytes[data_start + 1]]);
+            num_channels = u16::from_le_bytes([bytes[data_start + 2], bytes[data_start + 3]]);
+            sample_rate = u32::from_le_bytes([
+                bytes[data_start + 4],
+                bytes[data_start + 5],
+                bytes[data_start + 6],
+                bytes[data_start + 7],
+            ]);
+            bits_per_sample = u16::from_le_bytes([bytes[data_start + 14], bytes[data_start + 15]]);
+        } else if chunk_id == b"data" {
+            data_slice = Some(&bytes[data_start..data_end]);
+        }
+
+        // RIFF chunks are word-aligned (padded to even byte boundary)
+        let padded = chunk_size + (chunk_size % 2);
+        pos = data_start.saturating_add(padded);
+    }
+
+    let raw = data_slice
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WAV file missing data chunk"))?;
+    if sample_rate == 0 || num_channels == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WAV file has invalid fmt chunk",
+        ));
+    }
+
+    let channels = num_channels as usize;
+    let bytes_per_sample = (bits_per_sample / 8) as usize;
+    if bytes_per_sample == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported WAV bit depth",
+        ));
+    }
+    let frame_bytes = channels * bytes_per_sample;
+    let frame_count = raw.len() / frame_bytes;
+    let mut mono = Vec::with_capacity(frame_count);
+
+    for f in 0..frame_count {
+        let base = f * frame_bytes;
+        let mut sum = 0.0f64;
+        for ch in 0..channels {
+            let off = base + ch * bytes_per_sample;
+            let sample = match (audio_format, bits_per_sample) {
+                (3, 32) => {
+                    f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]) as f64
+                }
+                (1, 16) => i16::from_le_bytes([raw[off], raw[off + 1]]) as f64 / 32768.0,
+                (1, 24) => {
+                    let b0 = raw[off] as i32;
+                    let b1 = (raw[off + 1] as i32) << 8;
+                    let b2 = (raw[off + 2] as i8 as i32) << 16;
+                    (b0 | b1 | b2) as f64 / 8_388_608.0
+                }
+                (1, 32) => {
+                    i32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]) as f64
+                        / 2_147_483_648.0
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "unsupported WAV encoding: format={}, bits={}",
+                            audio_format, bits_per_sample
+                        ),
+                    ))
+                }
+            };
+            sum += sample;
+        }
+        mono.push((sum / channels as f64) as f32);
+    }
+
+    Ok(LoadedWavSample {
+        sample_rate,
+        samples: mono,
+    })
+}
+
+/// Linearly resamples mono `f32` PCM from `src_sr` to `dst_sr`, preserving exact pitch and duration.
+pub fn resample_linear(samples: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
+    if samples.is_empty() || src_sr == 0 || dst_sr == 0 {
+        return Vec::new();
+    }
+    if src_sr == dst_sr {
+        return samples.to_vec();
+    }
+    let ratio = (src_sr as f64) / (dst_sr as f64);
+    let out_len = ((samples.len() as f64) / ratio).round().max(1.0) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = (i as f64) * ratio;
+        let idx = pos.floor() as usize;
+        let frac = (pos - (idx as f64)) as f32;
+        let s0 = samples.get(idx).copied().unwrap_or(0.0);
+        let s1 = samples.get(idx + 1).copied().unwrap_or(s0);
+        out.push(s0 + (s1 - s0) * frac);
+    }
+    out
+}
+
+/// Loads `user_samples/<instrument_id>/key_XX.wav` (if present) and resamples it from its WAV header
+/// sample rate (e.g. 48kHz) to `SAMPLE_RATE` (44.1kHz) so playback stays in tune and in tempo.
+pub fn load_user_sample_at_output_rate(
+    samples_root: &Path,
+    instrument_id: &str,
+    key_index: u8,
+) -> io::Result<Option<Vec<f32>>> {
+    let path = samples_root
+        .join(instrument_id)
+        .join(format!("key_{:02}.wav", key_index));
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let loaded = read_wav_mono_f32(&path)?;
+    Ok(Some(resample_linear(
+        &loaded.samples,
+        loaded.sample_rate,
+        SAMPLE_RATE,
+    )))
+}
 
 /// Offline multi-track synthesizer that mixes mapped Sky tracks into a normalized 16-bit PCM WAV file.
 /// Allows users to audition Duet & Solo arrangements locally during Stage 3 PoC.
@@ -13,6 +173,17 @@ pub fn render_mixdown_wav(
     tracks: &[(&TrackMappingReport, &InstrumentProfile)],
     target_key: u8,
     output_path: &Path,
+) -> io::Result<u64> {
+    render_mixdown_wav_with_samples(tracks, target_key, output_path, None)
+}
+
+/// Offline multi-track synthesizer that optionally uses recorded `user_samples/<id>/key_XX.wav`
+/// (resampled from each WAV's native rate to `SAMPLE_RATE`) with fallback to built-in synthesis.
+pub fn render_mixdown_wav_with_samples(
+    tracks: &[(&TrackMappingReport, &InstrumentProfile)],
+    target_key: u8,
+    output_path: &Path,
+    samples_root: Option<&Path>,
 ) -> io::Result<u64> {
     let max_end_ms = tracks
         .iter()
@@ -23,6 +194,7 @@ pub fn render_mixdown_wav(
 
     let total_samples = ((max_end_ms as f64) * (SAMPLE_RATE as f64) / 1000.0).ceil() as usize;
     let mut mix = vec![0.0f64; total_samples];
+    let mut sample_cache: HashMap<(String, u8), Option<Vec<f32>>> = HashMap::new();
 
     for &(report, inst) in tracks {
         let track_gain = match report.mode {
@@ -33,6 +205,26 @@ pub fn render_mixdown_wav(
         for ev in &report.events {
             let start_sample = ((ev.time_ms as f64) * (SAMPLE_RATE as f64) / 1000.0) as usize;
             let vel_gain = (ev.velocity.max(20) as f64 / 127.0) * track_gain;
+
+            if let Some(root) = samples_root {
+                let cache_key = (inst.id.clone(), ev.key_index);
+                let cached = sample_cache.entry(cache_key).or_insert_with(|| {
+                    load_user_sample_at_output_rate(root, &inst.id, ev.key_index)
+                        .ok()
+                        .flatten()
+                });
+                if let Some(sample_pcm) = cached.as_deref() {
+                    mix_user_sample(
+                        &mut mix,
+                        start_sample,
+                        ev.duration_ms,
+                        inst.supports_sustain,
+                        sample_pcm,
+                        vel_gain,
+                    );
+                    continue;
+                }
+            }
 
             match report.mode {
                 MappingMode::GmDrum8Key | MappingMode::MelodyToDrum8Key => {
@@ -227,6 +419,37 @@ fn synthesize_drum_hit(mix: &mut [f64], start_sample: usize, key_idx: u8, gain: 
         };
 
         mix[idx] += sample * gain;
+    }
+}
+
+fn mix_user_sample(
+    mix: &mut [f64],
+    start_sample: usize,
+    duration_ms: u64,
+    sustain: bool,
+    sample_pcm: &[f32],
+    gain: f64,
+) {
+    let sr = SAMPLE_RATE as f64;
+    let hold_samples = ((duration_ms as f64) * sr / 1000.0).round() as usize;
+    let release_samples = ((0.06 * sr).round() as usize).max(1);
+    let max_len = if sustain {
+        sample_pcm.len().min(hold_samples + release_samples)
+    } else {
+        sample_pcm.len()
+    };
+
+    for (i, &s) in sample_pcm.iter().take(max_len).enumerate() {
+        let idx = start_sample + i;
+        if idx >= mix.len() {
+            break;
+        }
+        let env = if sustain && i > hold_samples {
+            (1.0 - ((i - hold_samples) as f64 / release_samples as f64)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        mix[idx] += (s as f64) * env * gain;
     }
 }
 

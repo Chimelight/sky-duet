@@ -4,6 +4,21 @@ fn default_true() -> bool {
     true
 }
 
+pub fn normalize_keybind_preset_name(name: &str) -> String {
+    match name.trim() {
+        "steam_default" | "standard_right_hand" => "steam_default".to_string(),
+        _ => "custom".to_string(),
+    }
+}
+
+fn deserialize_keybind_preset_name<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(normalize_keybind_preset_name(&raw))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -11,6 +26,7 @@ pub struct AppSettings {
     #[serde(default)]
     pub locale: LocaleMode,
     pub overlay_opacity: f32,
+    #[serde(deserialize_with = "deserialize_keybind_preset_name")]
     pub keybind_preset_name: String,
     pub keys_15: [String; 15],
     pub keys_8: [String; 8],
@@ -23,6 +39,8 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default = "default_true")]
     pub include_prereleases: bool,
+    #[serde(default)]
+    pub developer_mode: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -89,8 +107,8 @@ impl Default for AppSettings {
             theme: ThemeMode::System,
             locale: LocaleMode::System,
             overlay_opacity: 0.84,
-            keybind_preset_name: "standard_right_hand".to_string(),
-            keys_15: preset_standard_right_hand(),
+            keybind_preset_name: "steam_default".to_string(),
+            keys_15: preset_steam_15key_default(),
             keys_8: preset_8key_default(),
             humanize: HumanizeConfig {
                 enabled: true,
@@ -119,15 +137,21 @@ impl Default for AppSettings {
             enforce_focus_guard: true,
             auto_check_updates: true,
             include_prereleases: true,
+            developer_mode: false,
         }
     }
 }
 
-pub fn preset_standard_right_hand() -> [String; 15] {
+pub fn preset_steam_15key_default() -> [String; 15] {
     [
         "Y", "U", "I", "O", "P", "H", "J", "K", "L", ";", "N", "M", ",", ".", "/",
     ]
     .map(String::from)
+}
+
+/// Backward-compatible alias for `preset_steam_15key_default`.
+pub fn preset_standard_right_hand() -> [String; 15] {
+    preset_steam_15key_default()
 }
 
 pub fn preset_compact_left_hand() -> [String; 15] {
@@ -144,8 +168,10 @@ pub fn preset_number_row_hybrid() -> [String; 15] {
     .map(String::from)
 }
 
+/// Empirically verified Steam International Sky 8-key default layout:
+/// Row 1: Y U I O | Row 2: P H J K
 pub fn preset_8key_default() -> [String; 8] {
-    ["Y", "U", "I", "O", "H", "J", "K", "L"].map(String::from)
+    ["Y", "U", "I", "O", "P", "H", "J", "K"].map(String::from)
 }
 
 #[cfg(test)]
@@ -238,5 +264,80 @@ mod tests {
             serde_json::from_str(&disabled_json).expect("deserialize disabled");
         assert!(!parsed_disabled.auto_check_updates);
         assert!(!parsed_disabled.include_prereleases);
+    }
+
+    #[test]
+    fn test_r6_steam_8key_default_and_preset_migration() {
+        let keys_8 = preset_8key_default();
+        assert_eq!(
+            keys_8,
+            ["Y", "U", "I", "O", "P", "H", "J", "K"].map(String::from)
+        );
+
+        let keys_15 = preset_steam_15key_default();
+        assert_eq!(keys_15, preset_standard_right_hand());
+
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.keybind_preset_name, "steam_default");
+        assert_eq!(defaults.keys_8, keys_8);
+        assert_eq!(defaults.keys_15, keys_15);
+
+        // Normalization rules
+        assert_eq!(
+            normalize_keybind_preset_name("standard_right_hand"),
+            "steam_default"
+        );
+        assert_eq!(
+            normalize_keybind_preset_name("steam_default"),
+            "steam_default"
+        );
+        assert_eq!(normalize_keybind_preset_name("compact_left_hand"), "custom");
+        assert_eq!(normalize_keybind_preset_name("number_row_hybrid"), "custom");
+        assert_eq!(normalize_keybind_preset_name("custom"), "custom");
+
+        // Legacy settings.json with `standard_right_hand` smoothly migrates to `steam_default`
+        let mut legacy_val = serde_json::to_value(&defaults).expect("serialize defaults");
+        legacy_val.as_object_mut().unwrap().insert(
+            "keybindPresetName".to_string(),
+            serde_json::json!("standard_right_hand"),
+        );
+        let legacy_json = serde_json::to_string(&legacy_val).unwrap();
+        let parsed: AppSettings = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(parsed.keybind_preset_name, "steam_default");
+
+        // Unknown legacy preset normalizes to `custom`
+        legacy_val.as_object_mut().unwrap().insert(
+            "keybindPresetName".to_string(),
+            serde_json::json!("compact_left_hand"),
+        );
+        let parsed_custom: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&legacy_val).unwrap()).unwrap();
+        assert_eq!(parsed_custom.keybind_preset_name, "custom");
+    }
+
+    #[test]
+    fn test_r8_developer_mode_backward_compat_and_serde() {
+        let defaults = AppSettings::default();
+        assert!(!defaults.developer_mode);
+
+        let wire = serde_json::to_string(&defaults).expect("serialize defaults");
+        assert!(wire.contains("\"developerMode\":false"));
+
+        // Legacy settings.json without `developerMode` defaults cleanly to false
+        let mut legacy_val = serde_json::to_value(&defaults).unwrap();
+        legacy_val.as_object_mut().unwrap().remove("developerMode");
+        let parsed_legacy: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&legacy_val).unwrap()).unwrap();
+        assert!(!parsed_legacy.developer_mode);
+
+        // Explicit true roundtrip
+        let dev_settings = AppSettings {
+            developer_mode: true,
+            ..Default::default()
+        };
+        let dev_json = serde_json::to_string(&dev_settings).unwrap();
+        assert!(dev_json.contains("\"developerMode\":true"));
+        let parsed_dev: AppSettings = serde_json::from_str(&dev_json).unwrap();
+        assert!(parsed_dev.developer_mode);
     }
 }

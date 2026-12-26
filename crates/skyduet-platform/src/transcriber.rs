@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Embedded Python CLI script extracted into `data_dir/ai_transcriber/` on first run.
 pub const EMBEDDED_TRANSCRIBE_PY: &str =
@@ -170,6 +170,65 @@ struct SelfCheckJson {
     gpu_available: bool,
 }
 
+const PROBE_CACHE_FILENAME: &str = "probe_cache.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct VenvFingerprint {
+    modified_secs: u64,
+    modified_nanos: u32,
+    size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbeCacheFile {
+    fingerprint: VenvFingerprint,
+    status: AiTranscriberStatus,
+}
+
+fn probe_cache_path_in(runtime_root: &Path) -> PathBuf {
+    runtime_root.join(PROBE_CACHE_FILENAME)
+}
+
+fn read_venv_fingerprint(runtime_root: &Path) -> Option<VenvFingerprint> {
+    let cfg_path = runtime_root.join(".venv").join("pyvenv.cfg");
+    let meta = fs::metadata(&cfg_path).ok()?;
+    let modified = meta.modified().ok()?;
+    let dur = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
+    Some(VenvFingerprint {
+        modified_secs: dur.as_secs(),
+        modified_nanos: dur.subsec_nanos(),
+        size_bytes: meta.len(),
+    })
+}
+
+fn read_probe_cache(runtime_root: &Path) -> Option<ProbeCacheFile> {
+    let raw = fs::read_to_string(probe_cache_path_in(runtime_root)).ok()?;
+    serde_json::from_str::<ProbeCacheFile>(&raw).ok()
+}
+
+fn write_probe_cache(
+    runtime_root: &Path,
+    fingerprint: VenvFingerprint,
+    status: &AiTranscriberStatus,
+) {
+    let cache = ProbeCacheFile {
+        fingerprint,
+        status: status.clone(),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&cache) {
+        let _ = fs::write(probe_cache_path_in(runtime_root), json);
+    }
+}
+
+fn clear_probe_cache(runtime_root: &Path) {
+    let path = probe_cache_path_in(runtime_root);
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+}
+
 /// Returns the default standalone persistent AI runtime root directory outside the
 /// app-specific data directory so OS installers/uninstallers (such as Windows NSIS
 /// `RmDir /r`) do not wipe multi-GB Python/model caches during app upgrades or reinstalls.
@@ -280,10 +339,13 @@ pub fn bundled_uv_path(data_dir: &Path) -> PathBuf {
 }
 
 /// Configures environment variables so Python binaries, uv package caches, and AI model
-/// weights (PyTorch/Demucs, HuggingFace, XDG) persist inside `runtime_root`.
+/// weights (PyTorch/Demucs, HuggingFace, XDG) persist inside `runtime_root`, and forces
+/// UTF-8 I/O to eliminate Windows GBK decoding crashes on Chinese filenames and console logs.
 fn apply_runtime_env(cmd: &mut Command, runtime_root: &Path) {
     let models_cache = runtime_root.join("models_cache");
-    cmd.env("TORCH_HOME", models_cache.join("torch"))
+    cmd.env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("TORCH_HOME", models_cache.join("torch"))
         .env("HF_HOME", models_cache.join("huggingface"))
         .env("XDG_CACHE_HOME", models_cache.join("xdg"))
         .env("UV_CACHE_DIR", runtime_root.join("uv_cache"))
@@ -570,17 +632,26 @@ fn run_command_with_timeout(
 }
 
 /// Probes whether the isolated AI transcriber Python runtime and dependencies are installed,
-/// using optional standalone `shared_root` and reporting active runtime path and disk usage.
-pub fn probe_status_with_shared(
+/// with `probe_cache.json` fast-path caching keyed on `.venv/pyvenv.cfg` mtime + size.
+///
+/// - When `!force_refresh` and `probe_cache.json` matches the current `.venv/pyvenv.cfg`
+///   fingerprint with `installed == true`, returns immediately without spawning Python
+///   or recursively traversing `.venv` disk usage.
+/// - On cache miss (`!force_refresh`), invokes `transcribe.py --self-check --fast`
+///   (falling back to `--self-check` if an older script does not accept `--fast`).
+/// - When `force_refresh == true`, runs full `--self-check` and refreshes `disk_usage_bytes`.
+pub fn probe_status_cached(
     data_dir: &Path,
     shared_root: Option<&Path>,
+    force_refresh: bool,
 ) -> AiTranscriberStatus {
     let runtime_root = plugin_root_dir_with_shared(data_dir, shared_root);
     let runtime_dir_str = runtime_root.to_string_lossy().to_string();
-    let uv_path = find_uv_binary_in(&runtime_root).map(|p| p.to_string_lossy().to_string());
     let python_exe = venv_python_path_in(&runtime_root);
 
     if !python_exe.is_file() {
+        clear_probe_cache(&runtime_root);
+        let uv_path = find_uv_binary_in(&runtime_root).map(|p| p.to_string_lossy().to_string());
         let disk_usage_bytes = total_ai_disk_usage_bytes(data_dir, shared_root);
         return AiTranscriberStatus {
             installed: false,
@@ -601,19 +672,44 @@ pub fn probe_status_with_shared(
         };
     }
 
+    let current_fp = read_venv_fingerprint(&runtime_root);
+    if !force_refresh {
+        if let (Some(fp), Some(cached)) = (current_fp.as_ref(), read_probe_cache(&runtime_root)) {
+            if &cached.fingerprint == fp && cached.status.installed {
+                return cached.status;
+            }
+        }
+    }
+
+    let uv_path = find_uv_binary_in(&runtime_root).map(|p| p.to_string_lossy().to_string());
     let script_dir = ensure_plugin_files_in(&runtime_root).unwrap_or_else(|_| runtime_root.clone());
     let script_dir_str = script_dir.to_string_lossy().to_string();
     let disk_usage_bytes = total_ai_disk_usage_bytes(data_dir, shared_root);
     let python_str = python_exe.to_string_lossy().to_string();
     let script_path = script_dir.join("transcribe.py");
 
-    let mut cmd = Command::new(&python_exe);
-    cmd.arg(&script_path)
-        .arg("--self-check")
-        .env("PYTHONIOENCODING", "utf-8");
-    apply_runtime_env(&mut cmd, &runtime_root);
+    let run_check = |use_fast: bool| {
+        let mut cmd = Command::new(&python_exe);
+        cmd.arg(&script_path).arg("--self-check");
+        if use_fast {
+            cmd.arg("--fast");
+        }
+        apply_runtime_env(&mut cmd, &runtime_root);
+        run_command_with_timeout(&mut cmd, Duration::from_secs(15))
+    };
 
-    match run_command_with_timeout(&mut cmd, Duration::from_secs(15)) {
+    let check_res = if !force_refresh {
+        match run_check(true) {
+            Ok((false, _out, ref err)) if err.contains("unrecognized arguments: --fast") => {
+                run_check(false)
+            }
+            other => other,
+        }
+    } else {
+        run_check(false)
+    };
+
+    let status = match check_res {
         Ok((true, stdout, _stderr)) => {
             let parsed = stdout
                 .lines()
@@ -705,7 +801,26 @@ pub fn probe_status_with_shared(
             gpu_available: false,
             message: format!("AI 插件状态探测异常: {}", err),
         },
+    };
+
+    if status.installed {
+        if let Some(fp) = current_fp {
+            write_probe_cache(&runtime_root, fp, &status);
+        }
+    } else {
+        clear_probe_cache(&runtime_root);
     }
+
+    status
+}
+
+/// Probes whether the isolated AI transcriber Python runtime and dependencies are installed,
+/// using optional standalone `shared_root` and fast `probe_cache.json` lookup when valid.
+pub fn probe_status_with_shared(
+    data_dir: &Path,
+    shared_root: Option<&Path>,
+) -> AiTranscriberStatus {
+    probe_status_cached(data_dir, shared_root, false)
 }
 
 /// Probes whether the isolated AI transcriber Python runtime and dependencies are installed.
@@ -731,6 +846,7 @@ pub fn uninstall_runtime_with_shared(
 
     let mut freed_bytes = 0u64;
     for target in &targets {
+        clear_probe_cache(target);
         if !target.exists() {
             continue;
         }
@@ -744,7 +860,7 @@ pub fn uninstall_runtime_with_shared(
         })?;
     }
 
-    let status = probe_status_with_shared(data_dir, shared_root);
+    let status = probe_status_cached(data_dir, shared_root, true);
     Ok(AiUninstallResult {
         freed_bytes,
         status,
@@ -1042,10 +1158,10 @@ where
     apply_uv_pip_mirror(&mut demucs_cmd, opts.use_china_mirror);
     run_cancellable_command(&mut demucs_cmd, cancel_flag, "安装 Demucs 分轨引擎")?;
 
-    // Step 6: Verify installation with --self-check
+    // Step 6: Verify installation with full --self-check and refresh probe_cache.json
     emit("verify", 94, "正在校验 AI 扒谱运行环境...", false, None);
     check_cancelled(cancel_flag, "环境校验")?;
-    let status = probe_status_with_shared(data_dir, shared_root);
+    let status = probe_status_cached(data_dir, shared_root, true);
     if !status.installed {
         return Err(PlatformError::Transcriber(format!(
             "安装已完成但环境自检未通过: {}",
@@ -1507,5 +1623,113 @@ mod tests {
         .unwrap();
         assert!(status_json.contains("runtimeDir"));
         assert!(status_json.contains("diskUsageBytes"));
+    }
+
+    #[test]
+    fn test_r1_probe_cache_hit_skips_spawn_under_200ms_and_invalidates_on_venv_change() {
+        let base = unique_temp_dir("skyduet_transcriber_r1_cache");
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("app_data");
+        let shared_dir = base.join("SkyDuet-AI");
+
+        // Create a mock .venv with pyvenv.cfg and a non-executable dummy python binary.
+        // If probe_status_with_shared ever attempted to spawn Python on cache hit, it would fail!
+        let python_exe = venv_python_path_in(&shared_dir);
+        fs::create_dir_all(python_exe.parent().unwrap()).unwrap();
+        fs::write(&python_exe, b"not-a-valid-python-binary").unwrap();
+        let pyvenv_cfg = shared_dir.join(".venv").join("pyvenv.cfg");
+        fs::write(&pyvenv_cfg, "home = /fake/python\nversion = 3.11.9\n").unwrap();
+
+        let fp = read_venv_fingerprint(&shared_dir).expect("fingerprint must exist");
+        let cached_status = AiTranscriberStatus {
+            installed: true,
+            installing: false,
+            busy: false,
+            python_path: Some(python_exe.to_string_lossy().to_string()),
+            uv_path: None,
+            script_dir: shared_dir.to_string_lossy().to_string(),
+            runtime_dir: shared_dir.to_string_lossy().to_string(),
+            disk_usage_bytes: 987_654,
+            has_demucs: true,
+            has_basic_pitch: true,
+            has_onnx: true,
+            has_ffmpeg: true,
+            gpu_available: false,
+            message: "AI 扒谱插件已就绪（缓存命中）".to_string(),
+        };
+        write_probe_cache(&shared_dir, fp.clone(), &cached_status);
+
+        // 1. Cache hit: returns installed=true without spawning Python in < 200ms
+        let start = Instant::now();
+        let hit = probe_status_with_shared(&data_dir, Some(&shared_dir));
+        let elapsed = start.elapsed();
+        assert!(
+            hit.installed,
+            "cache hit must return installed=true without spawning dummy python"
+        );
+        assert!(hit.has_demucs);
+        assert_eq!(hit.disk_usage_bytes, 987_654);
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "cache hit must finish in < 200ms, took {:?}",
+            elapsed
+        );
+
+        // 2. force_refresh = true bypasses valid cache and attempts real probe (dummy python fails)
+        let forced = probe_status_cached(&data_dir, Some(&shared_dir), true);
+        assert!(
+            !forced.installed,
+            "force_refresh must bypass cache and re-probe"
+        );
+        assert!(!probe_cache_path_in(&shared_dir).exists());
+
+        // 3. Re-seed valid cache, then mutate pyvenv.cfg -> fingerprint changes -> cache invalidates
+        write_probe_cache(&shared_dir, fp, &cached_status);
+        assert!(probe_status_with_shared(&data_dir, Some(&shared_dir)).installed);
+
+        fs::write(
+            &pyvenv_cfg,
+            "home = /fake/python\nversion = 3.11.10\ninclude-system-site-packages = false\n",
+        )
+        .unwrap();
+        let invalidated = probe_status_with_shared(&data_dir, Some(&shared_dir));
+        assert!(
+            !invalidated.installed,
+            "modifying pyvenv.cfg must invalidate probe_cache.json"
+        );
+        assert!(!probe_cache_path_in(&shared_dir).exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_r2_apply_runtime_env_forces_utf8_variables() {
+        let root = PathBuf::from("/tmp/skyduet_ai_env_test");
+        let mut cmd = Command::new("python");
+        apply_runtime_env(&mut cmd, &root);
+
+        let envs: std::collections::HashMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().to_string(),
+                    v.map(|val| val.to_string_lossy().to_string()),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            envs.get("PYTHONUTF8").and_then(|v| v.as_deref()),
+            Some("1"),
+            "apply_runtime_env must set PYTHONUTF8=1"
+        );
+        assert_eq!(
+            envs.get("PYTHONIOENCODING").and_then(|v| v.as_deref()),
+            Some("utf-8"),
+            "apply_runtime_env must set PYTHONIOENCODING=utf-8"
+        );
+        assert!(envs.contains_key("TORCH_HOME"));
+        assert!(envs.contains_key("HF_HOME"));
+        assert!(envs.contains_key("UV_CACHE_DIR"));
     }
 }

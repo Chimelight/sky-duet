@@ -1,5 +1,7 @@
 use crate::model::KEY_NAMES;
+use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PitchDetection {
@@ -9,6 +11,54 @@ pub struct PitchDetection {
     pub key_index: u8,
     pub key_name: &'static str,
     pub octave: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalibrationSignalCheck {
+    pub peak: f32,
+    pub rms: f32,
+    pub is_silent: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Error)]
+pub enum CalibrationError {
+    #[error(
+        "未检测到游戏音频（峰值 {peak:.5}，RMS {rms:.5}），请确认游戏未静音且选择了正确的输出设备"
+    )]
+    SilentAudio { peak: f32, rms: f32 },
+    #[error("环境噪音过大或未识别到稳定基频（峰值 {peak:.4}，RMS {rms:.4}，最高置信度 {best_confidence:.2}），请重按 1 号键或手动选择当前场景调性")]
+    TooNoisyOrUnstable {
+        peak: f32,
+        rms: f32,
+        best_confidence: f64,
+    },
+}
+
+/// Evaluates peak & RMS energy of a captured mono PCM buffer to detect silent loopback output.
+pub fn analyze_signal_level(pcm: &[f32]) -> CalibrationSignalCheck {
+    if pcm.is_empty() {
+        return CalibrationSignalCheck {
+            peak: 0.0,
+            rms: 0.0,
+            is_silent: true,
+        };
+    }
+    let mut peak = 0.0f32;
+    let mut sum_sq = 0.0f64;
+    for &s in pcm {
+        let a = if s.is_finite() { s.abs() } else { 0.0 };
+        if a > peak {
+            peak = a;
+        }
+        sum_sq += (a as f64) * (a as f64);
+    }
+    let rms_val = (sum_sq / (pcm.len() as f64)).sqrt() as f32;
+    CalibrationSignalCheck {
+        peak,
+        rms: rms_val,
+        is_silent: peak < 0.002,
+    }
 }
 
 /// Converts MIDI pitch number to equal-temperament frequency (A4 = 440Hz, MIDI 69).
@@ -109,6 +159,161 @@ pub fn detect_pitch_yin(samples: &[f32], sample_rate: u32) -> Option<PitchDetect
         key_name: KEY_NAMES[key_index as usize],
         octave,
     })
+}
+
+/// Robust multi-window YIN pitch estimator for live WASAPI scene key calibration.
+///
+/// 1. Checks signal energy first so silent output returns `CalibrationError::SilentAudio`.
+/// 2. Locates the highest-energy 10ms frame (skipping leading silence / key-press delay)
+///    and slices up to 3 overlapping ~120ms windows starting 20ms after the peak.
+/// 3. Runs YIN on each window and votes by pitch class (`key_index`), rejecting pure
+///    broadband noise or unstable pitch as `CalibrationError::TooNoisyOrUnstable`.
+pub fn detect_pitch_yin_robust(
+    pcm: &[f32],
+    sample_rate: u32,
+) -> Result<PitchDetection, CalibrationError> {
+    let level = analyze_signal_level(pcm);
+    if level.is_silent {
+        return Err(CalibrationError::SilentAudio {
+            peak: level.peak,
+            rms: level.rms,
+        });
+    }
+    if sample_rate == 0 || pcm.len() < 1024 {
+        return Err(CalibrationError::TooNoisyOrUnstable {
+            peak: level.peak,
+            rms: level.rms,
+            best_confidence: 0.0,
+        });
+    }
+
+    let sr = sample_rate as usize;
+    let win_len = ((sr * 120) / 1000).max(1024).min(pcm.len());
+    let hop_len = ((sr * 40) / 1000).max(1);
+
+    // Find highest-energy 10ms frame to skip leading silence and locate the note body.
+    let energy_win = ((sr * 10) / 1000).max(64).min(pcm.len());
+    let energy_hop = ((sr * 5) / 1000).max(32);
+    let mut best_energy = -1.0f64;
+    let mut peak_start = 0usize;
+    let mut pos = 0usize;
+    while pos + energy_win <= pcm.len() {
+        let e = rms(&pcm[pos..pos + energy_win]);
+        if e > best_energy {
+            best_energy = e;
+            peak_start = pos;
+        }
+        pos += energy_hop;
+    }
+
+    let max_start = pcm.len().saturating_sub(win_len);
+    let post_peak_offset = (sr * 20) / 1000;
+    let base_start = (peak_start + post_peak_offset).min(max_start);
+
+    // Build up to 3 overlapping analysis window start indices.
+    let mut starts = Vec::with_capacity(3);
+    if max_start == 0 {
+        starts.push(0);
+    } else if base_start + 2 * hop_len <= max_start {
+        starts.push(base_start);
+        starts.push(base_start + hop_len);
+        starts.push(base_start + 2 * hop_len);
+    } else {
+        let span = max_start.saturating_sub(base_start);
+        if span >= 2 {
+            starts.push(base_start);
+            starts.push(base_start + span / 2);
+            starts.push(max_start);
+        } else {
+            // Note occurred very near the end: anchor backwards from max_start
+            let s0 = max_start
+                .saturating_sub(2 * hop_len)
+                .max(peak_start.min(max_start));
+            let s1 = max_start.saturating_sub(hop_len).max(s0);
+            starts.push(s0);
+            if s1 != s0 {
+                starts.push(s1);
+            }
+            if max_start != s1 {
+                starts.push(max_start);
+            }
+        }
+    }
+
+    const MIN_CONFIDENCE: f64 = 0.72;
+    let mut best_confidence = 0.0f64;
+    let mut accepted: Vec<PitchDetection> = Vec::new();
+
+    for &start in &starts {
+        let slice = &pcm[start..start + win_len];
+        // Skip windows that have decayed back into silence
+        if analyze_signal_level(slice).is_silent {
+            continue;
+        }
+        if let Some(det) = detect_pitch_yin(slice, sample_rate) {
+            if det.confidence > best_confidence {
+                best_confidence = det.confidence;
+            }
+            if det.confidence >= MIN_CONFIDENCE {
+                accepted.push(det);
+            }
+        }
+    }
+
+    if accepted.is_empty() {
+        return Err(CalibrationError::TooNoisyOrUnstable {
+            peak: level.peak,
+            rms: level.rms,
+            best_confidence,
+        });
+    }
+
+    // Vote by pitch class (key_index 0..12), breaking ties by total confidence then peak confidence.
+    let mut votes: [(usize, f64, f64); 12] = [(0, 0.0, 0.0); 12];
+    for det in &accepted {
+        let idx = (det.key_index % 12) as usize;
+        votes[idx].0 += 1;
+        votes[idx].1 += det.confidence;
+        if det.confidence > votes[idx].2 {
+            votes[idx].2 = det.confidence;
+        }
+    }
+
+    let (winning_key, (win_count, _, win_peak_conf)) = votes
+        .iter()
+        .copied()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+        })
+        .unwrap();
+
+    // When multiple windows were evaluated, require either >=2 agreeing votes or a single high-confidence hit
+    if starts.len() >= 2 && win_count < 2 && win_peak_conf < 0.85 {
+        return Err(CalibrationError::TooNoisyOrUnstable {
+            peak: level.peak,
+            rms: level.rms,
+            best_confidence,
+        });
+    }
+
+    let winner = accepted
+        .into_iter()
+        .filter(|d| (d.key_index % 12) as usize == winning_key)
+        .max_by(|a, b| {
+            a.confidence
+                .partial_cmp(&b.confidence)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .ok_or(CalibrationError::TooNoisyOrUnstable {
+            peak: level.peak,
+            rms: level.rms,
+            best_confidence,
+        })?;
+
+    Ok(winner)
 }
 
 #[derive(Debug, Clone, PartialEq)]

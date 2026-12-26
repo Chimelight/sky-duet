@@ -29,12 +29,120 @@ pub struct AudioDeviceInfo {
     pub is_default: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", content = "detail", rename_all = "snake_case")]
+pub enum FocusTargetResult {
+    Focused,
+    ProcessNotRunning,
+    PermissionDenied(String),
+}
+
+/// Pure-Rust cross-platform PCM byte decoder & multi-channel mono downmixer.
+/// Supports 1/2/6/8 (or arbitrary >=1) channels of Float32, Float64, Int16, Int24, and Int32
+/// little-endian interleaved audio streams, averaging channels into normalized mono `f32`.
+pub fn downmix_pcm_bytes_to_mono(
+    raw: &[u8],
+    channels: usize,
+    bits_per_sample: u16,
+    is_float: bool,
+) -> Vec<f32> {
+    if channels == 0 || raw.is_empty() {
+        return Vec::new();
+    }
+    let bytes_per_sample = (bits_per_sample / 8) as usize;
+    if bytes_per_sample == 0 {
+        return Vec::new();
+    }
+    let supported = matches!(
+        (is_float, bits_per_sample),
+        (true, 32) | (true, 64) | (false, 16) | (false, 24) | (false, 32)
+    );
+    if !supported {
+        return Vec::new();
+    }
+
+    let frame_bytes = channels * bytes_per_sample;
+    let frame_count = raw.len() / frame_bytes;
+    let mut mono = Vec::with_capacity(frame_count);
+
+    for f in 0..frame_count {
+        let base = f * frame_bytes;
+        let mut acc = 0.0f64;
+        for ch in 0..channels {
+            let off = base + ch * bytes_per_sample;
+            let sample = match (is_float, bits_per_sample) {
+                (true, 32) => {
+                    let v = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
+                        as f64;
+                    if v.is_finite() {
+                        v
+                    } else {
+                        0.0
+                    }
+                }
+                (true, 64) => {
+                    let v = f64::from_le_bytes([
+                        raw[off],
+                        raw[off + 1],
+                        raw[off + 2],
+                        raw[off + 3],
+                        raw[off + 4],
+                        raw[off + 5],
+                        raw[off + 6],
+                        raw[off + 7],
+                    ]);
+                    if v.is_finite() {
+                        v
+                    } else {
+                        0.0
+                    }
+                }
+                (false, 16) => i16::from_le_bytes([raw[off], raw[off + 1]]) as f64 / 32768.0,
+                (false, 24) => {
+                    let b0 = raw[off] as i32;
+                    let b1 = (raw[off + 1] as i32) << 8;
+                    let b2 = (raw[off + 2] as i8 as i32) << 16;
+                    (b0 | b1 | b2) as f64 / 8_388_608.0
+                }
+                (false, 32) => {
+                    i32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]) as f64
+                        / 2_147_483_648.0
+                }
+                _ => 0.0,
+            };
+            acc += sample;
+        }
+        mono.push((acc / channels as f64) as f32);
+    }
+
+    mono
+}
+
+/// Returns `true` when the current process is running with Administrator elevation on Windows.
+/// Always returns `false` on non-Windows platforms.
+pub fn is_process_elevated() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::is_process_elevated_windows()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Abstract keyboard input driver; implemented by Win32 SendInput on Windows and MockDriver on macOS/tests.
 pub trait KeyOutputDriver: Send + Sync {
     fn key_down(&self, key_label: &str) -> Result<(), PlatformError>;
     fn key_up(&self, key_label: &str) -> Result<(), PlatformError>;
     fn release_all(&self);
     fn is_target_focused(&self, process_name: &str) -> bool;
+
+    /// Finds the target game window (e.g. `Sky.exe`), restores it if minimized, brings it to
+    /// the foreground, and verifies focus. Defaults to `Ok(())` for compatibility wrappers.
+    fn focus_target_window(&self, _process_name: &str) -> Result<(), PlatformError> {
+        Ok(())
+    }
 }
 
 /// Abstract system audio loopback source; implemented by WASAPI Loopback on Windows.
@@ -45,6 +153,21 @@ pub trait AudioLoopbackSource: Send + Sync {
         device_id: Option<&str>,
         duration_ms: u64,
     ) -> Result<(Vec<f32>, u32), PlatformError>;
+
+    /// Starts the audio loopback stream FIRST, waits `pre_action_delay_ms` (e.g. 60–80ms)
+    /// so the audio pipeline is live, then invokes `on_stream_ready` to press the key and
+    /// finishes capturing `duration_ms` of audio without losing the attack transient.
+    fn capture_mono_pcm_with_action(
+        &self,
+        device_id: Option<&str>,
+        duration_ms: u64,
+        pre_action_delay_ms: u64,
+        on_stream_ready: &mut (dyn FnMut() -> Result<(), PlatformError> + Send),
+    ) -> Result<(Vec<f32>, u32), PlatformError> {
+        let _ = pre_action_delay_ms;
+        on_stream_ready()?;
+        self.capture_mono_pcm(device_id, duration_ms)
+    }
 }
 
 /// Safe wrapper that tracks pressed keys to guarantee zero stuck keys on pause/abort/drop.
@@ -93,6 +216,10 @@ impl<D: KeyOutputDriver> SafeKeyGuard<D> {
         self.inner.is_target_focused(process_name)
     }
 
+    pub fn focus_target_window(&self, process_name: &str) -> Result<(), PlatformError> {
+        self.inner.focus_target_window(process_name)
+    }
+
     pub fn pressed_count(&self) -> usize {
         self.pressed.lock().map(|s| s.len()).unwrap_or(0)
     }
@@ -111,6 +238,7 @@ pub struct MockPlatformDriver {
     pub focused: Arc<Mutex<bool>>,
     pub mock_audio_freq: Arc<Mutex<f64>>,
     pub mock_sustain: Arc<Mutex<bool>>,
+    pub mock_focus_error: Arc<Mutex<Option<String>>>,
 }
 
 impl MockPlatformDriver {
@@ -120,6 +248,7 @@ impl MockPlatformDriver {
             focused: Arc::new(Mutex::new(true)),
             mock_audio_freq: Arc::new(Mutex::new(349.23)), // F4 default mock
             mock_sustain: Arc::new(Mutex::new(false)),
+            mock_focus_error: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -147,6 +276,21 @@ impl KeyOutputDriver for MockPlatformDriver {
 
     fn is_target_focused(&self, _process_name: &str) -> bool {
         self.focused.lock().map(|f| *f).unwrap_or(true)
+    }
+
+    fn focus_target_window(&self, _process_name: &str) -> Result<(), PlatformError> {
+        if let Ok(err_guard) = self.mock_focus_error.lock() {
+            if let Some(msg) = err_guard.as_ref() {
+                if let Ok(mut f) = self.focused.lock() {
+                    *f = false;
+                }
+                return Err(PlatformError::KeyOutput(msg.clone()));
+            }
+        }
+        if let Ok(mut f) = self.focused.lock() {
+            *f = true;
+        }
+        Ok(())
     }
 }
 
@@ -206,25 +350,142 @@ pub fn create_default_audio_source() -> Box<dyn AudioLoopbackSource> {
 
 #[cfg(target_os = "windows")]
 pub mod windows_impl {
-    use super::{AudioDeviceInfo, AudioLoopbackSource, KeyOutputDriver, PlatformError};
+    use super::{
+        downmix_pcm_bytes_to_mono, AudioDeviceInfo, AudioLoopbackSource, KeyOutputDriver,
+        PlatformError,
+    };
     use std::collections::VecDeque;
+    use std::ffi::c_void;
     use std::mem::size_of;
     use std::time::{Duration, Instant};
     use wasapi::{
         get_default_device, initialize_mta, DeviceCollection, Direction, SampleType, ShareMode,
-        WaveFormat,
     };
     use windows::core::PWSTR;
-    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM};
     use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess,
+        QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
         KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    #[repr(C)]
+    struct TokenElevation {
+        token_is_elevated: u32,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    /// Checks whether the current Windows process holds an elevated Administrator token.
+    pub fn is_process_elevated_windows() -> bool {
+        const TOKEN_QUERY: u32 = 0x0008;
+        const TOKEN_ELEVATION_CLASS: u32 = 20;
+
+        unsafe {
+            let process = GetCurrentProcess();
+            let mut token_raw: *mut c_void = std::ptr::null_mut();
+            if OpenProcessToken(process.0, TOKEN_QUERY, &mut token_raw) == 0 || token_raw.is_null()
+            {
+                return false;
+            }
+            let mut elevation = TokenElevation {
+                token_is_elevated: 0,
+            };
+            let mut ret_len = 0u32;
+            let ok = GetTokenInformation(
+                token_raw,
+                TOKEN_ELEVATION_CLASS,
+                (&mut elevation as *mut TokenElevation).cast::<c_void>(),
+                size_of::<TokenElevation>() as u32,
+                &mut ret_len,
+            );
+            let _ = CloseHandle(HANDLE(token_raw));
+            ok != 0 && elevation.token_is_elevated != 0
+        }
+    }
+
+    fn process_image_matches(pid: u32, target_lower: &str) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        unsafe {
+            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return false;
+            };
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
+            let _ = CloseHandle(handle);
+            if !ok {
+                return false;
+            }
+            let path_lower = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
+            path_lower == target_lower
+                || path_lower.ends_with(&format!("\\{}", target_lower))
+                || path_lower.ends_with(&format!("/{}", target_lower))
+        }
+    }
+
+    struct EnumProcessWindowCtx {
+        target_lower: String,
+        found: Option<HWND>,
+    }
+
+    unsafe extern "system" fn enum_process_window_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut EnumProcessWindowCtx);
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if process_image_matches(pid, &ctx.target_lower) {
+            ctx.found = Some(hwnd);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    fn find_visible_window_for_process(process_name: &str) -> Option<HWND> {
+        let mut ctx = EnumProcessWindowCtx {
+            target_lower: process_name.trim().to_lowercase(),
+            found: None,
+        };
+        if ctx.target_lower.is_empty() {
+            return None;
+        }
+        unsafe {
+            let lparam = LPARAM((&mut ctx as *mut EnumProcessWindowCtx).cast::<c_void>() as isize);
+            let _ = EnumWindows(Some(enum_process_window_cb), lparam);
+        }
+        ctx.found
+    }
 
     #[derive(Default)]
     pub struct WinKeyDriver;
@@ -248,28 +509,64 @@ pub mod windows_impl {
                 }
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                if pid == 0 {
-                    return false;
-                }
-                let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-                    return false;
-                };
-                let mut buf = [0u16; 512];
-                let mut len = buf.len() as u32;
-                let ok = QueryFullProcessImageNameW(
-                    handle,
-                    PROCESS_NAME_WIN32,
-                    PWSTR(buf.as_mut_ptr()),
-                    &mut len,
-                )
-                .is_ok();
-                let _ = CloseHandle(handle);
-                if !ok {
-                    return false;
-                }
-                let path = String::from_utf16_lossy(&buf[..len as usize]);
-                path.to_lowercase().ends_with(&process_name.to_lowercase())
+                process_image_matches(pid, &process_name.trim().to_lowercase())
             }
+        }
+
+        fn focus_target_window(&self, process_name: &str) -> Result<(), PlatformError> {
+            let Some(hwnd) = find_visible_window_for_process(process_name) else {
+                return Err(PlatformError::KeyOutput(format!(
+                    "未检测到运行中的 {} 窗口，请先启动游戏",
+                    process_name
+                )));
+            };
+
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+
+                let cur_tid = GetCurrentThreadId();
+                let fg_hwnd = GetForegroundWindow();
+                let fg_tid = if fg_hwnd.0.is_null() {
+                    0
+                } else {
+                    GetWindowThreadProcessId(fg_hwnd, None)
+                };
+                let target_tid = GetWindowThreadProcessId(hwnd, None);
+
+                let attached_fg = if fg_tid != 0 && fg_tid != cur_tid {
+                    AttachThreadInput(cur_tid, fg_tid, true).as_bool()
+                } else {
+                    false
+                };
+                let attached_target =
+                    if target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid {
+                        AttachThreadInput(cur_tid, target_tid, true).as_bool()
+                    } else {
+                        false
+                    };
+
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+
+                if attached_target {
+                    let _ = AttachThreadInput(cur_tid, target_tid, false);
+                }
+                if attached_fg {
+                    let _ = AttachThreadInput(cur_tid, fg_tid, false);
+                }
+            }
+
+            std::thread::sleep(Duration::from_millis(80));
+            if !self.is_target_focused(process_name) {
+                return Err(PlatformError::KeyOutput(
+                    "检测到游戏窗口但无法切至前台（权限不匹配），请右键以管理员身份运行 SkyDuet"
+                        .to_string(),
+                ));
+            }
+
+            Ok(())
         }
     }
 
@@ -338,6 +635,131 @@ pub mod windows_impl {
 
     pub struct WasapiLoopbackDriver;
 
+    impl WasapiLoopbackDriver {
+        fn capture_mono_pcm_inner(
+            &self,
+            device_id: Option<&str>,
+            duration_ms: u64,
+            pre_action_delay_ms: u64,
+            mut on_stream_ready: Option<&mut (dyn FnMut() -> Result<(), PlatformError> + Send)>,
+        ) -> Result<(Vec<f32>, u32), PlatformError> {
+            let _ = initialize_mta();
+            let selected = device_id.and_then(|target_id| {
+                let collection = DeviceCollection::new(&Direction::Render).ok()?;
+                let found = (&collection)
+                    .into_iter()
+                    .flatten()
+                    .find(|dev| dev.get_id().ok().as_deref() == Some(target_id));
+                found
+            });
+            let device = match selected {
+                Some(dev) => dev,
+                None => get_default_device(&Direction::Render)
+                    .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?,
+            };
+            let mut audio_client = device
+                .get_iaudioclient()
+                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
+
+            // Query device's native mix format (handles stereo/5.1/7.1, 44.1/48/96kHz, Float32/Int16/Int32)
+            let mix = audio_client
+                .get_mixformat()
+                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
+            let channels = (mix.get_nchannels() as usize).max(1);
+            let sr = mix.get_samplespersec();
+            let bits = mix.get_bitspersample();
+            let is_float = matches!(
+                mix.get_subformat().unwrap_or(SampleType::Float),
+                SampleType::Float
+            );
+            let bytes_per_sample = ((bits / 8) as usize).max(1);
+            let frame_bytes = channels * bytes_per_sample;
+
+            let (_def_time, min_time) = audio_client
+                .get_periods()
+                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
+
+            // Initializing a Render device with Direction::Capture activates WASAPI Loopback
+            // using native mix format with autoconvert = false to avoid silent AUDCLNT_E_UNSUPPORTED_FORMAT.
+            audio_client
+                .initialize_client(
+                    &mix,
+                    min_time,
+                    &Direction::Capture,
+                    &ShareMode::Shared,
+                    false,
+                )
+                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
+            let event = audio_client
+                .set_get_eventhandle()
+                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
+            let capture_client = audio_client
+                .get_audiocaptureclient()
+                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
+
+            audio_client
+                .start_stream()
+                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
+
+            let stream_start = Instant::now();
+            let total_capture_ms = if on_stream_ready.is_some() {
+                duration_ms.saturating_add(pre_action_delay_ms)
+            } else {
+                duration_ms
+            };
+            let target_samples = ((sr as u64 * total_capture_ms) / 1000) as usize;
+            let mut out: Vec<f32> = Vec::with_capacity(target_samples);
+            let mut raw_queue: VecDeque<u8> = VecDeque::new();
+            let mut scratch: Vec<u8> = Vec::new();
+            let deadline = stream_start + Duration::from_millis(total_capture_ms + 350);
+            let mut action_fired = on_stream_ready.is_none();
+
+            while out.len() < target_samples && Instant::now() < deadline {
+                if !action_fired
+                    && stream_start.elapsed() >= Duration::from_millis(pre_action_delay_ms)
+                {
+                    action_fired = true;
+                    if let Some(cb) = on_stream_ready.as_deref_mut() {
+                        if let Err(err) = cb() {
+                            let _ = audio_client.stop_stream();
+                            return Err(err);
+                        }
+                    }
+                }
+
+                let _ = event.wait_for_event(20);
+                let _ = capture_client.read_from_device_to_deque(&mut raw_queue);
+                let avail_frames = raw_queue.len() / frame_bytes;
+                if avail_frames > 0 {
+                    let take_bytes = avail_frames * frame_bytes;
+                    scratch.clear();
+                    scratch.reserve(take_bytes);
+                    for _ in 0..take_bytes {
+                        if let Some(b) = raw_queue.pop_front() {
+                            scratch.push(b);
+                        }
+                    }
+                    let mono = downmix_pcm_bytes_to_mono(&scratch, channels, bits, is_float);
+                    let remaining = target_samples.saturating_sub(out.len());
+                    out.extend(mono.into_iter().take(remaining));
+                }
+            }
+
+            // Ensure action fires even if deadline was reached extremely quickly
+            if !action_fired {
+                if let Some(cb) = on_stream_ready.as_deref_mut() {
+                    if let Err(err) = cb() {
+                        let _ = audio_client.stop_stream();
+                        return Err(err);
+                    }
+                }
+            }
+
+            let _ = audio_client.stop_stream();
+            Ok((out, sr))
+        }
+    }
+
     impl AudioLoopbackSource for WasapiLoopbackDriver {
         fn list_output_devices(&self) -> Result<Vec<AudioDeviceInfo>, PlatformError> {
             let _ = initialize_mta();
@@ -369,70 +791,109 @@ pub mod windows_impl {
             device_id: Option<&str>,
             duration_ms: u64,
         ) -> Result<(Vec<f32>, u32), PlatformError> {
-            let _ = initialize_mta();
-            let selected = device_id.and_then(|target_id| {
-                let collection = DeviceCollection::new(&Direction::Render).ok()?;
-                let found = (&collection)
-                    .into_iter()
-                    .flatten()
-                    .find(|dev| dev.get_id().ok().as_deref() == Some(target_id));
-                found
-            });
-            let device = match selected {
-                Some(dev) => dev,
-                None => get_default_device(&Direction::Render)
-                    .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?,
-            };
-            let mut audio_client = device
-                .get_iaudioclient()
-                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
-
-            let sr = 48_000u32;
-            let desired = WaveFormat::new(32, 32, &SampleType::Float, sr as usize, 1, None);
-            let (_def_time, min_time) = audio_client
-                .get_periods()
-                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
-            // Initializing a Render device with Direction::Capture activates WASAPI Loopback
-            audio_client
-                .initialize_client(
-                    &desired,
-                    min_time,
-                    &Direction::Capture,
-                    &ShareMode::Shared,
-                    true,
-                )
-                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
-            let event = audio_client
-                .set_get_eventhandle()
-                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
-            let capture_client = audio_client
-                .get_audiocaptureclient()
-                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
-
-            audio_client
-                .start_stream()
-                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
-
-            let target_samples = ((sr as u64 * duration_ms) / 1000) as usize;
-            let mut out: Vec<f32> = Vec::with_capacity(target_samples);
-            let mut raw_queue: VecDeque<u8> = VecDeque::new();
-            let deadline = Instant::now() + Duration::from_millis(duration_ms + 300);
-
-            while out.len() < target_samples && Instant::now() < deadline {
-                let _ = event.wait_for_event(50);
-                let _ = capture_client.read_from_device_to_deque(&mut raw_queue);
-                while raw_queue.len() >= 4 && out.len() < target_samples {
-                    let b = [
-                        raw_queue.pop_front().unwrap(),
-                        raw_queue.pop_front().unwrap(),
-                        raw_queue.pop_front().unwrap(),
-                        raw_queue.pop_front().unwrap(),
-                    ];
-                    out.push(f32::from_le_bytes(b));
-                }
-            }
-            let _ = audio_client.stop_stream();
-            Ok((out, sr))
+            self.capture_mono_pcm_inner(device_id, duration_ms, 0, None)
         }
+
+        fn capture_mono_pcm_with_action(
+            &self,
+            device_id: Option<&str>,
+            duration_ms: u64,
+            pre_action_delay_ms: u64,
+            on_stream_ready: &mut (dyn FnMut() -> Result<(), PlatformError> + Send),
+        ) -> Result<(Vec<f32>, u32), PlatformError> {
+            self.capture_mono_pcm_inner(
+                device_id,
+                duration_ms,
+                pre_action_delay_ms,
+                Some(on_stream_ready),
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_r4_downmix_pcm_bytes_to_mono_multichannel_and_formats() {
+        // 1. Stereo (2ch) Float32
+        let mut stereo_f32 = Vec::new();
+        for &(l, r) in &[(0.8f32, 0.2f32), (-0.5f32, 0.5f32), (-1.0f32, -0.4f32)] {
+            stereo_f32.extend_from_slice(&l.to_le_bytes());
+            stereo_f32.extend_from_slice(&r.to_le_bytes());
+        }
+        let mono_2ch = downmix_pcm_bytes_to_mono(&stereo_f32, 2, 32, true);
+        assert_eq!(mono_2ch.len(), 3);
+        assert!((mono_2ch[0] - 0.5).abs() < 1e-6);
+        assert!(mono_2ch[1].abs() < 1e-6);
+        assert!((mono_2ch[2] - (-0.7)).abs() < 1e-6);
+
+        // 2. 5.1 Surround (6ch) Float32
+        let mut surround_f32 = Vec::new();
+        let frame6 = [0.6f32, 0.6, 0.0, 0.0, 0.3, 0.3]; // sum = 1.8, avg = 0.3
+        for &s in &frame6 {
+            surround_f32.extend_from_slice(&s.to_le_bytes());
+        }
+        let mono_6ch = downmix_pcm_bytes_to_mono(&surround_f32, 6, 32, true);
+        assert_eq!(mono_6ch.len(), 1);
+        assert!((mono_6ch[0] - 0.3).abs() < 1e-6);
+
+        // 3. 7.1 Surround (8ch) Int16
+        let mut surround_i16 = Vec::new();
+        let frame8: [i16; 8] = [16384, 16384, 0, 0, 0, 0, 16384, 16384]; // 4 * 0.5 / 8 = 0.25
+        for &s in &frame8 {
+            surround_i16.extend_from_slice(&s.to_le_bytes());
+        }
+        let mono_8ch = downmix_pcm_bytes_to_mono(&surround_i16, 8, 16, false);
+        assert_eq!(mono_8ch.len(), 1);
+        assert!((mono_8ch[0] - 0.25).abs() < 1e-4);
+
+        // 4. Stereo (2ch) Int16 & Int32
+        let mut stereo_i16 = Vec::new();
+        stereo_i16.extend_from_slice(&16384i16.to_le_bytes()); // +0.5
+        stereo_i16.extend_from_slice(&(-8192i16).to_le_bytes()); // -0.25 -> avg +0.125
+        let mono_i16 = downmix_pcm_bytes_to_mono(&stereo_i16, 2, 16, false);
+        assert_eq!(mono_i16.len(), 1);
+        assert!((mono_i16[0] - 0.125).abs() < 1e-4);
+
+        let mut mono_i32_bytes = Vec::new();
+        mono_i32_bytes.extend_from_slice(&(1_073_741_824i32).to_le_bytes()); // +0.5
+        let mono_i32 = downmix_pcm_bytes_to_mono(&mono_i32_bytes, 1, 32, false);
+        assert_eq!(mono_i32.len(), 1);
+        assert!((mono_i32[0] - 0.5).abs() < 1e-6);
+
+        // 5. Trailing incomplete frame bytes are safely ignored
+        let mut partial = stereo_f32.clone();
+        partial.extend_from_slice(&[1u8, 2, 3]);
+        assert_eq!(downmix_pcm_bytes_to_mono(&partial, 2, 32, true).len(), 3);
+    }
+
+    #[test]
+    fn test_r8_focus_target_window_failure_emits_clear_error_and_sends_no_keys() {
+        let mock = MockPlatformDriver::new();
+        let guard = SafeKeyGuard::new(mock.clone());
+
+        // Case 1: Process not running -> returns clear error, zero keys sent
+        *mock.mock_focus_error.lock().unwrap() =
+            Some("未检测到运行中的 Sky.exe 窗口，请先启动游戏".to_string());
+        let err = guard.focus_target_window("Sky.exe").unwrap_err();
+        assert!(err.to_string().contains("Sky.exe"));
+        assert!(!guard.is_target_focused("Sky.exe"));
+        assert!(mock.recorded_events().is_empty());
+
+        // Case 2: Permission mismatch (UIPI) -> returns clear admin hint, zero keys sent
+        *mock.mock_focus_error.lock().unwrap() = Some(
+            "检测到游戏窗口但无法切至前台（权限不匹配），请右键以管理员身份运行 SkyDuet"
+                .to_string(),
+        );
+        let err_perm = guard.focus_target_window("Sky.exe").unwrap_err();
+        assert!(err_perm.to_string().contains("管理员"));
+        assert!(mock.recorded_events().is_empty());
+
+        // Case 3: Success -> focuses cleanly
+        *mock.mock_focus_error.lock().unwrap() = None;
+        guard.focus_target_window("Sky.exe").unwrap();
+        assert!(guard.is_target_focused("Sky.exe"));
     }
 }

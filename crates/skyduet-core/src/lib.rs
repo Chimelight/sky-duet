@@ -9,7 +9,10 @@ pub mod synth;
 
 #[cfg(test)]
 mod tests {
-    use crate::dsp::{detect_pitch_yin, detect_sustain_capability, midi_to_freq, AudioSyncTrigger};
+    use crate::dsp::{
+        analyze_signal_level, detect_pitch_yin, detect_pitch_yin_robust, detect_sustain_capability,
+        midi_to_freq, AudioSyncTrigger, CalibrationError,
+    };
     use crate::highlight::recommend_highlights;
     use crate::importer::{MidiImporter, ScoreImporter, SkyJsonImporter};
     use crate::instruments::InstrumentRegistry;
@@ -229,7 +232,36 @@ mod tests {
         assert!(reg.get("cello_duets").unwrap().supports_sustain);
         assert!(reg.get("violin_triumph").unwrap().supports_sustain);
         assert!(reg.get("harmonica").unwrap().supports_sustain);
-        assert!(reg.get("flute_transverse").unwrap().supports_sustain);
+        assert!(!reg.get("flute_transverse").unwrap().supports_sustain);
+        assert!(!reg.get("ocarina").unwrap().supports_sustain);
+        assert!(!reg.get("ocarina_manta").unwrap().supports_sustain);
+
+        let sustain_ids: Vec<&str> = reg
+            .list()
+            .into_iter()
+            .filter(|i| i.supports_sustain)
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(
+            sustain_ids.len(),
+            8,
+            "expected exactly 8 empirically verified sustain instruments, got {:?}",
+            sustain_ids
+        );
+        for expected in [
+            "cello",
+            "cello_duets",
+            "guitar_electric",
+            "guitar_blue_electric",
+            "saxophone_triumph",
+            "violin_triumph",
+            "voice_aurora",
+            "harmonica",
+        ] {
+            let inst = reg.get(expected).expect("expected sustain instrument");
+            assert!(inst.supports_sustain, "{} should support sustain", expected);
+            assert_eq!(inst.archetype, InstrumentArchetype::Melody15KeySustain);
+        }
         assert_eq!(reg.get("drum_prophecy").unwrap().key_count, 8);
         assert_eq!(reg.get("drum_fortune").unwrap().key_count, 8);
         assert_eq!(reg.get("cymbals").unwrap().key_count, 8);
@@ -602,5 +634,147 @@ mod tests {
         assert_eq!(rep.events[0].key_index, 0);
         assert_eq!(rep.events[1].key_index, 2);
         assert_eq!(rep.events[2].key_index, 7);
+    }
+
+    #[test]
+    fn test_r5_robust_yin_all_12_keys_with_delay_wind_noise_and_rejections() {
+        let sr = 48_000u32;
+        let total_ms = 450usize;
+        let total_samples = (sr as usize * total_ms) / 1000;
+        let delay_samples = (sr as usize * 100) / 1000; // 100ms leading silence before note
+
+        // 1. All 12 major keys (C4..B4) with 100ms leading delay + deterministic mild wind noise
+        for midi in 60u8..=71 {
+            let freq = midi_to_freq(midi);
+            let mut seed = 0x1234_5678_9ABC_DEF0u64 ^ (midi as u64 * 0x9E37_79B9);
+            let mut wind_lp = 0.0f64;
+            let mut pcm = Vec::with_capacity(total_samples);
+
+            for i in 0..total_samples {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let white = (((seed >> 33) as f64) / (u32::MAX as f64)) * 2.0 - 1.0;
+                // Gentle low-passed wind/ocean bed (realistic Sky Home ambience)
+                wind_lp = 0.92 * wind_lp + 0.08 * white;
+                let mut sample = wind_lp * 0.04;
+
+                if i >= delay_samples {
+                    let t = ((i - delay_samples) as f64) / (sr as f64);
+                    let env = (t / 0.008).min(1.0) * (-2.2 * t).exp();
+                    sample += env
+                        * (0.55 * (2.0 * PI * freq * t).sin()
+                            + 0.22 * (2.0 * PI * 2.0 * freq * t).sin()
+                            + 0.08 * (2.0 * PI * 3.0 * freq * t).sin());
+                }
+                pcm.push(sample as f32);
+            }
+
+            let det = detect_pitch_yin_robust(&pcm, sr)
+                .unwrap_or_else(|e| panic!("MIDI {} failed robust detection: {}", midi, e));
+            assert_eq!(
+                det.midi, midi,
+                "Expected MIDI {} under delay + wind noise, got {:?}",
+                midi, det
+            );
+            assert_eq!(det.key_index, midi % 12);
+            assert!(det.confidence >= 0.72);
+        }
+
+        // 2. Pure silence (and sub-threshold floor) -> SilentAudio
+        let silent = vec![0.0f32; total_samples];
+        let level = analyze_signal_level(&silent);
+        assert!(level.is_silent);
+        assert!(matches!(
+            detect_pitch_yin_robust(&silent, sr),
+            Err(CalibrationError::SilentAudio { .. })
+        ));
+
+        let near_zero = vec![0.0005f32; total_samples];
+        assert!(matches!(
+            detect_pitch_yin_robust(&near_zero, sr),
+            Err(CalibrationError::SilentAudio { .. })
+        ));
+
+        // 3. Pure broadband white noise -> TooNoisyOrUnstable (never misclassified as a major key)
+        let mut seed = 0xCAFE_BABE_1337_0001u64;
+        let white_noise: Vec<f32> = (0..total_samples)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let n = (((seed >> 33) as f64) / (u32::MAX as f64)) * 2.0 - 1.0;
+                (n * 0.35) as f32
+            })
+            .collect();
+        let noise_check = analyze_signal_level(&white_noise);
+        assert!(!noise_check.is_silent);
+        assert!(matches!(
+            detect_pitch_yin_robust(&white_noise, sr),
+            Err(CalibrationError::TooNoisyOrUnstable { .. })
+        ));
+    }
+
+    #[test]
+    fn test_synth_user_sample_48khz_resamples_without_pitch_shift() {
+        use crate::synth::{load_user_sample_at_output_rate, SAMPLE_RATE};
+        use std::io::Write;
+
+        let tmp_root = std::env::temp_dir().join(format!(
+            "skyduet_synth_resample_test_{}",
+            std::process::id()
+        ));
+        let inst_dir = tmp_root.join("piano_standard");
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&inst_dir).unwrap();
+
+        // Write a 48kHz 16-bit mono WAV containing a 440Hz (A4, MIDI 69) sine wave (0.3s)
+        let src_sr = 48_000u32;
+        let len = (src_sr as usize) * 3 / 10;
+        let pcm: Vec<i16> = (0..len)
+            .map(|i| {
+                let t = (i as f64) / (src_sr as f64);
+                ((0.7 * (2.0 * PI * 440.0 * t).sin()) * 32767.0) as i16
+            })
+            .collect();
+
+        let wav_path = inst_dir.join("key_00.wav");
+        {
+            let mut f = std::fs::File::create(&wav_path).unwrap();
+            let data_bytes = (pcm.len() * 2) as u32;
+            f.write_all(b"RIFF").unwrap();
+            f.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+            f.write_all(b"WAVE").unwrap();
+            f.write_all(b"fmt ").unwrap();
+            f.write_all(&16u32.to_le_bytes()).unwrap();
+            f.write_all(&1u16.to_le_bytes()).unwrap();
+            f.write_all(&1u16.to_le_bytes()).unwrap();
+            f.write_all(&src_sr.to_le_bytes()).unwrap();
+            f.write_all(&(src_sr * 2).to_le_bytes()).unwrap();
+            f.write_all(&2u16.to_le_bytes()).unwrap();
+            f.write_all(&16u16.to_le_bytes()).unwrap();
+            f.write_all(b"data").unwrap();
+            f.write_all(&data_bytes.to_le_bytes()).unwrap();
+            for &s in &pcm {
+                f.write_all(&s.to_le_bytes()).unwrap();
+            }
+        }
+
+        let resampled = load_user_sample_at_output_rate(&tmp_root, "piano_standard", 0)
+            .expect("load wav")
+            .expect("sample exists");
+        let expected_len = ((len as f64) * (SAMPLE_RATE as f64) / (src_sr as f64)).round() as usize;
+        assert!(
+            (resampled.len() as isize - expected_len as isize).abs() <= 2,
+            "expected resampled len ~{}, got {}",
+            expected_len,
+            resampled.len()
+        );
+
+        let det = detect_pitch_yin(&resampled, SAMPLE_RATE).expect("detect resampled pitch");
+        assert_eq!(
+            det.midi, 69,
+            "48kHz A4 must stay A4 at 44.1kHz, got {:?}",
+            det
+        );
+        assert!((det.f0_hz - 440.0).abs() < 2.0);
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }
