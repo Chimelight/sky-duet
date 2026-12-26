@@ -179,7 +179,7 @@ impl AudioLoopbackSource for MockPlatformDriver {
 pub fn create_default_key_driver() -> Box<dyn KeyOutputDriver> {
     #[cfg(target_os = "windows")]
     {
-        Box::new(windows_impl::WinKeyDriver::default())
+        Box::new(windows_impl::WinKeyDriver)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -366,11 +366,9 @@ pub mod windows_impl {
             let _ = initialize_mta();
             let selected = device_id.and_then(|target_id| {
                 let collection = DeviceCollection::new(&Direction::Render).ok()?;
-                for item in &collection {
-                    if let Ok(dev) = item {
-                        if dev.get_id().ok().as_deref() == Some(target_id) {
-                            return Some(dev);
-                        }
+                for dev in (&collection).into_iter().flatten() {
+                    if dev.get_id().ok().as_deref() == Some(target_id) {
+                        return Some(dev);
                     }
                 }
                 None
