@@ -778,6 +778,8 @@ mod tests {
             uv_path: None,
             script_dir: "/Users/alice/Library/Application Support/SkyDuet/ai_transcriber"
                 .to_string(),
+            runtime_dir: "/Users/alice/Library/Application Support/SkyDuet-AI".to_string(),
+            disk_usage_bytes: 0,
             has_demucs: true,
             has_basic_pitch: true,
             has_onnx: true,

@@ -34,8 +34,10 @@ use skyduet_platform::storage::{
     ProjectStore, RealmSpotStore, SavedProjectMeta,
 };
 use skyduet_platform::transcriber::{
-    install_runtime, is_supported_audio_ext, probe_status, run_transcribe_audio, AiInstallOptions,
-    AiProgressEvent, AiTranscribeOptions, AiTranscriberStatus,
+    default_shared_ai_root, install_runtime_with_shared, is_supported_audio_ext,
+    plugin_root_dir_with_shared, probe_status_with_shared, run_transcribe_audio_with_shared,
+    uninstall_runtime_with_shared, AiInstallOptions, AiProgressEvent, AiTranscribeOptions,
+    AiTranscriberStatus, AiUninstallResult,
 };
 use skyduet_platform::updater::{
     check_for_updates as fetch_latest_release, download_and_verify_update, UpdateCheckResult,
@@ -73,6 +75,7 @@ pub struct SharedAppState {
     pub update_cancel: Arc<AtomicBool>,
     pub update_running: Arc<AtomicBool>,
     pub data_dir: PathBuf,
+    pub ai_shared_dir: Option<PathBuf>,
     pub logger: AppLogger,
     pub project_store: ProjectStore,
     pub drum_profile_store: DrumProfileStore,
@@ -81,7 +84,11 @@ pub struct SharedAppState {
 }
 
 impl SharedAppState {
-    fn new(data_dir: PathBuf) -> Self {
+    pub fn new(data_dir: PathBuf) -> Self {
+        Self::with_ai_shared_dir(data_dir, None)
+    }
+
+    pub fn with_ai_shared_dir(data_dir: PathBuf, ai_shared_dir: Option<PathBuf>) -> Self {
         let _ = fs::create_dir_all(&data_dir);
         let logger = AppLogger::new(&data_dir);
         let project_store = ProjectStore::new(&data_dir);
@@ -107,8 +114,9 @@ impl SharedAppState {
         }
 
         logger.info(&format!(
-            "SharedAppState initialized (data_dir={}, instruments={})",
+            "SharedAppState initialized (data_dir={}, ai_shared_dir={:?}, instruments={})",
             data_dir.display(),
+            ai_shared_dir,
             registry.len()
         ));
 
@@ -134,6 +142,7 @@ impl SharedAppState {
             update_cancel: Arc::new(AtomicBool::new(false)),
             update_running: Arc::new(AtomicBool::new(false)),
             data_dir,
+            ai_shared_dir,
             logger,
             project_store,
             drum_profile_store,
@@ -643,7 +652,7 @@ fn build_diagnostic_draft_for_state(
     state: &SharedAppState,
 ) -> Result<DiagnosticDraft, String> {
     let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
-    let mut ai_status = probe_status(&state.data_dir);
+    let mut ai_status = probe_status_with_shared(&state.data_dir, state.ai_shared_dir.as_deref());
     ai_status.installing = state.ai_installing.load(Ordering::SeqCst);
     ai_status.busy = state.ai_busy.load(Ordering::SeqCst);
     let recent_logs = state.logger.read_recent_lines(150);
@@ -1487,6 +1496,13 @@ async fn check_for_updates(
     result
 }
 
+/// Arguments passed to the Tauri 2 NSIS installer for passive in-place upgrade and auto-restart:
+/// `/P` passive progress UI, `/UPDATE` skip uninstall confirmation & preserve app data,
+/// `/R` relaunch updated app via `RunAsUser` upon completion.
+fn build_nsis_update_args() -> [&'static str; 3] {
+    ["/P", "/UPDATE", "/R"]
+}
+
 #[tauri::command]
 async fn download_and_install_update(
     state: State<'_, SharedAppState>,
@@ -1582,6 +1598,7 @@ async fn download_and_install_update(
         );
 
         std::process::Command::new(&verified_path)
+            .args(build_nsis_update_args())
             .spawn()
             .map_err(|e| {
                 let err_msg = format!("拉起安装程序失败: {}", e);
@@ -1601,7 +1618,7 @@ async fn download_and_install_update(
 
         let app_for_exit = app.clone();
         thread::spawn(move || {
-            thread::sleep(Duration::from_millis(450));
+            thread::sleep(Duration::from_millis(150));
             app_for_exit.exit(0);
         });
     } else {
@@ -1678,7 +1695,7 @@ fn now_epoch_millis() -> u128 {
 fn get_ai_transcriber_status(
     state: State<'_, SharedAppState>,
 ) -> Result<AiTranscriberStatus, String> {
-    let mut status = probe_status(&state.data_dir);
+    let mut status = probe_status_with_shared(&state.data_dir, state.ai_shared_dir.as_deref());
     let installing = state.ai_installing.load(Ordering::SeqCst);
     let busy = state.ai_busy.load(Ordering::SeqCst);
     status.installing = installing;
@@ -1710,19 +1727,26 @@ fn install_ai_transcriber(
 
     state.ai_cancel_flag.store(false, Ordering::SeqCst);
     let data_dir = state.data_dir.clone();
+    let ai_shared_dir = state.ai_shared_dir.clone();
     let installing_flag = Arc::clone(&state.ai_installing);
     let cancel_flag = Arc::clone(&state.ai_cancel_flag);
 
     state.logger.info(&format!(
-        "Starting AI transcriber runtime install (china_mirror={}, enable_cuda={})",
-        options.use_china_mirror, options.enable_cuda
+        "Starting AI transcriber runtime install (china_mirror={}, enable_cuda={}, ai_shared_dir={:?})",
+        options.use_china_mirror, options.enable_cuda, ai_shared_dir
     ));
 
     thread::spawn(move || {
         let _guard = AtomicFlagGuard(installing_flag);
-        let result = install_runtime(&data_dir, &options, &cancel_flag, |ev| {
-            let _ = app.emit("skyduet://ai-progress", &ev);
-        });
+        let result = install_runtime_with_shared(
+            &data_dir,
+            ai_shared_dir.as_deref(),
+            &options,
+            &cancel_flag,
+            |ev| {
+                let _ = app.emit("skyduet://ai-progress", &ev);
+            },
+        );
 
         match result {
             Ok(status) => {
@@ -1768,6 +1792,7 @@ fn spawn_audio_transcribe_task(
 ) {
     let state_ref = app.state::<SharedAppState>();
     let data_dir = state_ref.data_dir.clone();
+    let ai_shared_dir = state_ref.ai_shared_dir.clone();
     let cancel_flag = Arc::clone(&state_ref.ai_cancel_flag);
     state_ref.logger.info(&format!(
         "Starting AI audio transcription: input='{}', title='{}', mode='{}', min_note_ms={}, min_vel={}",
@@ -1797,8 +1822,9 @@ fn spawn_audio_transcribe_task(
             },
         );
 
-        let transcribe_res = run_transcribe_audio(
+        let transcribe_res = run_transcribe_audio_with_shared(
             &data_dir,
+            ai_shared_dir.as_deref(),
             &input_audio_path,
             &output_midi_path,
             &options,
@@ -2013,6 +2039,73 @@ fn cancel_ai_task(state: State<'_, SharedAppState>) -> Result<(), String> {
     state
         .logger
         .warn("IPC cancel_ai_task triggered: cancelling active AI task");
+    Ok(())
+}
+
+#[tauri::command]
+async fn uninstall_ai_transcriber(
+    state: State<'_, SharedAppState>,
+) -> Result<AiUninstallResult, String> {
+    if state.ai_installing.load(Ordering::SeqCst)
+        || state
+            .ai_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+    {
+        return Err("当前有离线 AI 安装或转谱任务正在运行，请先取消或等待完成后再卸载".to_string());
+    }
+    let _busy_guard = AtomicFlagGuard(Arc::clone(&state.ai_busy));
+
+    let data_dir = state.data_dir.clone();
+    let ai_shared_dir = state.ai_shared_dir.clone();
+    state.logger.info(&format!(
+        "Uninstalling offline AI runtime (data_dir={}, ai_shared_dir={:?})",
+        data_dir.display(),
+        ai_shared_dir
+    ));
+
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        uninstall_runtime_with_shared(&data_dir, ai_shared_dir.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("卸载离线 AI 运行环境任务执行异常: {}", e))??;
+
+    state.logger.info(&format!(
+        "Uninstalled offline AI runtime (freed_bytes={}, runtime_dir={})",
+        result.freed_bytes, result.status.runtime_dir
+    ));
+    Ok(result)
+}
+
+#[tauri::command]
+fn open_ai_runtime_dir(state: State<'_, SharedAppState>) -> Result<(), String> {
+    let target_dir = plugin_root_dir_with_shared(&state.data_dir, state.ai_shared_dir.as_deref());
+    fs::create_dir_all(&target_dir).map_err(|e| format!("无法创建离线 AI 运行目录: {}", e))?;
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&target_dir)
+            .spawn()
+            .map_err(|e| format!("无法打开离线 AI 运行目录: {}", e))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&target_dir)
+            .spawn()
+            .map_err(|e| format!("无法打开离线 AI 运行目录: {}", e))?;
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&target_dir)
+            .spawn()
+            .map_err(|e| format!("无法打开离线 AI 运行目录: {}", e))?;
+    }
+    state
+        .logger
+        .info(&format!("Opened AI runtime dir: {}", target_dir.display()));
     Ok(())
 }
 
@@ -2235,7 +2328,7 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| PathBuf::from("./skyduet_data"));
-            let state = SharedAppState::new(data_dir);
+            let state = SharedAppState::with_ai_shared_dir(data_dir, default_shared_ai_root());
 
             let mut registered_count = 0usize;
             for (label, shortcut, _) in default_global_shortcuts() {
@@ -2313,6 +2406,8 @@ pub fn run() {
             test_key_sequence,
             get_ai_transcriber_status,
             install_ai_transcriber,
+            uninstall_ai_transcriber,
+            open_ai_runtime_dir,
             import_audio_base64,
             import_audio_path,
             cancel_ai_task,
@@ -2532,5 +2627,37 @@ mod tests {
             .is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_build_nsis_update_args_includes_passive_update_and_relaunch() {
+        let args = build_nsis_update_args();
+        assert_eq!(args, ["/P", "/UPDATE", "/R"]);
+        assert!(args.contains(&"/P"));
+        assert!(args.contains(&"/UPDATE"));
+        assert!(args.contains(&"/R"));
+    }
+
+    #[test]
+    fn test_shared_app_state_with_ai_shared_dir_isolation() {
+        let base = std::env::temp_dir().join(format!(
+            "skyduet_desktop_ai_shared_test_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("app_data");
+        let shared_dir = base.join("SkyDuet-AI");
+
+        let isolated = SharedAppState::new(data_dir.clone());
+        assert!(isolated.ai_shared_dir.is_none());
+
+        let with_shared =
+            SharedAppState::with_ai_shared_dir(data_dir.clone(), Some(shared_dir.clone()));
+        assert_eq!(
+            with_shared.ai_shared_dir.as_deref(),
+            Some(shared_dir.as_path())
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -49,12 +49,23 @@ pub struct AiTranscriberStatus {
     pub python_path: Option<String>,
     pub uv_path: Option<String>,
     pub script_dir: String,
+    #[serde(default)]
+    pub runtime_dir: String,
+    #[serde(default)]
+    pub disk_usage_bytes: u64,
     pub has_demucs: bool,
     pub has_basic_pitch: bool,
     pub has_onnx: bool,
     pub has_ffmpeg: bool,
     pub gpu_available: bool,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiUninstallResult {
+    pub freed_bytes: u64,
+    pub status: AiTranscriberStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,14 +170,73 @@ struct SelfCheckJson {
     gpu_available: bool,
 }
 
-/// Returns the root folder `data_dir/ai_transcriber`.
-pub fn plugin_root_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("ai_transcriber")
+/// Returns the default standalone persistent AI runtime root directory outside the
+/// app-specific data directory so OS installers/uninstallers (such as Windows NSIS
+/// `RmDir /r`) do not wipe multi-GB Python/model caches during app upgrades or reinstalls.
+pub fn default_shared_ai_root() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|local| PathBuf::from(local).join("SkyDuet-AI"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| {
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("SkyDuet-AI")
+            })
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(xdg).join("SkyDuet-AI"));
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| {
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("SkyDuet-AI")
+            })
+    }
 }
 
-/// Returns the isolated `.venv` Python interpreter path for the current OS.
-pub fn venv_python_path(data_dir: &Path) -> PathBuf {
-    let venv_dir = plugin_root_dir(data_dir).join(".venv");
+/// Resolves the AI runtime root directory with optional standalone `shared_root`.
+///
+/// Priority when `shared_root` is `Some(shared)`:
+/// 1. If `shared/.venv` exists -> use `shared`.
+/// 2. Else if legacy `data_dir/ai_transcriber/.venv` exists -> keep using legacy dir
+///    so existing users are not forced to re-download gigabytes of dependencies.
+/// 3. Else (fresh install) -> use `shared`.
+///
+/// When `shared_root` is `None` (e.g. isolated unit tests), returns `data_dir/ai_transcriber`.
+pub fn plugin_root_dir_with_shared(data_dir: &Path, shared_root: Option<&Path>) -> PathBuf {
+    let legacy = data_dir.join("ai_transcriber");
+    if let Some(shared) = shared_root {
+        if shared.join(".venv").exists() {
+            return shared.to_path_buf();
+        }
+        if legacy.join(".venv").exists() {
+            return legacy;
+        }
+        return shared.to_path_buf();
+    }
+    legacy
+}
+
+/// Returns the legacy root folder `data_dir/ai_transcriber`.
+pub fn plugin_root_dir(data_dir: &Path) -> PathBuf {
+    plugin_root_dir_with_shared(data_dir, None)
+}
+
+fn venv_python_path_in(runtime_root: &Path) -> PathBuf {
+    let venv_dir = runtime_root.join(".venv");
     #[cfg(target_os = "windows")]
     {
         venv_dir.join("Scripts").join("python.exe")
@@ -177,9 +247,18 @@ pub fn venv_python_path(data_dir: &Path) -> PathBuf {
     }
 }
 
-/// Returns the isolated bundled `uv` executable path under `data_dir/ai_transcriber/bin`.
-pub fn bundled_uv_path(data_dir: &Path) -> PathBuf {
-    let bin_dir = plugin_root_dir(data_dir).join("bin");
+/// Returns the isolated `.venv` Python interpreter path for the current OS.
+pub fn venv_python_path_with_shared(data_dir: &Path, shared_root: Option<&Path>) -> PathBuf {
+    venv_python_path_in(&plugin_root_dir_with_shared(data_dir, shared_root))
+}
+
+/// Returns the isolated `.venv` Python interpreter path under `data_dir/ai_transcriber`.
+pub fn venv_python_path(data_dir: &Path) -> PathBuf {
+    venv_python_path_with_shared(data_dir, None)
+}
+
+fn bundled_uv_path_in(runtime_root: &Path) -> PathBuf {
+    let bin_dir = runtime_root.join("bin");
     #[cfg(target_os = "windows")]
     {
         bin_dir.join("uv.exe")
@@ -188,6 +267,120 @@ pub fn bundled_uv_path(data_dir: &Path) -> PathBuf {
     {
         bin_dir.join("uv")
     }
+}
+
+/// Returns the isolated bundled `uv` executable path under the resolved runtime root.
+pub fn bundled_uv_path_with_shared(data_dir: &Path, shared_root: Option<&Path>) -> PathBuf {
+    bundled_uv_path_in(&plugin_root_dir_with_shared(data_dir, shared_root))
+}
+
+/// Returns the isolated bundled `uv` executable path under `data_dir/ai_transcriber/bin`.
+pub fn bundled_uv_path(data_dir: &Path) -> PathBuf {
+    bundled_uv_path_with_shared(data_dir, None)
+}
+
+/// Configures environment variables so Python binaries, uv package caches, and AI model
+/// weights (PyTorch/Demucs, HuggingFace, XDG) persist inside `runtime_root`.
+fn apply_runtime_env(cmd: &mut Command, runtime_root: &Path) {
+    let models_cache = runtime_root.join("models_cache");
+    cmd.env("TORCH_HOME", models_cache.join("torch"))
+        .env("HF_HOME", models_cache.join("huggingface"))
+        .env("XDG_CACHE_HOME", models_cache.join("xdg"))
+        .env("UV_CACHE_DIR", runtime_root.join("uv_cache"))
+        .env("UV_PYTHON_INSTALL_DIR", runtime_root.join("python"));
+}
+
+/// Safely computes the recursive disk usage in bytes for `path`, skipping symlinks to
+/// avoid cycles and returning `0` when `path` does not exist.
+pub fn compute_dir_size_bytes(path: &Path) -> u64 {
+    let Ok(root_meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if root_meta.file_type().is_symlink() {
+        return 0;
+    }
+    if root_meta.is_file() {
+        return root_meta.len();
+    }
+    if !root_meta.is_dir() {
+        return 0;
+    }
+
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(entry_path);
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn collect_ai_runtime_dirs(data_dir: &Path, shared_root: Option<&Path>) -> Vec<PathBuf> {
+    let legacy = data_dir.join("ai_transcriber");
+    let mut dirs = Vec::new();
+    if let Some(shared) = shared_root {
+        dirs.push(shared.to_path_buf());
+        let same_path = if shared == legacy {
+            true
+        } else {
+            match (fs::canonicalize(shared), fs::canonicalize(&legacy)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            }
+        };
+        if !same_path {
+            dirs.push(legacy);
+        }
+    } else {
+        dirs.push(legacy);
+    }
+    dirs
+}
+
+fn total_ai_disk_usage_bytes(data_dir: &Path, shared_root: Option<&Path>) -> u64 {
+    collect_ai_runtime_dirs(data_dir, shared_root)
+        .into_iter()
+        .map(|dir| compute_dir_size_bytes(&dir))
+        .fold(0u64, u64::saturating_add)
+}
+
+fn is_safe_ai_uninstall_dir(path: &Path) -> bool {
+    if path.as_os_str().is_empty() {
+        return false;
+    }
+    if path.parent().is_none()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let has_non_empty_parent = path
+        .parent()
+        .map(|p| !p.as_os_str().is_empty())
+        .unwrap_or(false);
+    if !has_non_empty_parent {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.contains("SkyDuet-AI") || name.contains("ai_transcriber")
 }
 
 fn uv_binary_name() -> &'static str {
@@ -236,10 +429,8 @@ pub fn parse_transcribe_progress_line(line: &str) -> Option<TranscribeProgressLi
     serde_json::from_str::<TranscribeProgressLine>(trimmed).ok()
 }
 
-/// Extracts the latest embedded `transcribe.py` and `requirements.txt` into `data_dir/ai_transcriber/`.
-pub fn ensure_plugin_files(data_dir: &Path) -> Result<PathBuf, PlatformError> {
-    let script_dir = plugin_root_dir(data_dir);
-    fs::create_dir_all(&script_dir)?;
+fn ensure_plugin_files_in(script_dir: &Path) -> Result<PathBuf, PlatformError> {
+    fs::create_dir_all(script_dir)?;
 
     let script_path = script_dir.join("transcribe.py");
     let should_write_script = fs::read_to_string(&script_path)
@@ -257,12 +448,25 @@ pub fn ensure_plugin_files(data_dir: &Path) -> Result<PathBuf, PlatformError> {
         fs::write(&req_path, EMBEDDED_REQUIREMENTS_TXT)?;
     }
 
-    Ok(script_dir)
+    Ok(script_dir.to_path_buf())
 }
 
-/// Searches for `uv` in the isolated plugin directory, standard user paths, and system `PATH`.
-pub fn find_uv_binary(data_dir: &Path) -> Option<PathBuf> {
-    let bundled = bundled_uv_path(data_dir);
+/// Extracts the latest embedded `transcribe.py` and `requirements.txt` into the resolved AI runtime directory.
+pub fn ensure_plugin_files_with_shared(
+    data_dir: &Path,
+    shared_root: Option<&Path>,
+) -> Result<PathBuf, PlatformError> {
+    let script_dir = plugin_root_dir_with_shared(data_dir, shared_root);
+    ensure_plugin_files_in(&script_dir)
+}
+
+/// Extracts the latest embedded `transcribe.py` and `requirements.txt` into `data_dir/ai_transcriber/`.
+pub fn ensure_plugin_files(data_dir: &Path) -> Result<PathBuf, PlatformError> {
+    ensure_plugin_files_with_shared(data_dir, None)
+}
+
+fn find_uv_binary_in(runtime_root: &Path) -> Option<PathBuf> {
+    let bundled = bundled_uv_path_in(runtime_root);
     if bundled.is_file() {
         return Some(bundled);
     }
@@ -296,6 +500,17 @@ pub fn find_uv_binary(data_dir: &Path) -> Option<PathBuf> {
     }
 
     None
+}
+
+/// Searches for `uv` in the resolved plugin directory, standard user paths, and system `PATH`.
+pub fn find_uv_binary_with_shared(data_dir: &Path, shared_root: Option<&Path>) -> Option<PathBuf> {
+    let runtime_root = plugin_root_dir_with_shared(data_dir, shared_root);
+    find_uv_binary_in(&runtime_root)
+}
+
+/// Searches for `uv` in the isolated plugin directory, standard user paths, and system `PATH`.
+pub fn find_uv_binary(data_dir: &Path) -> Option<PathBuf> {
+    find_uv_binary_with_shared(data_dir, None)
 }
 
 /// Runs a short-lived command with a hard timeout so status probing never blocks the UI.
@@ -354,21 +569,28 @@ fn run_command_with_timeout(
     Ok((status.success(), stdout, stderr))
 }
 
-/// Probes whether the isolated AI transcriber Python runtime and dependencies are installed.
-pub fn probe_status(data_dir: &Path) -> AiTranscriberStatus {
-    let script_dir = ensure_plugin_files(data_dir).unwrap_or_else(|_| plugin_root_dir(data_dir));
-    let script_dir_str = script_dir.to_string_lossy().to_string();
-    let uv_path = find_uv_binary(data_dir).map(|p| p.to_string_lossy().to_string());
-    let python_exe = venv_python_path(data_dir);
+/// Probes whether the isolated AI transcriber Python runtime and dependencies are installed,
+/// using optional standalone `shared_root` and reporting active runtime path and disk usage.
+pub fn probe_status_with_shared(
+    data_dir: &Path,
+    shared_root: Option<&Path>,
+) -> AiTranscriberStatus {
+    let runtime_root = plugin_root_dir_with_shared(data_dir, shared_root);
+    let runtime_dir_str = runtime_root.to_string_lossy().to_string();
+    let uv_path = find_uv_binary_in(&runtime_root).map(|p| p.to_string_lossy().to_string());
+    let python_exe = venv_python_path_in(&runtime_root);
 
     if !python_exe.is_file() {
+        let disk_usage_bytes = total_ai_disk_usage_bytes(data_dir, shared_root);
         return AiTranscriberStatus {
             installed: false,
             installing: false,
             busy: false,
             python_path: None,
             uv_path,
-            script_dir: script_dir_str,
+            script_dir: runtime_dir_str.clone(),
+            runtime_dir: runtime_dir_str,
+            disk_usage_bytes,
             has_demucs: false,
             has_basic_pitch: false,
             has_onnx: false,
@@ -379,6 +601,9 @@ pub fn probe_status(data_dir: &Path) -> AiTranscriberStatus {
         };
     }
 
+    let script_dir = ensure_plugin_files_in(&runtime_root).unwrap_or_else(|_| runtime_root.clone());
+    let script_dir_str = script_dir.to_string_lossy().to_string();
+    let disk_usage_bytes = total_ai_disk_usage_bytes(data_dir, shared_root);
     let python_str = python_exe.to_string_lossy().to_string();
     let script_path = script_dir.join("transcribe.py");
 
@@ -386,6 +611,7 @@ pub fn probe_status(data_dir: &Path) -> AiTranscriberStatus {
     cmd.arg(&script_path)
         .arg("--self-check")
         .env("PYTHONIOENCODING", "utf-8");
+    apply_runtime_env(&mut cmd, &runtime_root);
 
     match run_command_with_timeout(&mut cmd, Duration::from_secs(15)) {
         Ok((true, stdout, _stderr)) => {
@@ -416,6 +642,8 @@ pub fn probe_status(data_dir: &Path) -> AiTranscriberStatus {
                         python_path: Some(python_str),
                         uv_path,
                         script_dir: script_dir_str,
+                        runtime_dir: runtime_dir_str,
+                        disk_usage_bytes,
                         has_demucs: check.demucs,
                         has_basic_pitch: check.basic_pitch,
                         has_onnx: check.onnxruntime,
@@ -431,6 +659,8 @@ pub fn probe_status(data_dir: &Path) -> AiTranscriberStatus {
                     python_path: Some(python_str),
                     uv_path,
                     script_dir: script_dir_str,
+                    runtime_dir: runtime_dir_str,
+                    disk_usage_bytes,
                     has_demucs: false,
                     has_basic_pitch: false,
                     has_onnx: false,
@@ -447,6 +677,8 @@ pub fn probe_status(data_dir: &Path) -> AiTranscriberStatus {
             python_path: Some(python_str),
             uv_path,
             script_dir: script_dir_str,
+            runtime_dir: runtime_dir_str,
+            disk_usage_bytes,
             has_demucs: false,
             has_basic_pitch: false,
             has_onnx: false,
@@ -464,6 +696,8 @@ pub fn probe_status(data_dir: &Path) -> AiTranscriberStatus {
             python_path: Some(python_str),
             uv_path,
             script_dir: script_dir_str,
+            runtime_dir: runtime_dir_str,
+            disk_usage_bytes,
             has_demucs: false,
             has_basic_pitch: false,
             has_onnx: false,
@@ -472,6 +706,49 @@ pub fn probe_status(data_dir: &Path) -> AiTranscriberStatus {
             message: format!("AI 插件状态探测异常: {}", err),
         },
     }
+}
+
+/// Probes whether the isolated AI transcriber Python runtime and dependencies are installed.
+pub fn probe_status(data_dir: &Path) -> AiTranscriberStatus {
+    probe_status_with_shared(data_dir, None)
+}
+
+/// Safely removes offline AI runtime directories (`shared_root` and legacy `data_dir/ai_transcriber`),
+/// returning total freed bytes and the refreshed status.
+pub fn uninstall_runtime_with_shared(
+    data_dir: &Path,
+    shared_root: Option<&Path>,
+) -> Result<AiUninstallResult, PlatformError> {
+    let targets = collect_ai_runtime_dirs(data_dir, shared_root);
+    for target in &targets {
+        if !is_safe_ai_uninstall_dir(target) {
+            return Err(PlatformError::Transcriber(format!(
+                "安全校验拒绝删除非 AI 运行环境目录: {}",
+                target.display()
+            )));
+        }
+    }
+
+    let mut freed_bytes = 0u64;
+    for target in &targets {
+        if !target.exists() {
+            continue;
+        }
+        freed_bytes = freed_bytes.saturating_add(compute_dir_size_bytes(target));
+        fs::remove_dir_all(target).map_err(|e| {
+            PlatformError::Transcriber(format!(
+                "删除离线 AI 目录失败 ({}): {}",
+                target.display(),
+                e
+            ))
+        })?;
+    }
+
+    let status = probe_status_with_shared(data_dir, shared_root);
+    Ok(AiUninstallResult {
+        freed_bytes,
+        status,
+    })
 }
 
 fn check_cancelled(cancel_flag: &AtomicBool, action: &str) -> Result<(), PlatformError> {
@@ -593,9 +870,10 @@ fn apply_uv_pip_mirror(cmd: &mut Command, use_china_mirror: bool) {
 }
 
 /// Automatically installs isolated `uv`, Python 3.11 `.venv`, ONNX Basic Pitch (without TensorFlow),
-/// and Demucs 4-stem separation runtime, reporting step-by-step progress.
-pub fn install_runtime<F>(
+/// and Demucs 4-stem separation runtime into the resolved AI directory, reporting step-by-step progress.
+pub fn install_runtime_with_shared<F>(
     data_dir: &Path,
+    shared_root: Option<&Path>,
     opts: &AiInstallOptions,
     cancel_flag: &AtomicBool,
     mut on_progress: F,
@@ -615,11 +893,11 @@ where
     };
 
     emit("prepare", 4, "正在释放内置 AI 扒谱插件脚本...", false, None);
-    let script_dir = ensure_plugin_files(data_dir)?;
+    let script_dir = ensure_plugin_files_with_shared(data_dir, shared_root)?;
     check_cancelled(cancel_flag, "安装任务")?;
 
     // Step 1: Locate or install `uv`
-    let uv_bin = if let Some(existing) = find_uv_binary(data_dir) {
+    let uv_bin = if let Some(existing) = find_uv_binary_in(&script_dir) {
         emit("install_uv", 14, "已检测到 uv 包管理器", false, None);
         existing
     } else {
@@ -634,7 +912,7 @@ where
         fs::create_dir_all(&bin_dir)?;
         let mut uv_cmd = build_uv_install_command(&bin_dir);
         run_cancellable_command(&mut uv_cmd, cancel_flag, "下载安装 uv")?;
-        find_uv_binary(data_dir).ok_or_else(|| {
+        find_uv_binary_in(&script_dir).ok_or_else(|| {
             PlatformError::Transcriber(
                 "uv 安装脚本执行完毕，但未找到 uv 可执行文件，请检查网络连接".to_string(),
             )
@@ -643,7 +921,7 @@ where
 
     // Step 2: Create isolated Python 3.11 virtual environment
     let venv_dir = script_dir.join(".venv");
-    let venv_python = venv_python_path(data_dir);
+    let venv_python = venv_python_path_in(&script_dir);
     if !venv_python.is_file() {
         emit(
             "create_venv",
@@ -660,6 +938,7 @@ where
             .args(["venv", "--python", "3.11"])
             .arg(&venv_dir)
             .env("PYTHONIOENCODING", "utf-8");
+        apply_runtime_env(&mut venv_cmd, &script_dir);
         if opts.use_china_mirror {
             venv_cmd.env("UV_PYTHON_INSTALL_MIRROR", CHINA_UV_PYTHON_MIRROR);
             venv_cmd.env("UV_DEFAULT_INDEX", CHINA_PYPI_MIRROR);
@@ -708,6 +987,7 @@ where
             "scikit-learn",
             "typing-extensions",
         ]);
+    apply_runtime_env(&mut core_cmd, &script_dir);
     apply_uv_pip_mirror(&mut core_cmd, opts.use_china_mirror);
     run_cancellable_command(&mut core_cmd, cancel_flag, "安装 ONNX 与音频核心依赖")?;
 
@@ -724,6 +1004,7 @@ where
         .args(["pip", "install", "--python"])
         .arg(&venv_python)
         .args(["--no-deps", "basic-pitch"]);
+    apply_runtime_env(&mut bp_cmd, &script_dir);
     apply_uv_pip_mirror(&mut bp_cmd, opts.use_china_mirror);
     run_cancellable_command(&mut bp_cmd, cancel_flag, "安装 Basic Pitch 扒谱模块")?;
 
@@ -741,6 +1022,7 @@ where
             .args(["pip", "install", "--python"])
             .arg(&venv_python)
             .args(["torch", "torchaudio", "--index-url", PYTORCH_CUDA_INDEX]);
+        apply_runtime_env(&mut cuda_cmd, &script_dir);
         run_cancellable_command(&mut cuda_cmd, cancel_flag, "安装 PyTorch CUDA 组件")?;
     }
 
@@ -756,13 +1038,14 @@ where
         .args(["pip", "install", "--python"])
         .arg(&venv_python)
         .arg("demucs");
+    apply_runtime_env(&mut demucs_cmd, &script_dir);
     apply_uv_pip_mirror(&mut demucs_cmd, opts.use_china_mirror);
     run_cancellable_command(&mut demucs_cmd, cancel_flag, "安装 Demucs 分轨引擎")?;
 
     // Step 6: Verify installation with --self-check
     emit("verify", 94, "正在校验 AI 扒谱运行环境...", false, None);
     check_cancelled(cancel_flag, "环境校验")?;
-    let status = probe_status(data_dir);
+    let status = probe_status_with_shared(data_dir, shared_root);
     if !status.installed {
         return Err(PlatformError::Transcriber(format!(
             "安装已完成但环境自检未通过: {}",
@@ -774,9 +1057,24 @@ where
     Ok(status)
 }
 
-/// Executes `transcribe.py` inside the isolated `.venv` to convert an audio file into a multi-track MIDI.
-pub fn run_transcribe_audio<F>(
+/// Automatically installs isolated `uv`, Python 3.11 `.venv`, ONNX Basic Pitch (without TensorFlow),
+/// and Demucs 4-stem separation runtime into `data_dir/ai_transcriber`.
+pub fn install_runtime<F>(
     data_dir: &Path,
+    opts: &AiInstallOptions,
+    cancel_flag: &AtomicBool,
+    on_progress: F,
+) -> Result<AiTranscriberStatus, PlatformError>
+where
+    F: FnMut(AiProgressEvent),
+{
+    install_runtime_with_shared(data_dir, None, opts, cancel_flag, on_progress)
+}
+
+/// Executes `transcribe.py` inside the isolated `.venv` to convert an audio file into a multi-track MIDI.
+pub fn run_transcribe_audio_with_shared<F>(
+    data_dir: &Path,
+    shared_root: Option<&Path>,
     input_audio_path: &Path,
     output_midi_path: &Path,
     opts: &AiTranscribeOptions,
@@ -788,8 +1086,8 @@ where
 {
     check_cancelled(cancel_flag, "AI 扒谱任务")?;
 
-    let script_dir = ensure_plugin_files(data_dir)?;
-    let python_exe = venv_python_path(data_dir);
+    let script_dir = ensure_plugin_files_with_shared(data_dir, shared_root)?;
+    let python_exe = venv_python_path_in(&script_dir);
     if !python_exe.is_file() {
         return Err(PlatformError::Transcriber(
             "尚未安装 AI 扒谱插件运行环境，请先点击「一键安装 AI 扒谱插件」".to_string(),
@@ -843,6 +1141,7 @@ where
         .env("PYTHONIOENCODING", "utf-8")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    apply_runtime_env(&mut cmd, &script_dir);
     configure_background_command(&mut cmd);
 
     let mut child = cmd
@@ -932,6 +1231,29 @@ where
     }
 
     Ok(output_midi_path.to_path_buf())
+}
+
+/// Executes `transcribe.py` inside the isolated `.venv` under `data_dir/ai_transcriber`.
+pub fn run_transcribe_audio<F>(
+    data_dir: &Path,
+    input_audio_path: &Path,
+    output_midi_path: &Path,
+    opts: &AiTranscribeOptions,
+    cancel_flag: &AtomicBool,
+    on_progress: F,
+) -> Result<PathBuf, PlatformError>
+where
+    F: FnMut(AiProgressEvent),
+{
+    run_transcribe_audio_with_shared(
+        data_dir,
+        None,
+        input_audio_path,
+        output_midi_path,
+        opts,
+        cancel_flag,
+        on_progress,
+    )
 }
 
 #[cfg(test)]
@@ -1024,16 +1346,131 @@ mod tests {
         assert!(!status.installing);
         assert!(!status.busy);
         assert!(status.python_path.is_none());
+        assert_eq!(status.runtime_dir, status.script_dir);
+        assert_eq!(status.disk_usage_bytes, 0);
         assert!(!status.has_demucs);
         assert!(!status.has_basic_pitch);
         assert!(!status.has_onnx);
         assert!(!status.has_ffmpeg);
         assert!(!status.gpu_available);
-        assert!(Path::new(&status.script_dir)
-            .join("transcribe.py")
-            .is_file());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_plugin_root_dir_with_shared_priority_and_legacy_fallback() {
+        let base = unique_temp_dir("skyduet_transcriber_shared_prio");
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("app_data");
+        let shared_dir = base.join("SkyDuet-AI");
+        let legacy_dir = data_dir.join("ai_transcriber");
+
+        // 1. Fresh install with shared_root -> prefers shared_root
+        assert_eq!(
+            plugin_root_dir_with_shared(&data_dir, Some(&shared_dir)),
+            shared_dir
+        );
+        // 2. shared_root = None -> isolated in legacy data_dir/ai_transcriber
+        assert_eq!(plugin_root_dir_with_shared(&data_dir, None), legacy_dir);
+
+        // 3. Existing legacy .venv without shared .venv -> falls back to legacy
+        fs::create_dir_all(legacy_dir.join(".venv")).unwrap();
+        assert_eq!(
+            plugin_root_dir_with_shared(&data_dir, Some(&shared_dir)),
+            legacy_dir
+        );
+
+        // 4. Once shared .venv exists -> shared takes priority over legacy
+        fs::create_dir_all(shared_dir.join(".venv")).unwrap();
+        assert_eq!(
+            plugin_root_dir_with_shared(&data_dir, Some(&shared_dir)),
+            shared_dir
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_compute_dir_size_bytes_accuracy_and_missing_path() {
+        let base = unique_temp_dir("skyduet_transcriber_size");
+        let _ = fs::remove_dir_all(&base);
+
+        assert_eq!(compute_dir_size_bytes(&base), 0);
+
+        let nested = base.join("models_cache").join("torch");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(base.join("a.bin"), vec![1u8; 1024]).unwrap();
+        fs::write(nested.join("weights.pt"), vec![2u8; 4096]).unwrap();
+
+        assert_eq!(compute_dir_size_bytes(&base), 1024 + 4096);
+        assert_eq!(compute_dir_size_bytes(&base.join("a.bin")), 1024);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_uninstall_runtime_with_shared_cleans_ai_dirs_and_preserves_user_data() {
+        let base = unique_temp_dir("skyduet_transcriber_uninstall");
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("app_data");
+        let shared_dir = base.join("SkyDuet-AI");
+        let legacy_dir = data_dir.join("ai_transcriber");
+
+        // Create sibling user data that must NEVER be touched
+        let projects_dir = data_dir.join("projects");
+        fs::create_dir_all(&projects_dir).unwrap();
+        let project_file = projects_dir.join("my_song.skyduet");
+        let settings_file = data_dir.join("settings.json");
+        fs::write(&project_file, b"{\"title\":\"keep me\"}").unwrap();
+        fs::write(&settings_file, b"{\"theme\":\"dark\"}").unwrap();
+
+        // Populate both shared and legacy AI directories
+        fs::create_dir_all(shared_dir.join("models_cache").join("torch")).unwrap();
+        fs::write(
+            shared_dir.join("models_cache").join("torch").join("m.bin"),
+            vec![7u8; 2048],
+        )
+        .unwrap();
+        fs::create_dir_all(legacy_dir.join(".venv")).unwrap();
+        fs::write(legacy_dir.join(".venv").join("old.bin"), vec![9u8; 1024]).unwrap();
+
+        let status_before = probe_status_with_shared(&data_dir, Some(&shared_dir));
+        assert_eq!(status_before.disk_usage_bytes, 2048 + 1024);
+
+        let res = uninstall_runtime_with_shared(&data_dir, Some(&shared_dir))
+            .expect("uninstall succeeds");
+        assert_eq!(res.freed_bytes, 2048 + 1024);
+        assert!(!res.status.installed);
+        assert_eq!(res.status.disk_usage_bytes, 0);
+        assert_eq!(res.status.runtime_dir, shared_dir.to_string_lossy());
+        assert!(!shared_dir.exists());
+        assert!(!legacy_dir.exists());
+
+        // Sibling user files remain completely intact
+        assert!(project_file.is_file());
+        assert!(settings_file.is_file());
+        assert_eq!(
+            fs::read_to_string(&settings_file).unwrap(),
+            "{\"theme\":\"dark\"}"
+        );
+
+        // Safety check: rejecting arbitrary non-AI directories
+        let unsafe_dir = base.join("important_user_folder");
+        fs::create_dir_all(&unsafe_dir).unwrap();
+        assert!(uninstall_runtime_with_shared(&data_dir, Some(&unsafe_dir)).is_err());
+        assert!(unsafe_dir.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_default_shared_ai_root_ends_with_skyduet_ai() {
+        if let Some(root) = default_shared_ai_root() {
+            assert_eq!(
+                root.file_name().and_then(|n| n.to_str()),
+                Some("SkyDuet-AI")
+            );
+        }
     }
 
     #[test]
@@ -1050,5 +1487,25 @@ mod tests {
         let serialized = serde_json::to_string(&install_opts).unwrap();
         assert!(serialized.contains("useChinaMirror"));
         assert!(serialized.contains("enableCuda"));
+
+        let status_json = serde_json::to_string(&AiTranscriberStatus {
+            installed: false,
+            installing: false,
+            busy: false,
+            python_path: None,
+            uv_path: None,
+            script_dir: "/tmp/SkyDuet-AI".to_string(),
+            runtime_dir: "/tmp/SkyDuet-AI".to_string(),
+            disk_usage_bytes: 12345,
+            has_demucs: false,
+            has_basic_pitch: false,
+            has_onnx: false,
+            has_ffmpeg: false,
+            gpu_available: false,
+            message: "ok".to_string(),
+        })
+        .unwrap();
+        assert!(status_json.contains("runtimeDir"));
+        assert!(status_json.contains("diskUsageBytes"));
     }
 }
