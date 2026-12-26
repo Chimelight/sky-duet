@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AiInstallOptions,
   AiProgressEvent,
@@ -441,6 +442,11 @@ export async function setOverlayWindowSize(
 export async function recoverOverlayWindow(): Promise<void> {
   if (!isTauriRuntime()) return;
   return invokeWithTimeout("recover_overlay_window");
+}
+
+export async function startCurrentWindowDragging(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await getCurrentWindow().startDragging();
 }
 
 export async function getHotkeyStatuses(): Promise<HotkeyRegistrationStatus[]> {

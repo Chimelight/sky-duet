@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronUp,
   Grid,
+  GripVertical,
   Lock,
   Mic,
   Pause,
@@ -29,6 +30,7 @@ import {
   onSamplerProgress,
   setOverlayClickThrough,
   setOverlayWindowSize,
+  startCurrentWindowDragging,
 } from "../lib/bridge";
 import { resolveInstrument } from "../lib/instrumentResolve";
 import { useI18n } from "../lib/i18n";
@@ -456,6 +458,27 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   };
 
   const isArmed = snapshot.state === "armed";
+  const canDragWindow = isStandaloneWindow && !clickThroughLocked;
+
+  const handleDragMouseDown = useCallback(
+    (e: React.MouseEvent<HTMLElement>) => {
+      if (!canDragWindow) return;
+      if (e.button !== 0) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest("button, input, select, textarea, a, [role='button']")
+      ) {
+        return;
+      }
+      // Prevent Tauri's document-level drag.js listener from double-calling
+      // start_dragging or triggering maximize on double-click.
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.detail >= 2) return;
+      void startCurrentWindowDragging().catch(() => {});
+    },
+    [canDragWindow]
+  );
 
   return (
     <div
@@ -470,23 +493,34 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       {/* State 1: Modern Mini Player Bar (Always clickable & draggable unless locked) */}
       <div
         style={bgStyle}
-        data-tauri-drag-region
         data-testid="overlay-mini-bar"
         className="rounded-lg border border-white/15 backdrop-blur-md shadow-lg overflow-hidden"
       >
-        <div className="h-11 px-2.5 flex items-center justify-between gap-2 text-xs">
-          {/* Left: Status dot + Armed badge + Title / Active Track */}
+        <div className="h-11 pr-2.5 flex items-center justify-between gap-2 text-xs">
+          {/* Left: Drag Handle + Status dot + Armed badge + Title / Active Track */}
           <div
-            data-tauri-drag-region
-            className="flex items-center gap-2 min-w-0 flex-1"
+            data-testid="overlay-drag-region"
+            data-tauri-drag-region={canDragWindow ? "" : undefined}
+            onMouseDown={handleDragMouseDown}
+            className={`h-full pl-2.5 flex items-center gap-2 min-w-0 flex-1 ${
+              canDragWindow ? "cursor-grab active:cursor-grabbing" : ""
+            }`}
           >
-            <span className={`w-2 h-2 rounded-full shrink-0 ${statusColor}`} />
+            {canDragWindow && (
+              <GripVertical
+                className="w-3.5 h-3.5 text-slate-400/75 shrink-0 pointer-events-none"
+                aria-hidden="true"
+              />
+            )}
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 pointer-events-none ${statusColor}`}
+            />
             {isArmed && (
-              <span className="shrink-0 px-1.5 py-0.5 rounded bg-blue-500/25 border border-blue-400/50 text-blue-200 text-[10px] font-semibold tracking-wide">
+              <span className="shrink-0 pointer-events-none px-1.5 py-0.5 rounded bg-blue-500/25 border border-blue-400/50 text-blue-200 text-[10px] font-semibold tracking-wide">
                 {t("overlay.armedBadge")}
               </span>
             )}
-            <div className="min-w-0 flex-1 leading-tight">
+            <div className="min-w-0 flex-1 leading-tight pointer-events-none">
               <div className="truncate font-medium text-[12px] text-white">
                 {project?.meta.title ?? t("overlay.noProject")}
               </div>
