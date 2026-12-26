@@ -204,7 +204,7 @@ pub mod windows_impl {
     use std::collections::VecDeque;
     use std::mem::size_of;
     use std::time::{Duration, Instant};
-    use wasapi::{DeviceEnumerator, Direction, SampleType, ShareMode, StreamMode, WaveFormat};
+    use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
     use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
