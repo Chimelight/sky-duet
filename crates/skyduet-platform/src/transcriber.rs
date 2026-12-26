@@ -1963,13 +1963,13 @@ mod tests {
         #[cfg(unix)]
         let mut cmd_exit = {
             let mut c = Command::new("sh");
-            c.args(["-c", "(sleep 5) & echo '{\"ok\":true}'; exit 0"]);
+            c.args(["-c", "(sleep 5) & echo SKYDUET_PIPE_OK; exit 0"]);
             c
         };
         #[cfg(windows)]
         let mut cmd_exit = {
             let mut c = Command::new("cmd");
-            c.args(["/C", "start /B ping -n 6 127.0.0.1 & echo {\"ok\":true}"]);
+            c.args(["/C", "start /B ping -n 6 127.0.0.1 & echo SKYDUET_PIPE_OK"]);
             c
         };
 
@@ -1979,7 +1979,7 @@ mod tests {
         let elapsed = start.elapsed();
         assert!(res.0, "direct child exited with status 0");
         assert!(
-            res.1.contains("{\"ok\":true}"),
+            res.1.contains("SKYDUET_PIPE_OK"),
             "captured stdout before pipe drain cutoff: {:?}",
             res.1
         );
