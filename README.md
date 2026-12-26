@@ -4,6 +4,7 @@
 
 ## 核心能力
 
+- **离线 AI 音频一键转多轨乐谱（V2 Sidecar）**：直接拖入 `.mp3` / `.wav` / `.flac` / `.m4a` / `.ogg`，内置免费离线开源模型（Demucs 4 轨分离 + Basic Pitch ONNX 音符识别 + 三频段鼓点检测 + 光遇碎音过滤）自动生成带第 10 通道鼓轨的标准多轨 `.mid`，主安装包仍保持轻量，设置页支持国内清华镜像源一键初始化。
 - **双演奏模式**：支持「公共现场完整独奏（无时长上限，多轨主旋律优先精简合并）」与「留影叠轨合奏（Shared Memory Duets，可配置 60s / 30s 窗口）」。
 - **自由轨道编排与旋律转鼓**：`.skyduet` v1.1 采用无损原始音符（`sourceNotes`）与动态映射层解耦，支持增删、复制、合并、拆分轨道，并提供 4 种热切换模式：`melody_15key`、`pitched_8key`、`gm_drum_8key` 以及 `melody_to_drum_8key`（支持用 8 键鼓敲全曲主旋律）。
 - **自动 Highlight 推荐**：综合旋律密度、副歌自相似度、多轨丰满度与乐句边界评分，在留影窗口内输出 Top 3 候选片段。
@@ -20,6 +21,8 @@ sky-duet/
 ├── crates/
 │   ├── skyduet-core/      # 零系统依赖纯 Rust 编配、移调、Highlight、DSP 与离线试听核心库
 │   └── skyduet-platform/  # 跨平台调度器、防卡键守卫、自动采音器与 Windows SendInput/WASAPI 驱动
+├── plugins/
+│   └── audio-transcriber/ # 离线 AI 音频分轨与扒谱 Sidecar 插件脚本及单元测试
 └── apps/desktop/          # Tauri 2 + React 桌面主工作台与三态悬浮窗客户端
 ```
 

@@ -42,6 +42,21 @@ jobs:
         working-directory: apps/desktop
         run: pnpm build
 
+  python-plugin-test:
+    name: AI Audio Plugin Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run Python plugin unit tests
+        run: python3 -m unittest discover -s plugins/audio-transcriber/tests -v
+
   rust-check:
     name: Rust Check & Test (${{ matrix.os }})
     strategy:
