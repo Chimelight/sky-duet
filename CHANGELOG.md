@@ -5,6 +5,8 @@ All notable changes to **SkyDuet** are documented here. Release notes for tagged
 ## [Unreleased]
 
 ### Features
+- **ui**: Added quick GitHub repository and Releases links in the sidebar footer and Settings (Closes #6).
+- **instruments/ui**: Calibrated built-in catalog to all 37 playable Sky instruments, added bundled in-game transparent WebP icons (attributed via `THIRD_PARTY_NOTICES.md`) across Atlas, Studio, and Overlay, and added custom local icon upload with SVG fallback (Closes #5).
 - **updater**: Added in-app GitHub Releases update checker (with optional Alpha pre-release channel), streaming installer/portable download with mandatory `SHA256SUMS.txt` verification, Windows installer launch & graceful exit, and automatic tag-to-manifest version sync in `release.yml` (Closes #4).
 - **i18n**: Added full `zh-CN` / `en-US` localization across the Desktop Studio and In-Game Overlay with system-language detection, compile-time key parity, live cross-window switching, and bilingual repository documentation (`README.md` & `README.en.md`) (Closes #3).
 - **studio**: Added `.skyduet` disk path copy and safe hot-reload from disk (preserving in-memory project state on malformed edits) to pair with local AI arrangement workflows (Closes #2).
@@ -15,5 +17,6 @@ All notable changes to **SkyDuet** are documented here. Release notes for tagged
 - **desktop**: Implemented Tauri 2 + React + TypeScript + Tailwind CSS Studio (persistent Library with favorites & export, Studio with mini piano-roll strips, Atlas with 8-key drum tagging wizard & saved realm spots, Settings with 3-second key-sequence self-test & log viewer) and 3-state transparent click-through Overlay synchronized via global shortcuts (`F7`–`F10`, `Alt+[/]`, `Alt+V`) and live Tauri events (`apps/desktop`).
 
 ### Documentation & CI
+- **docs**: Added English `CONTRIBUTING.en.md` with bilingual navigation links across root docs (Closes #7).
 - **docs**: Completed Phase 1–4 documentation suite (research report, instrument & realm key dictionary, PRD V1.0, UI spec, architecture ADR, PoC report, and Windows integration guide).
 - **ci**: Added dual-OS CI (`windows-latest` + `macos-latest`) and tag-driven Windows Release workflow (NSIS installer + portable zip + SHA256SUMS).
