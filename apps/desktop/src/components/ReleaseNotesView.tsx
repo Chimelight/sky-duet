@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useMemo } from "react";
 
 interface ReleaseNotesViewProps {
   content: string;
@@ -217,12 +217,16 @@ function renderInline(
   return nodes;
 }
 
-export const ReleaseNotesView: React.FC<ReleaseNotesViewProps> = ({
+const ReleaseNotesViewComponent: React.FC<ReleaseNotesViewProps> = ({
   content,
   emptyText,
   onOpenExternalUrl,
 }) => {
   const trimmed = content.trim();
+  const blocks = useMemo(
+    () => (trimmed ? parseBlocks(trimmed) : []),
+    [trimmed]
+  );
 
   if (!trimmed) {
     return (
@@ -231,8 +235,6 @@ export const ReleaseNotesView: React.FC<ReleaseNotesViewProps> = ({
       </div>
     );
   }
-
-  const blocks = parseBlocks(trimmed);
 
   return (
     <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 max-h-56 overflow-y-auto space-y-2 break-words text-[var(--text-secondary,var(--text-primary))]">
@@ -343,3 +345,6 @@ export const ReleaseNotesView: React.FC<ReleaseNotesViewProps> = ({
     </div>
   );
 };
+
+export const ReleaseNotesView = React.memo(ReleaseNotesViewComponent);
+ReleaseNotesView.displayName = "ReleaseNotesView";

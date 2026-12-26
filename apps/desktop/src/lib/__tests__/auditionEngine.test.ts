@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AuditionEngine, type AuditionTrack } from "../auditionEngine";
+import type { InstrumentProfile } from "../../types";
 
 interface TargetCall {
   target: number;
@@ -52,6 +53,8 @@ interface MockAudioContextHarness {
   state: AudioContextState;
   currentTime: number;
   resumeSpy: ReturnType<typeof vi.fn>;
+  suspendSpy: ReturnType<typeof vi.fn>;
+  closeSpy: ReturnType<typeof vi.fn>;
   gainNodes: MockGainNode[];
   trackGainNodes: MockGainNode[];
   sources: MockSourceNode[];
@@ -101,6 +104,8 @@ function createMockAudioContext(
     state: initialState,
     currentTime: 0,
     resumeSpy: vi.fn(),
+    suspendSpy: vi.fn(),
+    closeSpy: vi.fn(),
     gainNodes,
     trackGainNodes,
     sources,
@@ -114,6 +119,16 @@ function createMockAudioContext(
     return Promise.resolve();
   });
 
+  harness.suspendSpy.mockImplementation(() => {
+    harness.state = "suspended";
+    return Promise.resolve();
+  });
+
+  harness.closeSpy.mockImplementation(() => {
+    harness.state = "closed";
+    return Promise.resolve();
+  });
+
   const ctx = {
     get state(): AudioContextState {
       return harness.state;
@@ -124,6 +139,8 @@ function createMockAudioContext(
     sampleRate: 44100,
     destination,
     resume: harness.resumeSpy,
+    suspend: harness.suspendSpy,
+    close: harness.closeSpy,
     createGain: vi.fn(() => {
       const node: MockGainNode = {
         gain: createMockAudioParam(1),
@@ -224,14 +241,39 @@ function createMockAudioContext(
 function makeTrack(
   id: string,
   events: AuditionTrack["events"],
-  opts?: { muted?: boolean; solo?: boolean; instrumentId?: string }
+  opts?: {
+    muted?: boolean;
+    solo?: boolean;
+    instrumentId?: string;
+    instrument?: InstrumentProfile;
+  }
 ): AuditionTrack {
   return {
     id,
     muted: opts?.muted ?? false,
     solo: opts?.solo ?? false,
     instrumentId: opts?.instrumentId ?? "piano_standard",
+    instrument: opts?.instrument,
     events,
+  };
+}
+
+function makeInstrument(
+  overrides: Partial<InstrumentProfile> & { id: string }
+): InstrumentProfile {
+  return {
+    nameZh: overrides.id,
+    nameEn: overrides.id,
+    archetype: "melody_15key_nonsustain",
+    keyCount: 15,
+    baseOctave: 4,
+    minMidiC: 60,
+    maxMidiC: 84,
+    supportsSustain: false,
+    recommendedRoles: ["melody"],
+    synthTimbre: "piano",
+    verifiedOnSteam: true,
+    ...overrides,
   };
 }
 
@@ -242,17 +284,32 @@ describe("AuditionEngine (V1 & V2)", () => {
     while (enginesToDispose.length > 0) {
       enginesToDispose.pop()?.dispose();
     }
+    vi.useRealTimers();
   });
 
   function createEngine(
     harness: MockAudioContextHarness,
-    opts?: { lookaheadMs?: number; scheduleIntervalMs?: number }
+    opts?: {
+      lookaheadMs?: number;
+      scheduleIntervalMs?: number;
+      maxCachedSamplePacks?: number;
+      idleSuspendMs?: number;
+      samplePackLoader?: (
+        instrumentId: string
+      ) => Promise<{
+        instrumentId: string;
+        sampleRate: number;
+        keyWavsBase64: Record<number, string>;
+      } | null>;
+    }
   ): AuditionEngine {
     const engine = new AuditionEngine({
       audioContext: harness.ctx,
-      samplePackLoader: async () => null,
+      samplePackLoader: opts?.samplePackLoader ?? (async () => null),
       lookaheadMs: opts?.lookaheadMs ?? 140,
       scheduleIntervalMs: opts?.scheduleIntervalMs ?? 50,
+      maxCachedSamplePacks: opts?.maxCachedSamplePacks,
+      idleSuspendMs: opts?.idleSuspendMs,
     });
     enginesToDispose.push(engine);
     return engine;
@@ -438,5 +495,411 @@ describe("AuditionEngine (V1 & V2)", () => {
     const note2StartAt15x = newSources[2].startedAt!;
     // 150ms at 1.5x speed = 100ms = 0.100s
     expect(note2StartAt15x - note1StartAt15x).toBeCloseTo(0.1, 4);
+  });
+
+  it("enforces strict LRU eviction on samplePackCache with configurable maxCachedSamplePacks", async () => {
+    const harness = createMockAudioContext("running");
+    const loaderSpy = vi.fn(async (instrumentId: string) => ({
+      instrumentId,
+      sampleRate: 44100,
+      // minimal valid base64 payload (decoded by mock decodeAudioData)
+      keyWavsBase64: { 0: "UklGRg==" },
+    }));
+    const engine = createEngine(harness, {
+      maxCachedSamplePacks: 3,
+      samplePackLoader: loaderSpy,
+    });
+
+    await engine.loadSamplePack("inst_1");
+    await engine.loadSamplePack("inst_2");
+    await engine.loadSamplePack("inst_3");
+    expect(engine.getCachedSamplePackCount()).toBe(3);
+
+    // Touch inst_1 so inst_2 becomes the least-recently-used entry
+    await engine.loadSamplePack("inst_1");
+    expect(loaderSpy).toHaveBeenCalledTimes(3);
+
+    // Loading inst_4 and inst_5 must evict inst_2 and inst_3 (keeping inst_1, inst_4, inst_5)
+    await engine.loadSamplePack("inst_4");
+    await engine.loadSamplePack("inst_5");
+    expect(engine.getCachedSamplePackCount()).toBe(3);
+    expect(engine.hasCachedSamplePack("inst_1")).toBe(true);
+    expect(engine.hasCachedSamplePack("inst_2")).toBe(false);
+    expect(engine.hasCachedSamplePack("inst_3")).toBe(false);
+    expect(engine.hasCachedSamplePack("inst_4")).toBe(true);
+    expect(engine.hasCachedSamplePack("inst_5")).toBe(true);
+
+    // Reloading evicted inst_2 requires invoking loaderSpy again
+    await engine.loadSamplePack("inst_2");
+    expect(loaderSpy).toHaveBeenCalledTimes(6);
+    expect(engine.getCachedSamplePackCount()).toBe(3);
+    expect(engine.hasCachedSamplePack("inst_1")).toBe(false);
+  });
+
+  it("automatically suspends AudioContext after idle timeout on stop() and leaves zero active timers/RAF", async () => {
+    vi.useFakeTimers();
+    const rafCallbacks = new Map<number, FrameRequestCallback>();
+    let nextRafId = 1;
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCaf = globalThis.cancelAnimationFrame;
+    globalThis.requestAnimationFrame = vi.fn((cb: FrameRequestCallback) => {
+      const id = nextRafId++;
+      rafCallbacks.set(id, cb);
+      return id;
+    });
+    globalThis.cancelAnimationFrame = vi.fn((id: number) => {
+      rafCallbacks.delete(id);
+    });
+
+    try {
+      const harness = createMockAudioContext("running");
+      const engine = createEngine(harness, {
+        idleSuspendMs: 50,
+        scheduleIntervalMs: 25,
+      });
+
+      engine.load({
+        durationMs: 4000,
+        targetKey: 0,
+        tracks: [
+          makeTrack("t1", [
+            { timeMs: 0, durationMs: 200, keyIndex: 0, velocity: 96 },
+          ]),
+        ],
+      });
+
+      await engine.play();
+      expect(engine.isPlaying()).toBe(true);
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+      expect(rafCallbacks.size).toBe(1);
+
+      engine.stop();
+      expect(engine.isPlaying()).toBe(false);
+      expect(engine.getActiveVoiceCount()).toBe(0);
+      expect(rafCallbacks.size).toBe(0);
+      expect(harness.suspendSpy).not.toHaveBeenCalled();
+
+      // Advance past idleSuspendMs (50ms) -> ctx.suspend() fires and all timers drain to 0
+      vi.advanceTimersByTime(60);
+      expect(harness.suspendSpy).toHaveBeenCalledTimes(1);
+      expect(harness.state).toBe("suspended");
+      expect(vi.getTimerCount()).toBe(0);
+      expect(rafCallbacks.size).toBe(0);
+
+      // Next play() resumes the suspended context again
+      await engine.play();
+      expect(harness.resumeSpy).toHaveBeenCalledTimes(1);
+      expect(harness.state).toBe("running");
+    } finally {
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCaf;
+    }
+  });
+
+  it("dispose() clears sample caches, timers, track gains, listeners, and closes AudioContext", async () => {
+    vi.useFakeTimers();
+    const harness = createMockAudioContext("running");
+    const engine = createEngine(harness, {
+      idleSuspendMs: 50,
+      samplePackLoader: async (instrumentId) => ({
+        instrumentId,
+        sampleRate: 44100,
+        keyWavsBase64: { 0: "UklGRg==" },
+      }),
+    });
+
+    const listener = vi.fn();
+    engine.subscribe(listener);
+    await engine.loadSamplePack("inst_a");
+    await engine.loadSamplePack("inst_b");
+    expect(engine.getCachedSamplePackCount()).toBe(2);
+
+    engine.load({
+      durationMs: 2000,
+      targetKey: 0,
+      tracks: [
+        makeTrack("t1", [
+          { timeMs: 0, durationMs: 200, keyIndex: 0, velocity: 96 },
+        ]),
+      ],
+    });
+    await engine.play();
+    expect(harness.trackGainNodes).toHaveLength(1);
+
+    engine.dispose();
+    expect(engine.isPlaying()).toBe(false);
+    expect(engine.getActiveVoiceCount()).toBe(0);
+    expect(engine.getCachedSamplePackCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(harness.trackGainNodes[0].disconnected).toBe(true);
+    expect(harness.closeSpy).toHaveBeenCalledTimes(1);
+    expect(harness.state).toBe("closed");
+
+    // Subsequent stop/state changes do not notify cleared listeners
+    const callsAfterDispose = listener.mock.calls.length;
+    engine.pause();
+    expect(listener.mock.calls.length).toBe(callsAfterDispose);
+  });
+
+  it("plays cached WAV sample packs with targetKey pitch scaling, sustain fadeout, unpitched percussion bypass, and previewKey()", async () => {
+    vi.useFakeTimers();
+    const harness = createMockAudioContext("running");
+    const loaderSpy = vi.fn(async (instrumentId: string) => {
+      if (instrumentId === "missing_inst") return null;
+      return {
+        instrumentId,
+        sampleRate: 44100,
+        keyWavsBase64: { 0: "UklGRg==", 1: "UklGRg==" },
+      };
+    });
+    const engine = createEngine(harness, {
+      idleSuspendMs: 40,
+      samplePackLoader: loaderSpy,
+    });
+
+    // Concurrent inflight loads for the same instrument deduplicate to 1 loader call
+    const [ok1, ok2] = await Promise.all([
+      engine.loadSamplePack("violin_sustain"),
+      engine.loadSamplePack("violin_sustain"),
+    ]);
+    expect(ok1).toBe(true);
+    expect(ok2).toBe(true);
+    expect(loaderSpy).toHaveBeenCalledTimes(1);
+
+    // Missing packs are cached negatively until clearSampleCache(id) invalidates them
+    expect(await engine.loadSamplePack("missing_inst")).toBe(false);
+    expect(await engine.loadSamplePack("missing_inst")).toBe(false);
+    expect(loaderSpy).toHaveBeenCalledTimes(2);
+    engine.clearSampleCache("missing_inst");
+    expect(await engine.loadSamplePack("missing_inst")).toBe(false);
+    expect(loaderSpy).toHaveBeenCalledTimes(3);
+
+    const sustainViolin = makeInstrument({
+      id: "violin_sustain",
+      archetype: "melody_15key_sustain",
+      supportsSustain: true,
+      synthTimbre: "bowed",
+    });
+    const drumInst = makeInstrument({
+      id: "drum_kit",
+      archetype: "unpitched_8key_percussion",
+      keyCount: 8,
+      supportsSustain: false,
+      synthTimbre: "drum",
+    });
+
+    await engine.loadSamplePack("drum_kit");
+    engine.setTargetKey(12 + 2); // wraps to +2 semitones (D)
+    engine.load({
+      durationMs: 2000,
+      tracks: [
+        makeTrack(
+          "strings",
+          [{ timeMs: 0, durationMs: 400, keyIndex: 0, velocity: 100 }],
+          { instrumentId: "violin_sustain", instrument: sustainViolin }
+        ),
+        makeTrack(
+          "drums",
+          [{ timeMs: 0, durationMs: 150, keyIndex: 1, velocity: 110 }],
+          { instrumentId: "drum_kit", instrument: drumInst }
+        ),
+      ],
+    });
+
+    await engine.play();
+    const bufSources = harness.sources.filter((s) => s.kind === "buffer");
+    expect(bufSources).toHaveLength(2);
+    // Pitched sustain instrument transposes playbackRate by 2^(2/12) and schedules explicit stop
+    expect(bufSources[0].playbackRate?.value).toBeCloseTo(
+      Math.pow(2, 2 / 12),
+      4
+    );
+    expect(bufSources[0].stopCallCount).toBe(1);
+    // Unpitched percussion keeps playbackRate = 1 without forced sustain stop
+    expect(bufSources[1].playbackRate?.value).toBe(1);
+    expect(bufSources[1].stopCallCount).toBe(0);
+
+    // Voice onended removes voice from activeVoices and disconnects its gain node
+    const countBeforeEnd = engine.getActiveVoiceCount();
+    bufSources[0].onended?.();
+    expect(engine.getActiveVoiceCount()).toBe(countBeforeEnd - 1);
+
+    engine.stop();
+    // previewKey() plays a single key at the requested targetKey and restores previous targetKey
+    const beforePreviewCount = harness.sources.length;
+    await engine.previewKey(sustainViolin, 0, 5, 300);
+    const previewSrc = harness.sources[beforePreviewCount];
+    expect(previewSrc.kind).toBe("buffer");
+    expect(previewSrc.playbackRate?.value).toBeCloseTo(Math.pow(2, 5 / 12), 4);
+    // Idle suspend fires after preview when engine is not playing
+    vi.advanceTimersByTime(50);
+    expect(harness.suspendSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("synthesizes all fallback timbre families (plucked, bowed, wind, handpan, and drum kick/noise/tom keys)", async () => {
+    const harness = createMockAudioContext("running");
+    const engine = createEngine(harness, { lookaheadMs: 500 });
+
+    const harp = makeInstrument({
+      id: "harp_basic",
+      nameEn: "Harp",
+      synthTimbre: "plucked",
+    });
+    const cello = makeInstrument({
+      id: "cello_sustained",
+      nameEn: "Cello",
+      supportsSustain: true,
+      synthTimbre: "bowed",
+    });
+    const flute = makeInstrument({
+      id: "flute_wind",
+      nameEn: "Flute",
+      synthTimbre: "wind",
+    });
+    const handpan = makeInstrument({
+      id: "handpan_8",
+      nameEn: "Handpan",
+      archetype: "pitched_8key",
+      keyCount: 8,
+      customPitchesC: [50, 57, 60, 62, 65, 67, 69, 72],
+      synthTimbre: "handpan",
+    });
+    const drum = makeInstrument({
+      id: "drum_8key",
+      nameEn: "Drum",
+      archetype: "unpitched_8key_percussion",
+      keyCount: 8,
+      synthTimbre: "drum",
+    });
+
+    engine.load({
+      durationMs: 2000,
+      targetKey: 0,
+      tracks: [
+        makeTrack(
+          "harp",
+          [{ timeMs: 0, durationMs: 250, keyIndex: 0, velocity: 90 }],
+          { instrumentId: harp.id, instrument: harp }
+        ),
+        makeTrack(
+          "cello",
+          [{ timeMs: 20, durationMs: 350, keyIndex: 2, velocity: 95 }],
+          { instrumentId: cello.id, instrument: cello }
+        ),
+        makeTrack(
+          "flute",
+          [{ timeMs: 40, durationMs: 300, keyIndex: 4, velocity: 85 }],
+          { instrumentId: flute.id, instrument: flute }
+        ),
+        makeTrack(
+          "handpan",
+          [{ timeMs: 60, durationMs: 300, keyIndex: 1, velocity: 90 }],
+          { instrumentId: handpan.id, instrument: handpan }
+        ),
+        makeTrack(
+          "drum",
+          [
+            { timeMs: 80, durationMs: 120, keyIndex: 0, velocity: 100 }, // kick (osc)
+            { timeMs: 100, durationMs: 120, keyIndex: 1, velocity: 100 }, // snare (noise)
+            { timeMs: 120, durationMs: 120, keyIndex: 4, velocity: 100 }, // closed hat (highpass noise)
+            { timeMs: 140, durationMs: 120, keyIndex: 5, velocity: 100 }, // open hat (longer noise)
+            { timeMs: 160, durationMs: 120, keyIndex: 3, velocity: 100 }, // low tom (triangle osc)
+            { timeMs: 180, durationMs: 120, keyIndex: 6, velocity: 100 }, // mid tom (triangle osc)
+            { timeMs: 200, durationMs: 120, keyIndex: 7, velocity: 100 }, // high tom (triangle osc)
+          ],
+          { instrumentId: drum.id, instrument: drum }
+        ),
+      ],
+    });
+
+    await engine.play();
+
+    // 4 melodic voices (2 oscs each = 8) + 4 osc drums (kick + 3 toms) = 12 oscillators; 3 noise drums = 3 buffer sources
+    const oscSources = harness.sources.filter((s) => s.kind === "oscillator");
+    const noiseSources = harness.sources.filter((s) => s.kind === "buffer");
+    expect(oscSources).toHaveLength(12);
+    expect(noiseSources).toHaveLength(3);
+    expect(engine.getActiveVoiceCount()).toBe(11);
+  });
+
+  it("handles pause/resume, paused seek/speed/NaN clamping, live track reload cleanup, and natural end-of-song completion", async () => {
+    vi.useFakeTimers();
+    const harness = createMockAudioContext("running");
+    const engine = createEngine(harness, {
+      lookaheadMs: 140,
+      scheduleIntervalMs: 25,
+      idleSuspendMs: 50,
+    });
+
+    const snapshots: Array<{ playing: boolean; currentTimeMs: number; speed: number }> = [];
+    const unsubscribe = engine.subscribe((s) =>
+      snapshots.push({
+        playing: s.playing,
+        currentTimeMs: s.currentTimeMs,
+        speed: s.speed,
+      })
+    );
+
+    engine.load({
+      durationMs: 1200,
+      targetKey: 0,
+      tracks: [
+        makeTrack("t1", [{ timeMs: 0, durationMs: 200, keyIndex: 0, velocity: 90 }]),
+        makeTrack("t2", [{ timeMs: 100, durationMs: 200, keyIndex: 4, velocity: 90 }]),
+      ],
+    });
+    expect(engine.getDurationMs()).toBe(1200);
+
+    // Paused seek & setSpeed (including non-finite fallback to 1.0) keep playing=false
+    engine.seek(300);
+    expect(engine.isPlaying()).toBe(false);
+    expect(engine.getCurrentTimeMs()).toBe(300);
+    engine.setSpeed(Number.NaN);
+    expect(engine.getSpeed()).toBe(1.0);
+    engine.setSpeed(1.25);
+    expect(engine.getSpeed()).toBe(1.25);
+    expect(engine.isPlaying()).toBe(false);
+
+    // Play, advance 0.2s (= 250ms at 1.25x -> 550ms), then pause
+    await engine.play();
+    const genAfterPlay = engine.getGeneration();
+    harness.setCurrentTime(0.215); // anchorCtxTime was 0.015
+    engine.pause();
+    expect(engine.isPlaying()).toBe(false);
+    expect(engine.getCurrentTimeMs()).toBeCloseTo(550, 0);
+    expect(engine.getGeneration()).toBeGreaterThan(genAfterPlay);
+
+    // Reload while playing: removes stale t2 GainNode and resets cursor when past new durationMs
+    await engine.play();
+    expect(harness.trackGainNodes).toHaveLength(2);
+    const t2GainNode = harness.trackGainNodes[1];
+    engine.seek(1100);
+    engine.load({
+      durationMs: 1000,
+      tracks: [
+        makeTrack("t1", [{ timeMs: 0, durationMs: 150, keyIndex: 0, velocity: 90 }]),
+      ],
+    });
+    expect(t2GainNode.disconnected).toBe(true);
+    expect(engine.getCurrentTimeMs()).toBe(0);
+    expect(engine.isPlaying()).toBe(true);
+
+    // Advance clock past durationMs (1000ms at 1.25x = 0.8s) -> scheduler finishes naturally
+    harness.setCurrentTime(harness.currentTime + 1.5);
+    vi.advanceTimersByTime(30);
+    expect(engine.isPlaying()).toBe(false);
+    expect(engine.getCurrentTimeMs()).toBe(1000);
+
+    // Idle suspend fires after natural completion
+    vi.advanceTimersByTime(60);
+    expect(harness.suspendSpy).toHaveBeenCalledTimes(1);
+
+    // Calling play() when currentTimeMs >= durationMs automatically restarts from 0ms
+    await engine.play();
+    expect(engine.isPlaying()).toBe(true);
+    expect(engine.getCurrentTimeMs()).toBe(0);
+
+    unsubscribe();
+    expect(snapshots.length).toBeGreaterThan(0);
   });
 });

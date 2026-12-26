@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronUp,
@@ -23,12 +23,9 @@ import {
   type SamplerProgressEvent,
 } from "../types";
 import {
-  listCustomInstrumentIcons,
   onHotkey,
-  onInstrumentIconsUpdated,
   onOverlayBanner,
   onSamplerProgress,
-  onSettingsUpdated,
   setOverlayClickThrough,
   setOverlayWindowSize,
 } from "../lib/bridge";
@@ -58,6 +55,8 @@ interface OverlayViewProps {
 
 type BannerTone = "info" | "success" | "danger";
 
+const EMPTY_CUSTOM_ICONS: Record<string, string> = {};
+
 export const OverlayView: React.FC<OverlayViewProps> = ({
   analysis,
   instruments,
@@ -83,9 +82,6 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   const [useAudioSync, setUseAudioSync] = useState(true);
   const [speed, setSpeed] = useState(1.0);
   const [calibrating, setCalibrating] = useState(false);
-  const [localCustomIcons, setLocalCustomIcons] = useState<
-    Record<string, string>
-  >({});
   const [bannerNotice, setBannerNotice] = useState<{
     text: string;
     tone: BannerTone;
@@ -129,7 +125,10 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   const tracks = project?.tracks ?? [];
   const activeTrack =
     tracks.find((tr) => tr.id === selectedTrackId) ?? tracks[0] ?? null;
-  const instMap = new Map(instruments.map((i) => [i.id, i]));
+  const instMap = useMemo(
+    () => new Map(instruments.map((i) => [i.id, i])),
+    [instruments]
+  );
   const activeInst = activeTrack
     ? instMap.get(activeTrack.mapping.targetInstrumentId)
     : null;
@@ -153,36 +152,11 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     }
   }, [tracks, selectedTrackId, project]);
 
-  // Subscribe to icons, settings, sampler progress, and non-focus-stealing overlay banners
+  // Subscribe to sampler progress and non-focus-stealing overlay banners
   useEffect(() => {
     let cancelled = false;
-    const loadIcons = () => {
-      void listCustomInstrumentIcons()
-        .then((icons) => {
-          if (!cancelled) setLocalCustomIcons(icons);
-        })
-        .catch(() => {});
-    };
-    loadIcons();
-
     const unlisteners: Array<() => void> = [];
     void (async () => {
-      const uIcons = await onInstrumentIconsUpdated(loadIcons);
-      if (cancelled) {
-        uIcons();
-      } else {
-        unlisteners.push(uIcons);
-      }
-
-      const uSettings = await onSettingsUpdated(() => {
-        loadIcons();
-      });
-      if (cancelled) {
-        uSettings();
-      } else {
-        unlisteners.push(uSettings);
-      }
-
       const uSampler = await onSamplerProgress((ev) => {
         if (cancelled) return;
         setSamplerProgress(ev);
@@ -225,9 +199,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     };
   }, [flashNotice]);
 
-  const effectiveCustomIcons = customInstrumentIcons
-    ? { ...localCustomIcons, ...customInstrumentIcons }
-    : localCustomIcons;
+  const effectiveCustomIcons = customInstrumentIcons ?? EMPTY_CUSTOM_ICONS;
 
   // Only enable OS click-through when explicitly locked by user or Armed overdub mode
   useEffect(() => {

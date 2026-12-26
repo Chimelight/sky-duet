@@ -40,12 +40,43 @@ function assertZeroErrors(collector: ErrorCollector): void {
   expect(collector.consoleErrors, "unexpected console.error").toEqual([]);
 }
 
-async function installMockTauriRuntime(page: Page): Promise<void> {
-  await page.addInitScript((instruments: unknown[]) => {
-    let nextCbId = 1;
-    let nextEventId = 1;
+interface MockTauriOptions {
+  updateCheckResult?: Record<string, unknown>;
+}
 
-    let settings = {
+async function installMockTauriRuntime(
+  page: Page,
+  options?: MockTauriOptions
+): Promise<void> {
+  await page.addInitScript(
+    ({
+      instruments,
+      updateCheckResultOverride,
+    }: {
+      instruments: unknown[];
+      updateCheckResultOverride?: Record<string, unknown>;
+    }) => {
+      let nextCbId = 1;
+      let nextEventId = 1;
+      const callbacks = new Map<number, (payload: unknown) => void>();
+      const eventListeners = new Map<
+        string,
+        Array<{ eventId: number; handlerId: number }>
+      >();
+      const ipcCounts: Record<string, number> = {};
+
+      const emitEvent = (eventName: string, payload: unknown) => {
+        const list = eventListeners.get(eventName);
+        if (!list) return;
+        for (const item of [...list]) {
+          const cb = callbacks.get(item.handlerId);
+          if (cb) {
+            cb({ event: eventName, id: item.eventId, payload });
+          }
+        }
+      };
+
+      let settings = {
       theme: "light",
       locale: "zh-CN",
       overlayOpacity: 0.86,
@@ -227,21 +258,62 @@ async function installMockTauriRuntime(page: Page): Promise<void> {
 
     (window as unknown as Record<string, unknown>).__MOCK_OVERLAY_STATE__ =
       overlayState;
+    (window as unknown as Record<string, unknown>).__MOCK_IPC_COUNTS__ =
+      ipcCounts;
+    (window as unknown as Record<string, unknown>).__MOCK_EMIT_EVENT__ =
+      emitEvent;
 
     (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__ = {
-      unregisterListener: () => {},
+      unregisterListener: (eventName: string, eventId: number) => {
+        const list = eventListeners.get(eventName);
+        if (!list) return;
+        const next = list.filter((item) => item.eventId !== eventId);
+        if (next.length === 0) {
+          eventListeners.delete(eventName);
+        } else {
+          eventListeners.set(eventName, next);
+        }
+      },
     };
 
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
-      transformCallback: () => nextCbId++,
-      unregisterCallback: () => {},
+      transformCallback: (cb?: (payload: unknown) => void) => {
+        const id = nextCbId++;
+        if (typeof cb === "function") {
+          callbacks.set(id, cb);
+        }
+        return id;
+      },
+      unregisterCallback: (id: number) => {
+        callbacks.delete(id);
+      },
       convertFileSrc: (p: string) => p,
       invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
+        ipcCounts[cmd] = (ipcCounts[cmd] ?? 0) + 1;
         switch (cmd) {
-          case "plugin:event|listen":
-            return nextEventId++;
-          case "plugin:event|unlisten":
+          case "plugin:event|listen": {
+            const eventId = nextEventId++;
+            const eventName = String(args.event ?? "");
+            const handlerId = Number(args.handler ?? 0);
+            const list = eventListeners.get(eventName) ?? [];
+            list.push({ eventId, handlerId });
+            eventListeners.set(eventName, list);
+            return eventId;
+          }
+          case "plugin:event|unlisten": {
+            const eventName = String(args.event ?? "");
+            const eventId = Number(args.eventId ?? 0);
+            const list = eventListeners.get(eventName);
+            if (list) {
+              const next = list.filter((item) => item.eventId !== eventId);
+              if (next.length === 0) {
+                eventListeners.delete(eventName);
+              } else {
+                eventListeners.set(eventName, next);
+              }
+            }
             return null;
+          }
           case "list_instruments":
             return instruments;
           case "list_custom_instrument_icons":
@@ -250,9 +322,12 @@ async function installMockTauriRuntime(page: Page): Promise<void> {
             return [];
           case "get_settings":
             return JSON.parse(JSON.stringify(settings));
-          case "save_settings":
+          case "save_settings": {
             settings = JSON.parse(JSON.stringify(args.settings));
-            return JSON.parse(JSON.stringify(settings));
+            const snapshotSettings = JSON.parse(JSON.stringify(settings));
+            emitEvent("skyduet://settings-updated", snapshotSettings);
+            return snapshotSettings;
+          }
           case "list_audio_devices":
             return [
               { id: "default", name: "Default Output Device", isDefault: true },
@@ -363,16 +438,22 @@ async function installMockTauriRuntime(page: Page): Promise<void> {
               portableAsset: null,
               sha256sumsUrl: null,
               checkedAt: new Date().toISOString(),
+              ...(updateCheckResultOverride ?? {}),
             };
           default:
             return null;
         }
       },
     };
-  }, BUILTIN_INSTRUMENTS);
+    },
+    {
+      instruments: BUILTIN_INSTRUMENTS,
+      updateCheckResultOverride: options?.updateCheckResult,
+    }
+  );
 }
 
-test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-7)", () => {
+test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-10)", () => {
   test("E2E-1 (#14): overlay window keeps html/body transparent and main container translucent rgba", async ({
     page,
   }) => {
@@ -688,6 +769,335 @@ test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-7)", () => {
 
     await expect(page.getByTestId("in-page-overlay-preview")).toHaveCount(0);
 
+    assertZeroErrors(errors);
+  });
+
+  test("E2E-8 (#25): sidebar swaps Overlay into upper nav and Settings into bottom-left across zh-CN and en-US", async ({
+    page,
+  }) => {
+    const errors = attachZeroErrorGuards(page);
+    await installMockTauriRuntime(page);
+
+    await page.goto("/");
+    const nav = page.locator("nav");
+    await expect(nav).toBeVisible();
+
+    const getTopY = async (locator: ReturnType<Page["locator"]>) => {
+      const box = await locator.boundingBox();
+      expect(box).not.toBeNull();
+      return box!.y;
+    };
+
+    const yLibrary = await getTopY(nav.getByRole("button", { name: "曲库" }));
+    const yStudio = await getTopY(nav.getByRole("button", { name: "编配" }));
+    const yAtlas = await getTopY(nav.getByRole("button", { name: "导航" }));
+    const yOverlay = await getTopY(page.getByTestId("nav-overlay-btn"));
+    const yGithub = await getTopY(nav.getByRole("button", { name: "GitHub" }));
+    const yRecover = await getTopY(page.getByTestId("nav-recover-overlay-btn"));
+    const ySettings = await getTopY(page.getByTestId("nav-settings-btn"));
+
+    expect(yLibrary).toBeLessThan(yStudio);
+    expect(yStudio).toBeLessThan(yAtlas);
+    expect(yAtlas).toBeLessThan(yOverlay);
+    expect(yOverlay).toBeLessThan(yGithub);
+    expect(yGithub).toBeLessThan(yRecover);
+    expect(yRecover).toBeLessThan(ySettings);
+
+    // Click bottom-left Settings button and verify active highlight
+    const settingsBtn = page.getByTestId("nav-settings-btn");
+    await settingsBtn.click();
+    await expect(settingsBtn).toHaveClass(/font-medium/);
+    await expect(settingsBtn).toHaveClass(/text-\[var\(--accent-primary\)\]/);
+
+    // Switch locale to English and verify Overlay stays in upper nav and Settings stays at bottom-left
+    await page.getByRole("button", { name: "English", exact: true }).click();
+    await expect(page.getByTestId("nav-overlay-btn")).toHaveText("Overlay");
+    await expect(page.getByTestId("nav-settings-btn")).toHaveText("Settings");
+
+    const yLibraryEn = await getTopY(
+      nav.getByRole("button", { name: "Library" })
+    );
+    const yStudioEn = await getTopY(
+      nav.getByRole("button", { name: "Studio" })
+    );
+    const yAtlasEn = await getTopY(nav.getByRole("button", { name: "Atlas" }));
+    const yOverlayEn = await getTopY(page.getByTestId("nav-overlay-btn"));
+    const yGithubEn = await getTopY(
+      nav.getByRole("button", { name: "GitHub" })
+    );
+    const yRecoverEn = await getTopY(
+      page.getByTestId("nav-recover-overlay-btn")
+    );
+    const ySettingsEn = await getTopY(page.getByTestId("nav-settings-btn"));
+
+    expect(yLibraryEn).toBeLessThan(yStudioEn);
+    expect(yStudioEn).toBeLessThan(yAtlasEn);
+    expect(yAtlasEn).toBeLessThan(yOverlayEn);
+    expect(yOverlayEn).toBeLessThan(yGithubEn);
+    expect(yGithubEn).toBeLessThan(yRecoverEn);
+    expect(yRecoverEn).toBeLessThan(ySettingsEn);
+
+    assertZeroErrors(errors);
+  });
+
+  test("E2E-9 (#26): zero idle playback snapshot polling in both windows and opacity slider does not reload custom icons", async ({
+    page,
+  }) => {
+    const errors = attachZeroErrorGuards(page);
+    await installMockTauriRuntime(page);
+
+    // 1. Main window idle check: 0 get_playback_snapshot calls over 1500ms
+    await page.goto("/");
+    await expect(
+      page.getByRole("button", { name: "加载 F 大调三轨演示曲" })
+    ).toBeVisible();
+    await page.waitForTimeout(200);
+
+    await page.evaluate(() => {
+      const counts = (
+        window as unknown as { __MOCK_IPC_COUNTS__: Record<string, number> }
+      ).__MOCK_IPC_COUNTS__;
+      for (const key of Object.keys(counts)) {
+        counts[key] = 0;
+      }
+    });
+
+    await page.waitForTimeout(1500);
+    const mainIdleSnapshotCalls = await page.evaluate(
+      () =>
+        (
+          window as unknown as { __MOCK_IPC_COUNTS__: Record<string, number> }
+        ).__MOCK_IPC_COUNTS__["get_playback_snapshot"] ?? 0
+    );
+    expect(mainIdleSnapshotCalls).toBe(0);
+
+    // 2. Settings opacity slider drag: 0 list_custom_instrument_icons calls
+    await page.getByTestId("nav-settings-btn").click();
+    const opacitySlider = page.locator('input[type="range"][min="0.45"]');
+    await expect(opacitySlider).toBeVisible();
+
+    await page.evaluate(() => {
+      const counts = (
+        window as unknown as { __MOCK_IPC_COUNTS__: Record<string, number> }
+      ).__MOCK_IPC_COUNTS__;
+      counts["list_custom_instrument_icons"] = 0;
+    });
+
+    for (const val of ["0.6", "0.72", "0.8", "0.9", "0.86"]) {
+      await opacitySlider.fill(val);
+    }
+    await page.waitForTimeout(200);
+
+    const iconReloadCalls = await page.evaluate(
+      () =>
+        (
+          window as unknown as { __MOCK_IPC_COUNTS__: Record<string, number> }
+        ).__MOCK_IPC_COUNTS__["list_custom_instrument_icons"] ?? 0
+    );
+    expect(iconReloadCalls).toBe(0);
+
+    // 3. Standalone overlay window idle check: 0 get_playback_snapshot calls over 1500ms
+    await page.goto("/?window=overlay");
+    await expect(page.getByTestId("overlay-mini-bar")).toBeVisible();
+    await page.waitForTimeout(200);
+
+    await page.evaluate(() => {
+      const counts = (
+        window as unknown as { __MOCK_IPC_COUNTS__: Record<string, number> }
+      ).__MOCK_IPC_COUNTS__;
+      for (const key of Object.keys(counts)) {
+        counts[key] = 0;
+      }
+    });
+
+    await page.waitForTimeout(1500);
+    const overlayIdleSnapshotCalls = await page.evaluate(
+      () =>
+        (
+          window as unknown as { __MOCK_IPC_COUNTS__: Record<string, number> }
+        ).__MOCK_IPC_COUNTS__["get_playback_snapshot"] ?? 0
+    );
+    expect(overlayIdleSnapshotCalls).toBe(0);
+
+    // Verify overlay sleeps immediately if hidden while active
+    await page.evaluate(() => {
+      const emit = (
+        window as unknown as {
+          __MOCK_EMIT_EVENT__: (name: string, payload: unknown) => void;
+        }
+      ).__MOCK_EMIT_EVENT__;
+      emit("skyduet://playback-snapshot", {
+        state: "playing",
+        trackName: "Lead",
+        instrumentName: "Piano",
+        currentMs: 1000,
+        totalMs: 30000,
+        speed: 1.0,
+        activeKeys: [0],
+        statusMessage: "Playing",
+      });
+      emit("skyduet://overlay-visibility", false);
+    });
+    await page.waitForTimeout(150);
+    await page.evaluate(() => {
+      const counts = (
+        window as unknown as { __MOCK_IPC_COUNTS__: Record<string, number> }
+      ).__MOCK_IPC_COUNTS__;
+      counts["get_playback_snapshot"] = 0;
+    });
+    await page.waitForTimeout(400);
+    const hiddenOverlayCalls = await page.evaluate(
+      () =>
+        (
+          window as unknown as { __MOCK_IPC_COUNTS__: Record<string, number> }
+        ).__MOCK_IPC_COUNTS__["get_playback_snapshot"] ?? 0
+    );
+    expect(hiddenOverlayCalls).toBe(0);
+
+    assertZeroErrors(errors);
+  });
+
+  test("E2E-10 (#26): strict Chromium CDP heap, DOM node, and event listener leak gate across 8 stress cycles and idle soak", async ({
+    page,
+  }) => {
+    test.setTimeout(90_000);
+    const errors = attachZeroErrorGuards(page);
+    await installMockTauriRuntime(page, {
+      updateCheckResult: {
+        currentVersion: "0.1.0-e2e",
+        latestVersion: "0.2.0-rc1",
+        hasUpdate: true,
+        isPrerelease: true,
+        releaseName: "v0.2.0-rc1",
+        releaseNotes: [
+          "## Highlights",
+          "- **Zero Idle Polling**: Removed 24/7 `120ms` IPC loop ([Issue #26](https://github.com/Chimelight/sky-duet/issues/26))",
+          "- **Sidebar Layout**: Swapped `Overlay` and `Settings` ([Issue #25](https://github.com/Chimelight/sky-duet/issues/25))",
+        ].join("\n"),
+        releaseUrl: "https://github.com/Chimelight/sky-duet/releases/tag/v0.2.0-rc1",
+        publishedAt: "2026-12-26T00:00:00Z",
+      },
+    });
+
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Performance.enable");
+    await cdp.send("HeapProfiler.enable");
+
+    const sampleCdpMetrics = async () => {
+      await cdp.send("HeapProfiler.collectGarbage");
+      await cdp.send("HeapProfiler.collectGarbage");
+      const { metrics } = await cdp.send("Performance.getMetrics");
+      const byName = new Map(metrics.map((m) => [m.name, m.value]));
+      return {
+        jsHeapUsedSize: byName.get("JSHeapUsedSize") ?? 0,
+        nodes: byName.get("Nodes") ?? 0,
+        jsEventListeners: byName.get("JSEventListeners") ?? 0,
+      };
+    };
+
+    const runStressCycle = async (round: number) => {
+      // Load demo song from Library -> lands in Studio
+      await page.locator("nav").getByRole("button", { name: "曲库" }).click();
+      await page.getByRole("button", { name: "加载 F 大调三轨演示曲" }).click();
+      await expect(page.getByTestId("audition-seek-slider")).toBeVisible();
+
+      // Switch across all 4 tabs
+      await page.locator("nav").getByRole("button", { name: "曲库" }).click();
+      await page.locator("nav").getByRole("button", { name: "编配" }).click();
+      await page.locator("nav").getByRole("button", { name: "导航" }).click();
+      await page.getByTestId("nav-settings-btn").click();
+
+      // Open & close Feedback modal
+      await page.getByRole("button", { name: "问题反馈" }).click();
+      await expect(page.locator("#feedback-title")).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(page.locator("#feedback-title")).toHaveCount(0);
+
+      // Toggle Dark / Light theme + adjust overlay opacity + toggle Developer Mode
+      await page.getByRole("button", { name: "深色", exact: true }).click();
+      await page.getByRole("button", { name: "浅色", exact: true }).click();
+
+      const opacitySlider = page.locator('input[type="range"][min="0.45"]');
+      await opacitySlider.fill(round % 2 === 0 ? "0.74" : "0.86");
+
+      const devToggle = page.getByTestId("developer-mode-toggle");
+      await devToggle.click();
+      await expect(page.getByTestId("developer-toolbox")).toBeVisible();
+      await devToggle.click();
+      await expect(page.getByTestId("developer-toolbox")).toHaveCount(0);
+
+      // Trigger update check to render ReleaseNotesView with bold & repo links
+      await page.getByRole("button", { name: "检查更新" }).click();
+      await expect(
+        page.locator('button[title="https://github.com/Chimelight/sky-duet/issues/26"]')
+      ).toBeVisible();
+
+      // Return to Library at the end of every cycle
+      await page.locator("nav").getByRole("button", { name: "曲库" }).click();
+    };
+
+    await page.goto("/");
+    await expect(
+      page.getByRole("button", { name: "加载 F 大调三轨演示曲" })
+    ).toBeVisible();
+
+    // Stage 1: Warmup 1 cycle -> record baseline -> 8 stress cycles -> GC & assert growth bounds
+    await runStressCycle(0);
+    const baseline = await sampleCdpMetrics();
+
+    for (let round = 1; round <= 8; round += 1) {
+      await runStressCycle(round);
+    }
+
+    const afterStress = await sampleCdpMetrics();
+    const heapGrowthMB =
+      (afterStress.jsHeapUsedSize - baseline.jsHeapUsedSize) / (1024 * 1024);
+    const nodeGrowth = afterStress.nodes - baseline.nodes;
+    const listenerGrowth =
+      afterStress.jsEventListeners - baseline.jsEventListeners;
+
+    console.log(
+      `[E2E-10 Stage 1] baseline={heapMB:${(baseline.jsHeapUsedSize / (1024 * 1024)).toFixed(2)}, nodes:${baseline.nodes}, listeners:${baseline.jsEventListeners}} afterStress={heapMB:${(afterStress.jsHeapUsedSize / (1024 * 1024)).toFixed(2)}, nodes:${afterStress.nodes}, listeners:${afterStress.jsEventListeners}} delta={heapMB:${heapGrowthMB.toFixed(2)}, nodes:${nodeGrowth}, listeners:${listenerGrowth}}`
+    );
+
+    expect(heapGrowthMB).toBeLessThan(8);
+    expect(nodeGrowth).toBeLessThan(60);
+    expect(listenerGrowth).toBeLessThanOrEqual(10);
+
+    // Stage 2: Idle soak stability (2000ms)
+    await page.evaluate(() => {
+      const counts = (
+        window as unknown as { __MOCK_IPC_COUNTS__: Record<string, number> }
+      ).__MOCK_IPC_COUNTS__;
+      counts["get_playback_snapshot"] = 0;
+    });
+
+    const idleStart = await sampleCdpMetrics();
+    await page.waitForTimeout(2000);
+    const idleEnd = await sampleCdpMetrics();
+
+    const idleHeapDeltaMB =
+      (idleEnd.jsHeapUsedSize - idleStart.jsHeapUsedSize) / (1024 * 1024);
+    const idleNodeDelta = idleEnd.nodes - idleStart.nodes;
+    const idleListenerDelta =
+      idleEnd.jsEventListeners - idleStart.jsEventListeners;
+    const idleSnapshotCalls = await page.evaluate(
+      () =>
+        (
+          window as unknown as { __MOCK_IPC_COUNTS__: Record<string, number> }
+        ).__MOCK_IPC_COUNTS__["get_playback_snapshot"] ?? 0
+    );
+
+    console.log(
+      `[E2E-10 Stage 2 Idle] start={heapMB:${(idleStart.jsHeapUsedSize / (1024 * 1024)).toFixed(2)}, nodes:${idleStart.nodes}, listeners:${idleStart.jsEventListeners}} end={heapMB:${(idleEnd.jsHeapUsedSize / (1024 * 1024)).toFixed(2)}, nodes:${idleEnd.nodes}, listeners:${idleEnd.jsEventListeners}} delta={heapMB:${idleHeapDeltaMB.toFixed(2)}, nodes:${idleNodeDelta}, listeners:${idleListenerDelta}, snapshotCalls:${idleSnapshotCalls}}`
+    );
+
+    expect(idleHeapDeltaMB).toBeLessThan(2);
+    expect(idleNodeDelta).toBeLessThanOrEqual(5);
+    expect(idleListenerDelta).toBeLessThanOrEqual(2);
+    expect(idleSnapshotCalls).toBe(0);
+
+    await cdp.detach();
     assertZeroErrors(errors);
   });
 });

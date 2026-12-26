@@ -68,6 +68,8 @@ import {
   onAiProgress,
   onHotkey,
   onInstrumentIconsUpdated,
+  onOverlayVisibility,
+  onPlaybackSnapshot,
   onProjectUpdated,
   onSamplerProgress,
   onSettingsUpdated,
@@ -94,6 +96,7 @@ import {
   updateInstrumentSustain,
 } from "./lib/bridge";
 import { auditionEngine } from "./lib/auditionEngine";
+import { isPlaybackSnapshotEqual } from "./lib/playbackSnapshot";
 import { I18nProvider, useI18n } from "./lib/i18n";
 import { LibraryPage } from "./components/LibraryPage";
 import { StudioPage } from "./components/StudioPage";
@@ -247,6 +250,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   const [activeAnalysis, setActiveAnalysis] =
     useState<ProjectAnalysisResponse | null>(null);
   const [snapshot, setSnapshot] = useState<PlaybackSnapshot>(INITIAL_SNAPSHOT);
+  const [overlayVisible, setOverlayVisible] = useState<boolean>(isOverlayWindow);
   const [showPreviewOverlay, setShowPreviewOverlay] = useState(false);
   const [standaloneOverlayOpen, setStandaloneOverlayOpen] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -287,6 +291,8 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   const autoUpdateCheckedRef = useRef(false);
   const lastUpdateStageRef = useRef<UpdateProgressStage | null>(null);
   const samplerClearTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const snapshotInFlightRef = useRef(false);
 
   useEffect(() => {
     onLocaleChange(settings.locale ?? "system");
@@ -294,9 +300,22 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
-    window.setTimeout(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
       setToast((prev) => (prev === msg ? null : prev));
+      toastTimerRef.current = null;
     }, 3500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
   }, []);
 
   const refreshAiStatus = useCallback(async (forceRefresh = false) => {
@@ -323,12 +342,17 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   }, []);
 
   const refreshSnapshot = useCallback(async () => {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime() || snapshotInFlightRef.current) return;
+    snapshotInFlightRef.current = true;
     try {
       const snap = await getPlaybackSnapshot();
-      setSnapshot(snap);
+      setSnapshot((prev) =>
+        isPlaybackSnapshotEqual(prev, snap) ? prev : snap
+      );
     } catch {
       // ignore polling error
+    } finally {
+      snapshotInFlightRef.current = false;
     }
   }, []);
 
@@ -501,11 +525,6 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
 
       const uSettings = await onSettingsUpdated((cfg) => {
         setSettings(normalizeSettings(cfg));
-        if (isOverlayWindow) {
-          void listCustomInstrumentIcons()
-            .then(setCustomInstrumentIcons)
-            .catch(() => {});
-        }
       });
       if (cancelled) {
         uSettings();
@@ -522,6 +541,30 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         uIcons();
       } else {
         unlisteners.push(uIcons);
+      }
+
+      const uSnapshot = await onPlaybackSnapshot((snap) => {
+        setSnapshot((prev) =>
+          isPlaybackSnapshotEqual(prev, snap) ? prev : snap
+        );
+      });
+      if (cancelled) {
+        uSnapshot();
+      } else {
+        unlisteners.push(uSnapshot);
+      }
+
+      const uOverlayVisibility = await onOverlayVisibility((visible) => {
+        if (isOverlayWindow) {
+          setOverlayVisible(visible);
+        } else {
+          setStandaloneOverlayOpen(visible);
+        }
+      });
+      if (cancelled) {
+        uOverlayVisibility();
+      } else {
+        unlisteners.push(uOverlayVisibility);
       }
 
       if (!isOverlayWindow) {
@@ -656,14 +699,50 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     showToast,
   ]);
 
-  // Poll playback snapshot smoothly
+  // Active-only snapshot polling:
+  // - Main desktop window never runs setInterval polling (0 idle IPC/s; relies on push events)
+  // - Overlay window / browser preview overlay only polls while visible, page is not hidden, and state !== "idle"
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    const id = window.setInterval(() => {
-      void refreshSnapshot();
-    }, 120);
-    return () => clearInterval(id);
-  }, [refreshSnapshot]);
+    const allowOverlayPolling = isOverlayWindow
+      ? overlayVisible
+      : showPreviewOverlay;
+    if (!allowOverlayPolling || snapshot.state === "idle") {
+      return;
+    }
+
+    let timerId: number | null = null;
+    const stopPolling = () => {
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
+      }
+    };
+    const syncPolling = () => {
+      if (document.hidden) {
+        stopPolling();
+        return;
+      }
+      if (timerId === null) {
+        timerId = window.setInterval(() => {
+          void refreshSnapshot();
+        }, 120);
+      }
+    };
+
+    syncPolling();
+    document.addEventListener("visibilitychange", syncPolling);
+    return () => {
+      document.removeEventListener("visibilitychange", syncPolling);
+      stopPolling();
+    };
+  }, [
+    isOverlayWindow,
+    overlayVisible,
+    showPreviewOverlay,
+    snapshot.state,
+    refreshSnapshot,
+  ]);
 
   const handleLoadDemo = async () => {
     if (!isTauriRuntime()) {
@@ -891,15 +970,18 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         : JSON.stringify(activeAnalysis.project, null, 2);
       const blob = new Blob([json], { type: "application/json;charset=utf-8" });
       const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      const filename = `${sanitizeFilename(activeAnalysis.project.meta.title)}.skyduet`;
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-      showToast(t("toast.projectExported", { filename }));
+      try {
+        const a = document.createElement("a");
+        const filename = `${sanitizeFilename(activeAnalysis.project.meta.title)}.skyduet`;
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        showToast(t("toast.projectExported", { filename }));
+      } finally {
+        URL.revokeObjectURL(url);
+      }
     } catch (e) {
       showToast(t("toast.exportFailed", { error: String(e) }));
     }
@@ -1384,7 +1466,6 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             { id: "library", label: t("nav.library"), Icon: Library },
             { id: "studio", label: t("nav.studio"), Icon: Sliders },
             { id: "atlas", label: t("nav.atlas"), Icon: Compass },
-            { id: "settings", label: t("nav.settings"), Icon: SettingsIcon },
           ] as Array<{
             id: NavTab;
             label: string;
@@ -1404,6 +1485,21 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             <span>{label}</span>
           </button>
         ))}
+
+        <button
+          type="button"
+          onClick={handleOpenOverlay}
+          data-testid="nav-overlay-btn"
+          title={t("nav.overlayTooltip")}
+          className={`w-14 py-2 rounded-md flex flex-col items-center gap-1 text-[11px] transition cursor-pointer ${
+            standaloneOverlayOpen || showPreviewOverlay
+              ? "bg-[var(--accent-primary)]/12 text-[var(--accent-primary)] font-medium"
+              : "text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
+          }`}
+        >
+          <Layers className="w-4 h-4" />
+          <span>{t("nav.overlay")}</span>
+        </button>
 
         <div className="mt-auto flex flex-col items-center gap-1.5">
           {updateInfo?.hasUpdate && (
@@ -1461,12 +1557,16 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
 
           <button
             type="button"
-            onClick={handleOpenOverlay}
-            className="w-14 py-2 rounded-md flex flex-col items-center gap-1 text-[10px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
-            title={t("nav.overlayTooltip")}
+            onClick={() => setTab("settings")}
+            data-testid="nav-settings-btn"
+            className={`w-14 py-2 rounded-md flex flex-col items-center gap-1 text-[11px] transition cursor-pointer ${
+              tab === "settings"
+                ? "bg-[var(--accent-primary)]/12 text-[var(--accent-primary)] font-medium"
+                : "text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
+            }`}
           >
-            <Layers className="w-4 h-4" />
-            <span>{t("nav.overlay")}</span>
+            <SettingsIcon className="w-4 h-4" />
+            <span>{t("nav.settings")}</span>
           </button>
         </div>
       </nav>

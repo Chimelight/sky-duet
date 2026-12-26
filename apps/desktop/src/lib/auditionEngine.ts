@@ -42,6 +42,8 @@ export interface AuditionEngineOptions {
   ) => Promise<InstrumentSamplePackResponse | null>;
   lookaheadMs?: number;
   scheduleIntervalMs?: number;
+  maxCachedSamplePacks?: number;
+  idleSuspendMs?: number;
 }
 
 type SynthCategory =
@@ -75,6 +77,8 @@ const GAIN_SMOOTH_TAU = 0.015;
 const VOICE_FADEOUT_SEC = 0.01;
 const DEFAULT_LOOKAHEAD_MS = 140;
 const DEFAULT_SCHEDULE_INTERVAL_MS = 25;
+export const MAX_CACHED_SAMPLE_PACKS = 6;
+const DEFAULT_IDLE_SUSPEND_MS = 15_000;
 
 function clampSpeed(rate: number): number {
   if (!Number.isFinite(rate)) return 1.0;
@@ -183,6 +187,8 @@ export class AuditionEngine {
   ) => Promise<InstrumentSamplePackResponse | null>;
   private lookaheadMs: number;
   private scheduleIntervalMs: number;
+  private maxCachedSamplePacks: number;
+  private idleSuspendMs: number;
 
   private tracks: AuditionTrack[] = [];
   private sortedNotes: ScheduledNote[] = [];
@@ -193,7 +199,8 @@ export class AuditionEngine {
   private trackMix = new Map<string, TrackMixConfig>();
   private trackGainValues = new Map<string, number>();
 
-  private samplePackCache = new Map<string, Map<number, AudioBuffer> | null>();
+  private samplePackCache = new Map<string, Map<number, AudioBuffer>>();
+  private missingSamplePacks = new Set<string>();
   private samplePackInflight = new Map<string, Promise<boolean>>();
 
   private activeVoices = new Set<ActiveVoice>();
@@ -209,6 +216,7 @@ export class AuditionEngine {
   private nextNoteCursor = 0;
 
   private schedulerTimer: ReturnType<typeof setInterval> | null = null;
+  private idleSuspendTimer: ReturnType<typeof setTimeout> | null = null;
   private rafId: number | null = null;
 
   constructor(optionsOrCtx?: AuditionEngineOptions | AudioContext) {
@@ -243,6 +251,14 @@ export class AuditionEngine {
     this.lookaheadMs = opts.lookaheadMs ?? DEFAULT_LOOKAHEAD_MS;
     this.scheduleIntervalMs =
       opts.scheduleIntervalMs ?? DEFAULT_SCHEDULE_INTERVAL_MS;
+    this.maxCachedSamplePacks = Math.max(
+      1,
+      Math.floor(opts.maxCachedSamplePacks ?? MAX_CACHED_SAMPLE_PACKS)
+    );
+    this.idleSuspendMs = Math.max(
+      0,
+      Math.floor(opts.idleSuspendMs ?? DEFAULT_IDLE_SUSPEND_MS)
+    );
   }
 
   private ensureContext(): AudioContext {
@@ -489,6 +505,40 @@ export class AuditionEngine {
     }
   }
 
+  private touchSamplePack(
+    instrumentId: string
+  ): Map<number, AudioBuffer> | undefined {
+    const existing = this.samplePackCache.get(instrumentId);
+    if (!existing) return undefined;
+    this.samplePackCache.delete(instrumentId);
+    this.samplePackCache.set(instrumentId, existing);
+    return existing;
+  }
+
+  private setCachedSamplePack(
+    instrumentId: string,
+    decodedMap: Map<number, AudioBuffer>
+  ): void {
+    this.missingSamplePacks.delete(instrumentId);
+    if (this.samplePackCache.has(instrumentId)) {
+      this.samplePackCache.delete(instrumentId);
+    }
+    this.samplePackCache.set(instrumentId, decodedMap);
+    while (this.samplePackCache.size > this.maxCachedSamplePacks) {
+      const oldestKey = this.samplePackCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.samplePackCache.delete(oldestKey);
+    }
+  }
+
+  getCachedSamplePackCount(): number {
+    return this.samplePackCache.size;
+  }
+
+  hasCachedSamplePack(instrumentId: string): boolean {
+    return this.samplePackCache.has(instrumentId);
+  }
+
   /**
    * Preload and decode real WAV sample pack for an instrument in the background.
    */
@@ -496,8 +546,14 @@ export class AuditionEngine {
     instrumentId: string,
     providedPack?: InstrumentSamplePackResponse | null
   ): Promise<boolean> {
-    if (!providedPack && this.samplePackCache.has(instrumentId)) {
-      return this.samplePackCache.get(instrumentId) !== null;
+    if (!providedPack) {
+      if (this.samplePackCache.has(instrumentId)) {
+        this.touchSamplePack(instrumentId);
+        return true;
+      }
+      if (this.missingSamplePacks.has(instrumentId)) {
+        return false;
+      }
     }
 
     if (!providedPack && this.samplePackInflight.has(instrumentId)) {
@@ -511,7 +567,8 @@ export class AuditionEngine {
             ? providedPack
             : await this.samplePackLoader(instrumentId);
         if (!pack || !pack.keyWavsBase64) {
-          this.samplePackCache.set(instrumentId, null);
+          this.samplePackCache.delete(instrumentId);
+          this.missingSamplePacks.add(instrumentId);
           return false;
         }
         const ctx = this.ensureContext();
@@ -532,13 +589,15 @@ export class AuditionEngine {
           })
         );
         if (decodedMap.size > 0) {
-          this.samplePackCache.set(instrumentId, decodedMap);
+          this.setCachedSamplePack(instrumentId, decodedMap);
           return true;
         }
-        this.samplePackCache.set(instrumentId, null);
+        this.samplePackCache.delete(instrumentId);
+        this.missingSamplePacks.add(instrumentId);
         return false;
       } catch {
-        this.samplePackCache.set(instrumentId, null);
+        this.samplePackCache.delete(instrumentId);
+        this.missingSamplePacks.add(instrumentId);
         return false;
       } finally {
         this.samplePackInflight.delete(instrumentId);
@@ -554,23 +613,30 @@ export class AuditionEngine {
   clearSampleCache(instrumentId?: string): void {
     if (!instrumentId) {
       this.samplePackCache.clear();
+      this.missingSamplePacks.clear();
       this.samplePackInflight.clear();
       return;
     }
     this.samplePackCache.delete(instrumentId);
+    this.missingSamplePacks.delete(instrumentId);
     this.samplePackInflight.delete(instrumentId);
   }
 
   private preloadLoadedInstrumentsInBackground(): void {
     const uniqueIds = new Set(this.tracks.map((tr) => tr.instrumentId));
     for (const id of uniqueIds) {
-      if (!this.samplePackCache.has(id) && !this.samplePackInflight.has(id)) {
+      if (
+        !this.samplePackCache.has(id) &&
+        !this.missingSamplePacks.has(id) &&
+        !this.samplePackInflight.has(id)
+      ) {
         void this.loadSamplePack(id);
       }
     }
   }
 
   async play(): Promise<void> {
+    this.clearIdleSuspendTimer();
     const ctx = this.ensureContext();
     this.resumeContextIfSuspended(ctx);
 
@@ -600,6 +666,7 @@ export class AuditionEngine {
     this.clearTimers();
     this.fadeOutAndStopActiveVoices();
     this.playing = false;
+    this.scheduleIdleSuspend();
     this.emitState();
   }
 
@@ -611,6 +678,7 @@ export class AuditionEngine {
     this.currentTimeMs = 0;
     this.anchorSongMs = 0;
     this.nextNoteCursor = 0;
+    this.scheduleIdleSuspend();
     this.emitState();
   }
 
@@ -669,6 +737,7 @@ export class AuditionEngine {
     targetKey = 0,
     durationMs = 380
   ): Promise<void> {
+    this.clearIdleSuspendTimer();
     const ctx = this.ensureContext();
     this.resumeContextIfSuspended(ctx);
     await this.loadSamplePack(inst.id);
@@ -690,13 +759,45 @@ export class AuditionEngine {
       );
     } finally {
       this.targetKey = prevKey;
+      if (!this.playing) {
+        this.scheduleIdleSuspend();
+      }
     }
   }
 
   dispose(): void {
     this.stop();
+    this.clearIdleSuspendTimer();
     this.disconnectAllTrackGains();
+    this.clearSampleCache();
     this.listeners.clear();
+    const ctx = this.ctx;
+    this.ctx = null;
+    if (ctx && ctx.state !== "closed" && typeof ctx.close === "function") {
+      void Promise.resolve(ctx.close()).catch(() => {});
+    }
+  }
+
+  private clearIdleSuspendTimer(): void {
+    if (this.idleSuspendTimer !== null) {
+      clearTimeout(this.idleSuspendTimer);
+      this.idleSuspendTimer = null;
+    }
+  }
+
+  private scheduleIdleSuspend(): void {
+    this.clearIdleSuspendTimer();
+    if (!this.ctx || this.playing || this.idleSuspendMs <= 0) return;
+    this.idleSuspendTimer = setTimeout(() => {
+      this.idleSuspendTimer = null;
+      if (this.playing || !this.ctx) return;
+      if (
+        this.ctx.state === "running" &&
+        typeof this.ctx.suspend === "function"
+      ) {
+        void Promise.resolve(this.ctx.suspend()).catch(() => {});
+      }
+    }, this.idleSuspendMs);
   }
 
   private clearTimers(): void {
@@ -759,6 +860,7 @@ export class AuditionEngine {
   }
 
   private restartSchedulerFrom(startSongMs: number): void {
+    this.clearIdleSuspendTimer();
     const ctx = this.ensureContext();
     this.resumeContextIfSuspended(ctx);
 
@@ -839,6 +941,7 @@ export class AuditionEngine {
       this.playing = false;
       this.currentTimeMs = this.durationMs;
       this.clearTimers();
+      this.scheduleIdleSuspend();
       this.emitState();
       return;
     }
@@ -872,7 +975,7 @@ export class AuditionEngine {
     durationMs: number,
     gainLevel: number
   ): void {
-    const cachedPack = this.samplePackCache.get(instrumentId);
+    const cachedPack = this.touchSamplePack(instrumentId);
     const sampleBuf = cachedPack?.get(keyIndex);
 
     if (sampleBuf) {

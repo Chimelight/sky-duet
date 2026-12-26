@@ -452,6 +452,38 @@ export async function onInstrumentIconsUpdated(
   }
 }
 
+export async function onPlaybackSnapshot(
+  cb: (snap: PlaybackSnapshot) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    return await listen<PlaybackSnapshot>(
+      "skyduet://playback-snapshot",
+      (event) => {
+        cb(event.payload);
+      }
+    );
+  } catch {
+    return () => {};
+  }
+}
+
+export async function onOverlayVisibility(
+  cb: (visible: boolean) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    return await listen<boolean>(
+      "skyduet://overlay-visibility",
+      (event) => {
+        cb(Boolean(event.payload));
+      }
+    );
+  } catch {
+    return () => {};
+  }
+}
+
 export async function getAiTranscriberStatus(): Promise<AiTranscriberStatus> {
   if (!isTauriRuntime()) {
     return {
