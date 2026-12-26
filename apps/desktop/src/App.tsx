@@ -4,9 +4,9 @@ import {
   Compass,
   Layers,
   Library,
-  MessageSquarePlus,
   Settings as SettingsIcon,
   Sliders,
+  Unlock,
 } from "lucide-react";
 import {
   formatBytes,
@@ -24,6 +24,7 @@ import {
   type LocaleMode,
   type PlaybackSnapshot,
   type ProjectAnalysisResponse,
+  type SamplerProgressEvent,
   type SavedProjectMeta,
   type SkyDuetProject,
   type SubmittedIssueResult,
@@ -68,10 +69,14 @@ import {
   onHotkey,
   onInstrumentIconsUpdated,
   onProjectUpdated,
+  onSamplerProgress,
   onSettingsUpdated,
   onUpdateProgress,
   openAiRuntimeDir,
   openExternalUrl,
+  prepareDiagnosticIssueDraft,
+  recoverOverlayWindow,
+  refreshAiTranscriberStatus,
   registerCustomInstrument,
   reloadActiveProjectFromDisk,
   runAutoSampler,
@@ -86,8 +91,9 @@ import {
   togglePause,
   toggleProjectFavorite,
   uninstallAiTranscriber,
+  updateInstrumentSustain,
 } from "./lib/bridge";
-import { auditionEngine } from "./lib/audioEngine";
+import { auditionEngine } from "./lib/auditionEngine";
 import { I18nProvider, useI18n } from "./lib/i18n";
 import { LibraryPage } from "./components/LibraryPage";
 import { StudioPage } from "./components/StudioPage";
@@ -124,7 +130,7 @@ const FALLBACK_SETTINGS: AppSettings = {
     ".",
     "/",
   ],
-  keys8: ["Y", "U", "I", "O", "H", "J", "K", "L"],
+  keys8: ["Y", "U", "I", "O", "P", "H", "J", "K"],
   humanize: {
     enabled: true,
     onsetJitterMs: 8,
@@ -151,6 +157,7 @@ const FALLBACK_SETTINGS: AppSettings = {
   enforceFocusGuard: true,
   autoCheckUpdates: true,
   includePrereleases: true,
+  developerMode: false,
 };
 
 const INITIAL_SNAPSHOT: PlaybackSnapshot = {
@@ -205,6 +212,7 @@ function normalizeSettings(cfg: AppSettings): AppSettings {
     locale: cfg.locale ?? "system",
     autoCheckUpdates: cfg.autoCheckUpdates ?? true,
     includePrereleases: cfg.includePrereleases ?? true,
+    developerMode: Boolean(cfg.developerMode),
   };
 }
 
@@ -273,9 +281,12 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [updateProgress, setUpdateProgress] =
     useState<UpdateProgressEvent | null>(null);
+  const [samplerProgress, setSamplerProgress] =
+    useState<SamplerProgressEvent | null>(null);
   const [focusUpdatesToken, setFocusUpdatesToken] = useState(0);
   const autoUpdateCheckedRef = useRef(false);
   const lastUpdateStageRef = useRef<UpdateProgressStage | null>(null);
+  const samplerClearTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     onLocaleChange(settings.locale ?? "system");
@@ -288,10 +299,12 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     }, 3500);
   }, []);
 
-  const refreshAiStatus = useCallback(async () => {
+  const refreshAiStatus = useCallback(async (forceRefresh = false) => {
     if (!isTauriRuntime()) return null;
     try {
-      const status = await getAiTranscriberStatus();
+      const status = forceRefresh
+        ? await refreshAiTranscriberStatus(true)
+        : await getAiTranscriberStatus();
       setAiStatus(status);
       return status;
     } catch {
@@ -319,12 +332,15 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     }
   }, []);
 
-  // Apply System / Light / Dark theme cleanly to document root
+  // Apply System / Light / Dark theme cleanly to document root + overlay-mode transparency
   useEffect(() => {
     if (isOverlayWindow) {
+      document.documentElement.classList.add("overlay-mode", "dark");
       document.body.classList.add("overlay-mode");
-      document.documentElement.classList.add("dark");
-      return;
+      return () => {
+        document.documentElement.classList.remove("overlay-mode");
+        document.body.classList.remove("overlay-mode");
+      };
     }
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     const apply = () => {
@@ -337,6 +353,14 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     mq.addEventListener("change", apply);
     return () => mq.removeEventListener("change", apply);
   }, [settings.theme, isOverlayWindow]);
+
+  // Keep CSS overlay opacity variable synchronized with settings in real time
+  useEffect(() => {
+    document.documentElement.style.setProperty(
+      "--overlay-opacity",
+      String(settings.overlayOpacity)
+    );
+  }, [settings.overlayOpacity]);
 
   // Bootstrap data from Rust Tauri backend (both main & standalone overlay windows)
   useEffect(() => {
@@ -563,6 +587,30 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           unlisteners.push(uAiProgress);
         }
 
+        const uSampler = await onSamplerProgress((ev) => {
+          setSamplerProgress(ev);
+          if (samplerClearTimerRef.current !== null) {
+            window.clearTimeout(samplerClearTimerRef.current);
+            samplerClearTimerRef.current = null;
+          }
+          const finished =
+            ev.phase === "done" ||
+            ev.phase === "completed" ||
+            ev.phase === "error" ||
+            (ev.totalKeys > 0 && ev.currentKey >= ev.totalKeys);
+          if (finished) {
+            samplerClearTimerRef.current = window.setTimeout(() => {
+              setSamplerProgress(null);
+              samplerClearTimerRef.current = null;
+            }, 4000);
+          }
+        });
+        if (cancelled) {
+          uSampler();
+        } else {
+          unlisteners.push(uSampler);
+        }
+
         const uUpdateProgress = await onUpdateProgress((ev) => {
           lastUpdateStageRef.current = ev.stage;
           setUpdateProgress(ev);
@@ -593,6 +641,9 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
 
     return () => {
       cancelled = true;
+      if (samplerClearTimerRef.current !== null) {
+        window.clearTimeout(samplerClearTimerRef.current);
+      }
       for (const fn of unlisteners) {
         fn();
       }
@@ -1133,23 +1184,103 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     return res;
   };
 
+  const handleToggleInstrumentSustain = async (
+    inst: InstrumentProfile,
+    nextSustain: boolean
+  ) => {
+    try {
+      if (isTauriRuntime()) {
+        const updated = await updateInstrumentSustain(inst.id, nextSustain);
+        if (updated.length > 0) {
+          setInstruments(updated);
+        } else {
+          setInstruments((prev) =>
+            prev.map((item) =>
+              item.id === inst.id
+                ? { ...item, supportsSustain: nextSustain }
+                : item
+            )
+          );
+        }
+      } else {
+        setInstruments((prev) =>
+          prev.map((item) =>
+            item.id === inst.id
+              ? { ...item, supportsSustain: nextSustain }
+              : item
+          )
+        );
+      }
+      showToast(
+        t("toast.instrumentSustainUpdated", {
+          name: instrumentName(inst),
+          sustain: nextSustain ? t("common.yes") : t("common.no"),
+        })
+      );
+    } catch (e) {
+      showToast(t("toast.instrumentSustainFailed", { error: String(e) }));
+    }
+  };
+
+  const handleCopyDiagnosticSummary = async () => {
+    try {
+      let markdown: string;
+      if (isTauriRuntime()) {
+        const draft = await prepareDiagnosticIssueDraft({
+          title: "Diagnostic Summary",
+          category: "bug",
+          module: "diagnostics",
+          description: "Quick diagnostic snapshot copied from Developer Toolbox.",
+        });
+        markdown = draft.bodyMarkdown;
+      } else {
+        markdown = [
+          `# SkyDuet Diagnostic Summary`,
+          `- Version: v${cleanVersion(appVersion)}`,
+          `- Runtime: Browser preview`,
+          `- Theme: ${settings.theme}`,
+          `- Locale: ${settings.locale}`,
+          `- Developer Mode: ${Boolean(settings.developerMode)}`,
+        ].join("\n");
+      }
+      await navigator.clipboard.writeText(markdown);
+      showToast(t("toast.diagCopied"));
+    } catch (e) {
+      showToast(t("toast.diagCopyFailed", { error: String(e) }));
+    }
+  };
+
+  const handleRecoverOverlay = async () => {
+    try {
+      await recoverOverlayWindow();
+      setStandaloneOverlayOpen(true);
+      showToast(t("toast.overlayRecovered"));
+    } catch (e) {
+      showToast(t("toast.overlayRecoverFailed", { error: String(e) }));
+    }
+  };
+
   const handleAutoSampleInstrument = async (inst: InstrumentProfile) => {
-    const res = await runAutoSampler(inst.id, inst.keyCount);
-    auditionEngine.clearSampleCache(inst.id);
-    const [insts, sampled] = await Promise.all([
-      listInstruments(),
-      listSampledInstruments(),
-    ]);
-    setInstruments(insts);
-    setSampledIds(new Set(sampled));
-    showToast(
-      t("toast.autoSampleDone", {
-        name: instrumentName(inst),
-        keyCount: res.keyCount,
-        kb: Math.round(res.totalBytes / 1024),
-        sustain: res.detectedSupportsSustain ? t("common.yes") : t("common.no"),
-      })
-    );
+    try {
+      const res = await runAutoSampler(inst.id, inst.keyCount);
+      auditionEngine.clearSampleCache(inst.id);
+      const [insts, sampled] = await Promise.all([
+        listInstruments(),
+        listSampledInstruments(),
+      ]);
+      setInstruments(insts);
+      setSampledIds(new Set(sampled));
+      showToast(
+        t("toast.autoSampleDone", {
+          name: instrumentName(inst),
+          keyCount: res.keyCount,
+          kb: Math.round(res.totalBytes / 1024),
+          sustain: res.detectedSupportsSustain ? t("common.yes") : t("common.no"),
+        })
+      );
+    } finally {
+      setSamplerProgress(null);
+    }
   };
 
   const handleStartTrack = async (params: {
@@ -1227,11 +1358,22 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     <div className="flex h-full w-full overflow-hidden bg-[var(--bg-surface)] text-[var(--text-primary)]">
       {/* Left Fixed Slim Navigation Rail */}
       <nav className="w-[72px] shrink-0 border-r border-[var(--border-subtle)] bg-[var(--bg-card)] flex flex-col items-center py-4 gap-2">
-        <div
-          className="w-9 h-9 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] flex items-center justify-center font-bold text-sm mb-3"
-          title="SkyDuet"
-        >
-          SD
+        <div className="flex flex-col items-center gap-1 mb-3">
+          <div
+            className="w-9 h-9 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] flex items-center justify-center font-bold text-sm"
+            title="SkyDuet"
+          >
+            SD
+          </div>
+          {settings.developerMode && (
+            <span
+              data-testid="dev-mode-badge"
+              title={t("nav.devBadgeTooltip")}
+              className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-600 dark:text-amber-400 text-[9px] font-mono-num font-bold tracking-wider leading-none"
+            >
+              {t("nav.devBadge")}
+            </span>
+          )}
         </div>
 
         {(
@@ -1285,15 +1427,6 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           )}
 
           <button
-            onClick={() => setFeedbackModalOpen(true)}
-            className="w-14 py-2 rounded-md flex flex-col items-center gap-1 text-[10px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
-            title={t("nav.feedbackTooltip")}
-          >
-            <MessageSquarePlus className="w-4 h-4" />
-            <span>{t("nav.feedback")}</span>
-          </button>
-
-          <button
             type="button"
             onClick={() => void handleOpenExternalUrl(GITHUB_REPO_URL)}
             className="w-14 py-2 rounded-md flex flex-col items-center gap-1 text-[10px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
@@ -1311,6 +1444,20 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           </button>
 
           <button
+            type="button"
+            onClick={() => void handleRecoverOverlay()}
+            className="w-14 py-1.5 px-1 rounded-md flex flex-col items-center gap-0.5 text-[10px] text-[var(--text-muted)] hover:text-amber-600 dark:hover:text-amber-400 hover:bg-amber-500/10 cursor-pointer transition"
+            title={t("nav.recoverOverlayTooltip")}
+            data-testid="nav-recover-overlay-btn"
+          >
+            <Unlock className="w-4 h-4" />
+            <span className="leading-tight text-center">
+              {t("nav.recoverOverlay")}
+            </span>
+          </button>
+
+          <button
+            type="button"
             onClick={handleOpenOverlay}
             className="w-14 py-2 rounded-md flex flex-col items-center gap-1 text-[10px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
             title={t("nav.overlayTooltip")}
@@ -1356,6 +1503,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             customInstrumentIcons={customInstrumentIcons}
             sampledIds={sampledIds}
             drumProfiles={drumProfiles}
+            developerMode={Boolean(settings.developerMode)}
             onUpdateProject={handleUpdateProject}
             onSplitTrack={async (trackId) => {
               if (!activeAnalysis) return;
@@ -1394,6 +1542,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             drumProfiles={drumProfiles}
             customSpots={customSpots}
             keys8Labels={settings.keys8}
+            samplerProgress={samplerProgress}
             onRegisterInstrument={async (profile) => {
               const all = await registerCustomInstrument(profile);
               setInstruments(all);
@@ -1401,6 +1550,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
                 t("toast.instrumentAdded", { name: instrumentName(profile) })
               );
             }}
+            onToggleInstrumentSustain={handleToggleInstrumentSustain}
             onUploadInstrumentIcon={handleUploadInstrumentIcon}
             onResetInstrumentIcon={handleResetInstrumentIcon}
             onAutoSampleInstrument={handleAutoSampleInstrument}
@@ -1423,7 +1573,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             onInstallAi={() => handleInstallAi()}
             onCancelAiTask={handleCancelAiTask}
             onRefreshAiStatus={async () => {
-              const status = await refreshAiStatus();
+              const status = await refreshAiStatus(true);
               if (status) {
                 showToast(
                   status.installed
@@ -1440,6 +1590,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             githubTokenStatus={githubTokenStatus}
             onSaveGithubToken={handleSaveGithubToken}
             onOpenFeedback={() => setFeedbackModalOpen(true)}
+            onCopyDiagnosticSummary={handleCopyDiagnosticSummary}
             appVersion={appVersion}
             updateInfo={updateInfo}
             updateChecking={updateChecking}
@@ -1500,6 +1651,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         {/* Redacted Diagnostics / GitHub Issue Feedback Modal */}
         <FeedbackModal
           open={feedbackModalOpen}
+          developerMode={Boolean(settings.developerMode)}
           githubTokenStatus={githubTokenStatus}
           onClose={() => setFeedbackModalOpen(false)}
           onOpenSettings={() => setTab("settings")}

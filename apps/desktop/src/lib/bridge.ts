@@ -16,9 +16,13 @@ import type {
   DrumInstrumentProfile,
   GithubTokenStatus,
   HotkeyAction,
+  HotkeyRegistrationStatus,
   InstrumentProfile,
+  InstrumentSamplePackResponse,
+  KeyTestDoneEvent,
   PlaybackSnapshot,
   ProjectAnalysisResponse,
+  SamplerProgressEvent,
   SavedProjectMeta,
   SkyDuetProject,
   SubmittedIssueResult,
@@ -280,11 +284,109 @@ export async function getPlaybackSnapshot(): Promise<PlaybackSnapshot> {
 }
 
 export async function setOverlayVisibility(visible: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
   return invoke("set_overlay_visibility", { visible });
 }
 
 export async function setOverlayClickThrough(ignore: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
   return invoke("set_overlay_click_through", { ignore });
+}
+
+export async function setOverlayWindowSize(
+  width: number,
+  height: number
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke("set_overlay_window_size", { width, height });
+}
+
+export async function recoverOverlayWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke("recover_overlay_window");
+}
+
+export async function getHotkeyStatuses(): Promise<HotkeyRegistrationStatus[]> {
+  if (!isTauriRuntime()) {
+    return [
+      { action: "calibrate_key", shortcut: "F7", nativeRegistered: true, fallbackActive: false },
+      { action: "toggle_overlay", shortcut: "F8", nativeRegistered: true, fallbackActive: false },
+      { action: "play_or_arm", shortcut: "F9", nativeRegistered: true, fallbackActive: false },
+      { action: "emergency_stop", shortcut: "F10", nativeRegistered: true, fallbackActive: false },
+      { action: "prev_track", shortcut: "Alt+[", nativeRegistered: true, fallbackActive: false },
+      { action: "next_track", shortcut: "Alt+]", nativeRegistered: true, fallbackActive: false },
+      { action: "toggle_guide", shortcut: "Alt+V", nativeRegistered: true, fallbackActive: false },
+    ];
+  }
+  return invoke("get_hotkey_statuses");
+}
+
+export async function isRunningAsAdmin(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke("is_running_as_admin");
+}
+
+export async function updateInstrumentSustain(
+  instrumentId: string,
+  supportsSustain: boolean
+): Promise<InstrumentProfile[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke("update_instrument_sustain", { instrumentId, supportsSustain });
+}
+
+export async function loadInstrumentSamplePack(
+  instrumentId: string
+): Promise<InstrumentSamplePackResponse | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke("load_instrument_sample_pack", { instrumentId });
+}
+
+export async function onSamplerProgress(
+  cb: (ev: SamplerProgressEvent) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    return await listen<SamplerProgressEvent>(
+      "skyduet://sampler-progress",
+      (event) => {
+        cb(event.payload);
+      }
+    );
+  } catch {
+    return () => {};
+  }
+}
+
+export async function onKeyTestDone(
+  cb: (ev: KeyTestDoneEvent) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    return await listen<KeyTestDoneEvent>(
+      "skyduet://key-test-done",
+      (event) => {
+        cb(event.payload);
+      }
+    );
+  } catch {
+    return () => {};
+  }
+}
+
+export async function onOverlayBanner(
+  cb: (payload: { text: string; tone?: "info" | "success" | "danger" }) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    return await listen<{ text: string; tone?: "info" | "success" | "danger" }>(
+      "skyduet://overlay-banner",
+      (event) => {
+        cb(event.payload);
+      }
+    );
+  } catch {
+    return () => {};
+  }
 }
 
 export async function getPlatformInfo(): Promise<{
@@ -351,7 +453,36 @@ export async function onInstrumentIconsUpdated(
 }
 
 export async function getAiTranscriberStatus(): Promise<AiTranscriberStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      installed: false,
+      installing: false,
+      busy: false,
+      pythonPath: null,
+      uvPath: null,
+      scriptDir: "",
+      runtimeDir: "",
+      diskUsageBytes: 0,
+      hasDemucs: false,
+      hasBasicPitch: false,
+      hasOnnx: false,
+      hasFfmpeg: false,
+      gpuAvailable: false,
+      message: "Browser preview",
+    };
+  }
   return invoke("get_ai_transcriber_status");
+}
+
+export async function refreshAiTranscriberStatus(
+  forceRefresh?: boolean
+): Promise<AiTranscriberStatus> {
+  if (!isTauriRuntime()) {
+    return getAiTranscriberStatus();
+  }
+  return invoke("get_ai_transcriber_status", {
+    forceRefresh: Boolean(forceRefresh),
+  });
 }
 
 export async function installAiTranscriber(

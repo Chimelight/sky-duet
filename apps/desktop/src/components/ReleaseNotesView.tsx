@@ -128,10 +128,10 @@ function renderInline(
   let lastIndex = 0;
   let tokenIdx = 0;
 
-  INLINE_TOKEN_RE.lastIndex = 0;
+  const tokenRe = new RegExp(INLINE_TOKEN_RE.source, "g");
   let match: RegExpExecArray | null;
 
-  while ((match = INLINE_TOKEN_RE.exec(text)) !== null) {
+  while ((match = tokenRe.exec(text)) !== null) {
     const start = match.index;
     if (start > lastIndex) {
       nodes.push(text.slice(lastIndex, start));

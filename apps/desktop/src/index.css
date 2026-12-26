@@ -14,6 +14,8 @@
   --status-warn: #f59e0b;
   --status-danger: #ef4444;
   --overlay-opacity: 0.86;
+  --scrollbar-thumb: rgba(100, 116, 139, 0.32);
+  --scrollbar-thumb-hover: rgba(100, 116, 139, 0.56);
 }
 
 .dark {
@@ -29,6 +31,35 @@
   --status-ok: #34d399;
   --status-warn: #fbbf24;
   --status-danger: #f87171;
+  --scrollbar-thumb: rgba(148, 163, 184, 0.28);
+  --scrollbar-thumb-hover: rgba(148, 163, 184, 0.52);
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 html,
@@ -49,9 +80,12 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
+html.overlay-mode,
+html.overlay-mode body,
 body.overlay-mode,
 body.overlay-mode #root {
   background: transparent !important;
+  overflow: hidden;
 }
 
 .font-mono-num {

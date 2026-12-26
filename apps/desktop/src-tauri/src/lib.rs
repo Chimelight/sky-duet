@@ -1,7 +1,9 @@
 use base64::Engine;
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
 use serde::{Deserialize, Serialize};
-use skyduet_core::dsp::{detect_pitch_yin, midi_to_freq, AudioSyncTrigger};
+use skyduet_core::dsp::{
+    detect_pitch_yin_robust, midi_to_freq, AudioSyncTrigger, CalibrationError,
+};
 use skyduet_core::highlight::recommend_highlights;
 use skyduet_core::importer::{MidiImporter, ScoreImporter, SkyJsonImporter};
 use skyduet_core::instruments::InstrumentRegistry;
@@ -9,8 +11,8 @@ use skyduet_core::mapper::{
     find_optimal_major_key, map_track, refresh_clip_anchor_order, slice_and_trim_tracks,
 };
 use skyduet_core::model::{
-    HighlightCandidate, InstrumentProfile, MappingMode, PlayMode, SkyDuetProject, Track,
-    TrackMappingReport, KEY_NAMES, MAJOR_SCALE_OFFSETS_15,
+    HighlightCandidate, InstrumentArchetype, InstrumentProfile, MappingMode, PlayMode,
+    SkyDuetProject, Track, TrackMappingReport, KEY_NAMES, MAJOR_SCALE_OFFSETS_15,
 };
 use skyduet_core::splitter::{
     duplicate_track, merge_tracks, solo_mixdown, split_single_track_piano,
@@ -23,9 +25,11 @@ use skyduet_platform::diagnostics::{
     DEFAULT_GITHUB_REPO,
 };
 use skyduet_platform::driver::{
-    create_default_audio_source, create_default_key_driver, AudioDeviceInfo, SafeKeyGuard,
+    create_default_audio_source, create_default_key_driver, is_process_elevated, AudioDeviceInfo,
+    PlatformError, SafeKeyGuard,
 };
-use skyduet_platform::sampler::{run_auto_sampler, AutoSampleResult};
+use skyduet_platform::hotkeys::{parse_hotkey_spec, HotkeyGuardState, HotkeyModifiers};
+use skyduet_platform::sampler::{run_auto_sampler_with_progress, AutoSampleResult};
 use skyduet_platform::scheduler::{
     build_action_timeline, run_timeline_blocking, PlaybackSnapshot, PlaybackState,
 };
@@ -35,9 +39,9 @@ use skyduet_platform::storage::{
 };
 use skyduet_platform::transcriber::{
     default_shared_ai_root, install_runtime_with_shared, is_supported_audio_ext,
-    plugin_root_dir_with_shared, probe_status_with_shared, run_transcribe_audio_with_shared,
-    uninstall_runtime_with_shared, AiInstallOptions, AiProgressEvent, AiTranscribeOptions,
-    AiTranscriberStatus, AiUninstallResult,
+    plugin_root_dir_with_shared, probe_status_cached, probe_status_with_shared,
+    run_transcribe_audio_with_shared, uninstall_runtime_with_shared, AiInstallOptions,
+    AiProgressEvent, AiTranscribeOptions, AiTranscriberStatus, AiUninstallResult,
 };
 use skyduet_platform::updater::{
     check_for_updates as fetch_latest_release, download_and_verify_update, UpdateCheckResult,
@@ -45,13 +49,211 @@ use skyduet_platform::updater::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+
+const INSTRUMENT_OVERRIDES_FILENAME: &str = "instrument_overrides.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HotkeyRegistrationStatus {
+    pub action: String,
+    pub shortcut: String,
+    pub native_registered: bool,
+    pub fallback_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyTestDoneEvent {
+    pub grid: String,
+    pub key_count: usize,
+    pub completed: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstrumentSamplePackResponse {
+    pub instrument_id: String,
+    pub sample_rate: u32,
+    pub key_wavs_base64: BTreeMap<u8, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OverlayBannerPayload {
+    text: String,
+    tone: String,
+}
+
+fn emit_overlay_banner(app: &AppHandle, text: impl Into<String>, tone: &str) {
+    let _ = app.emit(
+        "skyduet://overlay-banner",
+        &OverlayBannerPayload {
+            text: text.into(),
+            tone: tone.to_string(),
+        },
+    );
+}
+
+fn format_platform_error(err: PlatformError) -> String {
+    match err {
+        PlatformError::KeyOutput(inner) => inner,
+        other => other.to_string(),
+    }
+}
+
+fn focus_game_window_before_input(
+    driver: &SafeKeyGuard<BoxedKeyDriver>,
+    process_name: &str,
+    logger: &AppLogger,
+    context: &str,
+) -> Result<(), String> {
+    if let Err(err) = driver.focus_target_window(process_name) {
+        let msg = format_platform_error(err);
+        logger.warn(&format!(
+            "{}: failed to focus target window '{}': {}",
+            context, process_name, msg
+        ));
+        return Err(msg);
+    }
+    thread::sleep(Duration::from_millis(150));
+    Ok(())
+}
+
+fn apply_sustain_to_profile(inst: &mut InstrumentProfile, supports_sustain: bool) {
+    inst.supports_sustain = supports_sustain;
+    if matches!(
+        inst.archetype,
+        InstrumentArchetype::Melody15KeyNonsustain | InstrumentArchetype::Melody15KeySustain
+    ) {
+        inst.archetype = if supports_sustain {
+            InstrumentArchetype::Melody15KeySustain
+        } else {
+            InstrumentArchetype::Melody15KeyNonsustain
+        };
+    }
+}
+
+fn load_instrument_sustain_overrides(data_dir: &Path) -> BTreeMap<String, bool> {
+    let path = data_dir.join(INSTRUMENT_OVERRIDES_FILENAME);
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<BTreeMap<String, bool>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_instrument_sustain_override(
+    data_dir: &Path,
+    instrument_id: &str,
+    supports_sustain: bool,
+) -> Result<(), String> {
+    let mut overrides = load_instrument_sustain_overrides(data_dir);
+    overrides.insert(instrument_id.to_string(), supports_sustain);
+    let path = data_dir.join(INSTRUMENT_OVERRIDES_FILENAME);
+    let json = serde_json::to_string_pretty(&overrides).map_err(|e| e.to_string())?;
+    fs::write(path, json).map_err(|e| e.to_string())
+}
+
+fn sanitize_sample_dir_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("乐器 ID 不能为空".to_string());
+    }
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(name)), None) => {
+            let s = name.to_string_lossy().to_string();
+            if s.contains('/') || s.contains('\\') || s.contains("..") {
+                Err(format!("非法的乐器 ID: {}", raw))
+            } else {
+                Ok(s)
+            }
+        }
+        _ => Err(format!("非法的乐器 ID: {}", raw)),
+    }
+}
+
+fn parse_wav_sample_rate(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 28 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    if &bytes[12..16] == b"fmt " {
+        let sr = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+        if sr > 0 {
+            return Some(sr);
+        }
+    }
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let chunk_id = &bytes[pos..pos + 4];
+        let chunk_size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let data_start = pos + 8;
+        if chunk_id == b"fmt " && data_start + 8 <= bytes.len() {
+            let sr = u32::from_le_bytes([
+                bytes[data_start + 4],
+                bytes[data_start + 5],
+                bytes[data_start + 6],
+                bytes[data_start + 7],
+            ]);
+            if sr > 0 {
+                return Some(sr);
+            }
+        }
+        let padded = chunk_size.saturating_add(chunk_size % 2);
+        pos = data_start.saturating_add(padded);
+    }
+    None
+}
+
+fn load_instrument_sample_pack_from_dir(
+    samples_root: &Path,
+    instrument_id: &str,
+) -> Result<Option<InstrumentSamplePackResponse>, String> {
+    let safe_id = sanitize_sample_dir_id(instrument_id)?;
+    let inst_dir = samples_root.join(&safe_id);
+    if !inst_dir.is_dir() {
+        return Ok(None);
+    }
+
+    let mut key_wavs_base64 = BTreeMap::new();
+    let mut detected_sr: Option<u32> = None;
+
+    for key_idx in 0u8..15u8 {
+        let wav_path = inst_dir.join(format!("key_{:02}.wav", key_idx));
+        if !wav_path.is_file() {
+            continue;
+        }
+        let bytes = fs::read(&wav_path)
+            .map_err(|e| format!("读取样本文件 {} 失败: {}", wav_path.display(), e))?;
+        if detected_sr.is_none() {
+            detected_sr = parse_wav_sample_rate(&bytes);
+        }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        key_wavs_base64.insert(key_idx, b64);
+    }
+
+    if key_wavs_base64.is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some(InstrumentSamplePackResponse {
+        instrument_id: safe_id,
+        sample_rate: detected_sr.unwrap_or(48_000),
+        key_wavs_base64,
+    }))
+}
 
 pub struct SharedAppState {
     pub registry: Mutex<InstrumentRegistry>,
@@ -74,6 +276,8 @@ pub struct SharedAppState {
     pub ai_cancel_flag: Arc<AtomicBool>,
     pub update_cancel: Arc<AtomicBool>,
     pub update_running: Arc<AtomicBool>,
+    pub hotkey_guard: Arc<Mutex<HotkeyGuardState>>,
+    pub hotkey_statuses: Arc<Mutex<Vec<HotkeyRegistrationStatus>>>,
     pub data_dir: PathBuf,
     pub ai_shared_dir: Option<PathBuf>,
     pub logger: AppLogger,
@@ -112,6 +316,23 @@ impl SharedAppState {
                 }
             }
         }
+        let sustain_overrides = load_instrument_sustain_overrides(&data_dir);
+        for (inst_id, supports_sustain) in sustain_overrides {
+            if let Some(mut inst) = registry.get(&inst_id).cloned() {
+                apply_sustain_to_profile(&mut inst, supports_sustain);
+                registry.register_custom(inst);
+            }
+        }
+
+        let initial_hotkey_statuses: Vec<HotkeyRegistrationStatus> = default_global_shortcuts()
+            .into_iter()
+            .map(|(label, _, action)| HotkeyRegistrationStatus {
+                action: action.to_string(),
+                shortcut: label.to_string(),
+                native_registered: false,
+                fallback_active: cfg!(target_os = "windows"),
+            })
+            .collect();
 
         logger.info(&format!(
             "SharedAppState initialized (data_dir={}, ai_shared_dir={:?}, instruments={})",
@@ -141,6 +362,8 @@ impl SharedAppState {
             ai_cancel_flag: Arc::new(AtomicBool::new(false)),
             update_cancel: Arc::new(AtomicBool::new(false)),
             update_running: Arc::new(AtomicBool::new(false)),
+            hotkey_guard: Arc::new(Mutex::new(HotkeyGuardState::new())),
+            hotkey_statuses: Arc::new(Mutex::new(initial_hotkey_statuses)),
             data_dir,
             ai_shared_dir,
             logger,
@@ -220,6 +443,39 @@ fn register_custom_instrument(
         .logger
         .info(&format!("Registered custom instrument: {}", inst_id));
     Ok(all)
+}
+
+#[tauri::command]
+fn update_instrument_sustain(
+    state: State<'_, SharedAppState>,
+    instrument_id: String,
+    supports_sustain: bool,
+) -> Result<Vec<InstrumentProfile>, String> {
+    let mut reg = state.registry.lock().map_err(|e| e.to_string())?;
+    let mut inst = reg
+        .get(&instrument_id)
+        .cloned()
+        .ok_or_else(|| format!("未找到乐器: {}", instrument_id))?;
+    let resolved_id = inst.id.clone();
+    apply_sustain_to_profile(&mut inst, supports_sustain);
+    reg.register_custom(inst);
+    let all: Vec<InstrumentProfile> = reg.list().into_iter().cloned().collect();
+    drop(reg);
+
+    save_instrument_sustain_override(&state.data_dir, &resolved_id, supports_sustain)?;
+    state.logger.info(&format!(
+        "Updated instrument sustain override: {} -> {}",
+        resolved_id, supports_sustain
+    ));
+    Ok(all)
+}
+
+#[tauri::command]
+fn load_instrument_sample_pack(
+    state: State<'_, SharedAppState>,
+    instrument_id: String,
+) -> Result<Option<InstrumentSamplePackResponse>, String> {
+    load_instrument_sample_pack_from_dir(&state.samples_dir(), &instrument_id)
 }
 
 fn decode_icon_base64(data_base64: &str) -> Result<Vec<u8>, String> {
@@ -873,18 +1129,34 @@ fn open_data_dir(state: State<'_, SharedAppState>) -> Result<(), String> {
 
 #[tauri::command]
 fn test_key_sequence(
+    app: AppHandle,
     grid: String,
     delay_sec: u64,
     state: State<'_, SharedAppState>,
 ) -> Result<String, String> {
     let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
     let lower = grid.trim().to_lowercase();
-    let key_labels: Vec<String> = if lower == "8" || lower == "8key" || lower == "8_key" {
-        settings.keys_8.to_vec()
-    } else {
-        settings.keys_15.to_vec()
-    };
-    let clamped_delay = delay_sec.min(30);
+    let (normalized_grid, key_labels): (String, Vec<String>) =
+        if lower == "8" || lower == "8key" || lower == "8_key" {
+            ("8".to_string(), settings.keys_8.to_vec())
+        } else {
+            ("15".to_string(), settings.keys_15.to_vec())
+        };
+
+    // Issue #16: switch focus to Sky.exe before sending any test keystrokes
+    let focus_driver = SafeKeyGuard::new(BoxedKeyDriver(create_default_key_driver()));
+    if let Err(err) = focus_game_window_before_input(
+        &focus_driver,
+        &settings.target_process_name,
+        &state.logger,
+        "test_key_sequence",
+    ) {
+        emit_overlay_banner(&app, err.clone(), "danger");
+        return Err(err);
+    }
+
+    // Automatically focused Sky.exe already; keep countdown at most 1s
+    let clamped_delay = delay_sec.min(1);
     let key_count = key_labels.len();
 
     // Stop any previous playback / test sequence first
@@ -917,23 +1189,35 @@ fn test_key_sequence(
         key_count, clamped_delay
     ));
 
+    let app_for_thread = app.clone();
     thread::spawn(move || {
         if let Ok(mut st) = playback_state.lock() {
             *st = PlaybackState::Playing;
         }
-        // Interruptible countdown so user can switch back to Sky window
+        // Short interruptible countdown
         for remaining in (1..=clamped_delay).rev() {
             if let Ok(mut msg) = status_msg.lock() {
-                *msg = format!("键位自检倒计时 {}s，请切回光遇窗口...", remaining);
+                *msg = format!("键位自检倒计时 {}s，即将逐键测试...", remaining);
             }
             for _ in 0..20 {
                 if stop_flag.load(Ordering::SeqCst) {
                     if let Ok(mut st) = playback_state.lock() {
                         *st = PlaybackState::Idle;
                     }
+                    let cancel_msg = "已取消键位逐键测试".to_string();
                     if let Ok(mut msg) = status_msg.lock() {
-                        *msg = "已取消键位逐键测试".to_string();
+                        *msg = cancel_msg.clone();
                     }
+                    let _ = app_for_thread.emit(
+                        "skyduet://key-test-done",
+                        &KeyTestDoneEvent {
+                            grid: normalized_grid.clone(),
+                            key_count,
+                            completed: false,
+                            message: cancel_msg.clone(),
+                        },
+                    );
+                    emit_overlay_banner(&app_for_thread, cancel_msg, "danger");
                     return;
                 }
                 thread::sleep(Duration::from_millis(50));
@@ -950,9 +1234,20 @@ fn test_key_sequence(
                 if let Ok(mut st) = playback_state.lock() {
                     *st = PlaybackState::Idle;
                 }
+                let stop_msg = "已急停并中止键位测试".to_string();
                 if let Ok(mut msg) = status_msg.lock() {
-                    *msg = "已急停并中止键位测试".to_string();
+                    *msg = stop_msg.clone();
                 }
+                let _ = app_for_thread.emit(
+                    "skyduet://key-test-done",
+                    &KeyTestDoneEvent {
+                        grid: normalized_grid.clone(),
+                        key_count,
+                        completed: false,
+                        message: stop_msg.clone(),
+                    },
+                );
+                emit_overlay_banner(&app_for_thread, stop_msg, "danger");
                 return;
             }
             if let Ok(mut msg) = status_msg.lock() {
@@ -995,15 +1290,30 @@ fn test_key_sequence(
         if let Ok(mut st) = playback_state.lock() {
             *st = PlaybackState::Idle;
         }
+        let done_msg = format!("{} 键逐键测试完成", key_labels.len());
         if let Ok(mut msg) = status_msg.lock() {
-            *msg = format!("{} 键逐键测试完成", key_labels.len());
+            *msg = done_msg.clone();
         }
+        let _ = app_for_thread.emit(
+            "skyduet://key-test-done",
+            &KeyTestDoneEvent {
+                grid: normalized_grid,
+                key_count,
+                completed: true,
+                message: done_msg.clone(),
+            },
+        );
+        emit_overlay_banner(&app_for_thread, done_msg, "success");
     });
 
-    Ok(format!(
-        "已启动 {} 键逐键测试，将在 {} 秒后依次轻按各键",
-        key_count, clamped_delay
-    ))
+    Ok(if clamped_delay == 0 {
+        format!("已切回游戏并开始 {} 键逐键测试", key_count)
+    } else {
+        format!(
+            "已切回游戏并启动 {} 键逐键测试，将在 {} 秒后依次轻按各键",
+            key_count, clamped_delay
+        )
+    })
 }
 
 fn analyze_and_store(
@@ -1114,37 +1424,96 @@ fn analyze_and_store(
 }
 
 #[tauri::command]
-fn calibrate_scene_key(
+async fn calibrate_scene_key(
     app: AppHandle,
     state: State<'_, SharedAppState>,
 ) -> Result<CalibrationResponse, String> {
-    if let Ok(mut st) = state.playback_state.lock() {
-        *st = PlaybackState::Calibrating;
-    }
     let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
-    let key_driver = SafeKeyGuard::new(BoxedKeyDriver(create_default_key_driver()));
-    let audio_source = create_default_audio_source();
+    let playback_state = Arc::clone(&state.playback_state);
+    let settings_for_task = settings.clone();
 
-    let key0 = settings.keys_15[0].clone();
-    let _ = key_driver.press(&key0);
-    let capture_res = audio_source.capture_mono_pcm(settings.sync.audio_device_id.as_deref(), 320);
-    let _ = key_driver.release(&key0);
-    key_driver.release_all_pressed();
+    let capture_outcome = tauri::async_runtime::spawn_blocking(move || {
+        let key_driver = SafeKeyGuard::new(BoxedKeyDriver(create_default_key_driver()));
+        if let Err(err) = key_driver.focus_target_window(&settings_for_task.target_process_name) {
+            return Err(("focus", format_platform_error(err)));
+        }
+        thread::sleep(Duration::from_millis(150));
 
-    if let Ok(mut st) = state.playback_state.lock() {
-        *st = PlaybackState::Idle;
-    }
+        if let Ok(mut st) = playback_state.lock() {
+            *st = PlaybackState::Calibrating;
+        }
 
-    let (pcm, sr) = capture_res.map_err(|e| e.to_string())?;
-    let det = detect_pitch_yin(&pcm, sr).ok_or_else(|| {
-        "环境音干扰较大或未捕获到有效声音，请重按 1 号键或手动选择调性".to_string()
-    })?;
-
-    if det.confidence < 0.70 {
-        return Err(
-            "环境音干扰较大，基频置信度不足，请重按 1 号键或手动选择当前场景 Key".to_string(),
+        let audio_source = create_default_audio_source();
+        let key0 = settings_for_task.keys_15[0].clone();
+        let capture_res = audio_source.capture_mono_pcm_with_action(
+            settings_for_task.sync.audio_device_id.as_deref(),
+            750,
+            80,
+            &mut || key_driver.press(&key0),
         );
-    }
+        let _ = key_driver.release(&key0);
+        key_driver.release_all_pressed();
+
+        if let Ok(mut st) = playback_state.lock() {
+            *st = PlaybackState::Idle;
+        }
+
+        capture_res.map_err(|e| ("capture", format_platform_error(e)))
+    })
+    .await
+    .map_err(|e| format!("校 Key 任务执行异常: {}", e))?;
+
+    let (pcm, sr) = match capture_outcome {
+        Ok(res) => res,
+        Err(("focus", msg)) => {
+            state.logger.warn(&format!(
+                "calibrate_scene_key: failed to focus target window '{}': {}",
+                settings.target_process_name, msg
+            ));
+            emit_overlay_banner(&app, msg.clone(), "danger");
+            return Err(msg);
+        }
+        Err((_, msg)) => {
+            let err_msg = format!("系统音频回环采集失败：{}", msg);
+            state
+                .logger
+                .warn(&format!("calibrate_scene_key: {}", err_msg));
+            emit_overlay_banner(&app, err_msg.clone(), "danger");
+            return Err(err_msg);
+        }
+    };
+
+    let det = match detect_pitch_yin_robust(&pcm, sr) {
+        Ok(pitch) => pitch,
+        Err(CalibrationError::SilentAudio { peak, rms }) => {
+            let msg = format!(
+                "未检测到游戏音频（峰值 {:.4}），请确认系统输出设备选择正确且《光·遇》未静音",
+                peak
+            );
+            state.logger.warn(&format!(
+                "calibrate_scene_key: silent audio (peak={:.5}, rms={:.5}, sr={})",
+                peak, rms, sr
+            ));
+            emit_overlay_banner(&app, msg.clone(), "danger");
+            return Err(msg);
+        }
+        Err(CalibrationError::TooNoisyOrUnstable {
+            peak,
+            rms,
+            best_confidence,
+        }) => {
+            let msg = format!(
+                "环境噪音偏大或琴声不够稳定（置信度 {:.0}%），建议前往安静区域再试",
+                best_confidence * 100.0
+            );
+            state.logger.warn(&format!(
+                "calibrate_scene_key: noisy/unstable pitch (peak={:.4}, rms={:.4}, best_conf={:.3}, sr={})",
+                peak, rms, best_confidence, sr
+            ));
+            emit_overlay_banner(&app, msg.clone(), "danger");
+            return Err(msg);
+        }
+    };
 
     let updated_settings = if let Ok(mut s) = state.settings.lock() {
         s.sync.detected_scene_key = det.key_index;
@@ -1155,12 +1524,28 @@ fn calibrate_scene_key(
     };
 
     if let Some(s) = updated_settings {
+        let path = state.data_dir.join("settings.json");
+        if let Ok(json) = serde_json::to_string_pretty(&s) {
+            let _ = fs::write(path, json);
+        }
         let _ = app.emit("skyduet://settings-updated", &s);
     }
 
+    emit_overlay_banner(
+        &app,
+        format!(
+            "校 Key 成功：{} 大调（八度 {} · {:.1}Hz · 置信度 {:.0}%）",
+            det.key_name,
+            det.octave,
+            det.f0_hz,
+            det.confidence * 100.0
+        ),
+        "success",
+    );
+
     state.logger.info(&format!(
-        "Scene key calibrated: {} (octave {}, f0={:.2}Hz, conf={:.3})",
-        det.key_name, det.octave, det.f0_hz, det.confidence
+        "Scene key calibrated: {} (octave {}, f0={:.2}Hz, conf={:.3}, sr={})",
+        det.key_name, det.octave, det.f0_hz, det.confidence, sr
     ));
 
     Ok(CalibrationResponse {
@@ -1173,7 +1558,8 @@ fn calibrate_scene_key(
 }
 
 #[tauri::command]
-fn run_auto_sampler_cmd(
+async fn run_auto_sampler_cmd(
+    app: AppHandle,
     instrument_id: String,
     key_count: u8,
     state: State<'_, SharedAppState>,
@@ -1184,25 +1570,64 @@ fn run_auto_sampler_cmd(
     } else {
         settings.keys_15.to_vec()
     };
+    let samples_dir = state.samples_dir();
+    let app_for_task = app.clone();
+    let inst_id_for_task = instrument_id.clone();
+    let target_process = settings.target_process_name.clone();
+    let audio_device_id = settings.sync.audio_device_id.clone();
 
-    let driver = SafeKeyGuard::new(BoxedKeyDriver(create_default_key_driver()));
-    let audio = create_default_audio_source();
-    let fast_mode = !cfg!(target_os = "windows");
+    let sampler_outcome = tauri::async_runtime::spawn_blocking(move || {
+        let driver = SafeKeyGuard::new(BoxedKeyDriver(create_default_key_driver()));
+        if let Err(err) = driver.focus_target_window(&target_process) {
+            return Err(("focus", format_platform_error(err)));
+        }
+        thread::sleep(Duration::from_millis(150));
 
-    let res = run_auto_sampler(
-        &instrument_id,
-        &key_labels,
-        &driver,
-        &*audio,
-        settings.sync.audio_device_id.as_deref(),
-        &state.samples_dir(),
-        fast_mode,
-    )
-    .map_err(|e| e.to_string())?;
+        let audio = create_default_audio_source();
+        let fast_mode = !cfg!(target_os = "windows");
 
-    // Auto-update verified octave & sustain on registry
+        run_auto_sampler_with_progress(
+            &inst_id_for_task,
+            &key_labels,
+            &driver,
+            &*audio,
+            audio_device_id.as_deref(),
+            &samples_dir,
+            fast_mode,
+            |ev| {
+                let _ = app_for_task.emit("skyduet://sampler-progress", &ev);
+            },
+        )
+        .map_err(|e| ("sample", format_platform_error(e)))
+    })
+    .await
+    .map_err(|e| format!("自动采音任务执行异常: {}", e))?;
+
+    let res = match sampler_outcome {
+        Ok(r) => r,
+        Err(("focus", msg)) => {
+            state.logger.warn(&format!(
+                "run_auto_sampler_cmd: failed to focus target window '{}': {}",
+                settings.target_process_name, msg
+            ));
+            emit_overlay_banner(&app, msg.clone(), "danger");
+            return Err(msg);
+        }
+        Err((_, msg)) => {
+            state.logger.warn(&format!(
+                "run_auto_sampler_cmd failed for '{}': {}",
+                instrument_id, msg
+            ));
+            emit_overlay_banner(&app, format!("自动采音失败：{}", msg), "danger");
+            return Err(msg);
+        }
+    };
+
+    // Auto-update verified octave & sustain on registry and persist sustain override
+    let mut resolved_id = instrument_id.clone();
     if let Ok(mut reg) = state.registry.lock() {
         if let Some(mut inst) = reg.get(&instrument_id).cloned() {
+            resolved_id = inst.id.clone();
             if let Some(oct) = res.detected_octave {
                 if (1..=5).contains(&oct) && inst.key_count == 15 {
                     inst.base_octave = oct as u8;
@@ -1210,15 +1635,39 @@ fn run_auto_sampler_cmd(
                     inst.max_midi_c = inst.min_midi_c + 24;
                 }
             }
-            inst.supports_sustain = res.detected_supports_sustain;
+            apply_sustain_to_profile(&mut inst, res.detected_supports_sustain);
             inst.verified_on_steam = cfg!(target_os = "windows");
             reg.register_custom(inst);
         }
     }
+    if let Err(err) = save_instrument_sustain_override(
+        &state.data_dir,
+        &resolved_id,
+        res.detected_supports_sustain,
+    ) {
+        state.logger.warn(&format!(
+            "Failed to persist instrument sustain override for '{}': {}",
+            resolved_id, err
+        ));
+    }
+
+    let sustain_desc = if res.detected_supports_sustain {
+        "支持延音"
+    } else {
+        "单音衰减"
+    };
+    emit_overlay_banner(
+        &app,
+        format!(
+            "采音完成：{} 键 · {}Hz（{}）",
+            res.key_count, res.sample_rate, sustain_desc
+        ),
+        "success",
+    );
 
     state.logger.info(&format!(
-        "Auto-sampler completed for {} ({} keys, {} bytes)",
-        instrument_id, res.key_count, res.total_bytes
+        "Auto-sampler completed for {} ({} keys, {}Hz, sustain={}, {} bytes)",
+        resolved_id, res.key_count, res.sample_rate, res.detected_supports_sustain, res.total_bytes
     ));
 
     Ok(res)
@@ -1226,6 +1675,7 @@ fn run_auto_sampler_cmd(
 
 #[tauri::command]
 fn start_playback_cmd(
+    app: AppHandle,
     report: TrackMappingReport,
     speed: f64,
     armed_audio_sync: bool,
@@ -1233,13 +1683,26 @@ fn start_playback_cmd(
     anchor_time_ms: Option<u64>,
     state: State<'_, SharedAppState>,
 ) -> Result<(), String> {
+    let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
+
+    // Issue #16: switch focus to Sky.exe before sending any playback keystrokes
+    let focus_driver = SafeKeyGuard::new(BoxedKeyDriver(create_default_key_driver()));
+    if let Err(err) = focus_game_window_before_input(
+        &focus_driver,
+        &settings.target_process_name,
+        &state.logger,
+        "start_playback_cmd",
+    ) {
+        emit_overlay_banner(&app, err.clone(), "danger");
+        return Err(err);
+    }
+
     // Stop any previous run first
     state.stop_flag.store(true, Ordering::SeqCst);
     thread::sleep(Duration::from_millis(25));
     state.stop_flag.store(false, Ordering::SeqCst);
     state.pause_flag.store(false, Ordering::SeqCst);
 
-    let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
     let reg = state.registry.lock().map_err(|e| e.to_string())?;
     let inst_name = reg
         .get(&report.instrument_id)
@@ -1417,6 +1880,55 @@ fn set_overlay_click_through(app: AppHandle, ignore: bool) -> Result<(), String>
             .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[tauri::command]
+fn set_overlay_window_size(app: AppHandle, width: f64, height: f64) -> Result<(), String> {
+    let clamped_w = if width.is_finite() {
+        width.clamp(240.0, 960.0)
+    } else {
+        408.0
+    };
+    let clamped_h = if height.is_finite() {
+        height.clamp(48.0, 780.0)
+    } else {
+        68.0
+    };
+    if let Some(win) = app.get_webview_window("overlay") {
+        win.set_size(tauri::LogicalSize::new(clamped_w, clamped_h))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn recover_overlay_window(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("overlay") {
+        let _ = win.set_ignore_cursor_events(false);
+        let _ = win.show();
+        let _ = win.unminimize();
+    }
+    let _ = app.emit("skyduet://hotkey", "toggle_overlay");
+    emit_overlay_banner(&app, "悬浮窗已恢复并解除点击穿透", "success");
+    if let Some(state) = app.try_state::<SharedAppState>() {
+        state
+            .logger
+            .info("Recovered overlay window (click-through disabled and shown)");
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_hotkey_statuses(
+    state: State<'_, SharedAppState>,
+) -> Result<Vec<HotkeyRegistrationStatus>, String> {
+    let statuses = state.hotkey_statuses.lock().map_err(|e| e.to_string())?;
+    Ok(statuses.clone())
+}
+
+#[tauri::command]
+fn is_running_as_admin() -> bool {
+    is_process_elevated()
 }
 
 #[tauri::command]
@@ -1694,8 +2206,13 @@ fn now_epoch_millis() -> u128 {
 #[tauri::command]
 fn get_ai_transcriber_status(
     state: State<'_, SharedAppState>,
+    force_refresh: Option<bool>,
 ) -> Result<AiTranscriberStatus, String> {
-    let mut status = probe_status_with_shared(&state.data_dir, state.ai_shared_dir.as_deref());
+    let mut status = probe_status_cached(
+        &state.data_dir,
+        state.ai_shared_dir.as_deref(),
+        force_refresh.unwrap_or(false),
+    );
     let installing = state.ai_installing.load(Ordering::SeqCst);
     let busy = state.ai_busy.load(Ordering::SeqCst);
     status.installing = installing;
@@ -2124,6 +2641,12 @@ impl skyduet_platform::driver::KeyOutputDriver for BoxedKeyDriver {
     fn is_target_focused(&self, process_name: &str) -> bool {
         self.0.is_target_focused(process_name)
     }
+    fn focus_target_window(
+        &self,
+        process_name: &str,
+    ) -> Result<(), skyduet_platform::driver::PlatformError> {
+        self.0.focus_target_window(process_name)
+    }
 }
 
 fn build_demo_midi_bytes() -> Vec<u8> {
@@ -2280,6 +2803,32 @@ fn default_global_shortcuts() -> [(&'static str, Shortcut, &'static str); 7] {
     ]
 }
 
+fn dispatch_hotkey_action(app: &AppHandle, action: &str) {
+    match action {
+        "emergency_stop" => {
+            // Highest priority: stop directly in Rust backend before emitting event
+            if let Some(state) = app.try_state::<SharedAppState>() {
+                state.trigger_emergency_stop("Global hotkey F10 triggered emergency stop");
+            }
+            let _ = app.emit("skyduet://hotkey", "emergency_stop");
+        }
+        "toggle_overlay" => {
+            // Issue #14: never hide() here (which traps click-through overlay); always ensure visible
+            // and let frontend toggle expanded/compact + unlock click-through cleanly.
+            if let Some(win) = app.get_webview_window("overlay") {
+                if !win.is_visible().unwrap_or(false) {
+                    let _ = win.show();
+                    let _ = win.set_ignore_cursor_events(false);
+                }
+            }
+            let _ = app.emit("skyduet://hotkey", "toggle_overlay");
+        }
+        other => {
+            let _ = app.emit("skyduet://hotkey", other);
+        }
+    }
+}
+
 fn handle_global_shortcut(app: &AppHandle, shortcut: &Shortcut, event_state: ShortcutState) {
     if event_state != ShortcutState::Pressed {
         return;
@@ -2289,28 +2838,25 @@ fn handle_global_shortcut(app: &AppHandle, shortcut: &Shortcut, event_state: Sho
         return;
     };
 
-    match *action {
-        "emergency_stop" => {
-            // Highest priority: stop directly in Rust backend before emitting event
-            if let Some(state) = app.try_state::<SharedAppState>() {
-                state.trigger_emergency_stop("Global hotkey F10 triggered emergency stop");
-            }
-            let _ = app.emit("skyduet://hotkey", "emergency_stop");
-        }
-        "toggle_overlay" => {
-            if let Some(win) = app.get_webview_window("overlay") {
-                if win.is_visible().unwrap_or(false) {
-                    let _ = win.hide();
-                } else {
-                    let _ = win.show();
-                }
-            }
-            let _ = app.emit("skyduet://hotkey", "toggle_overlay");
-        }
-        other => {
-            let _ = app.emit("skyduet://hotkey", other);
-        }
+    let expected_mods = parse_hotkey_spec(action)
+        .map(|(mods, _)| mods)
+        .unwrap_or_else(HotkeyModifiers::none);
+    let allowed = if let Some(state) = app.try_state::<SharedAppState>() {
+        state
+            .hotkey_guard
+            .lock()
+            .map(|mut guard| {
+                guard.try_trigger_primary(action, expected_mods, expected_mods, Instant::now())
+            })
+            .unwrap_or(true)
+    } else {
+        true
+    };
+    if !allowed {
+        return;
     }
+
+    dispatch_hotkey_action(app, action);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2331,24 +2877,67 @@ pub fn run() {
             let state = SharedAppState::with_ai_shared_dir(data_dir, default_shared_ai_root());
 
             let mut registered_count = 0usize;
-            for (label, shortcut, _) in default_global_shortcuts() {
-                match app.global_shortcut().register(shortcut) {
+            let mut statuses = Vec::with_capacity(default_global_shortcuts().len());
+            for (label, shortcut, action) in default_global_shortcuts() {
+                let native_registered = match app.global_shortcut().register(shortcut) {
                     Ok(()) => {
                         registered_count += 1;
+                        true
                     }
                     Err(err) => {
                         state.logger.warn(&format!(
                             "Global shortcut '{}' registration failed (non-fatal): {}",
                             label, err
                         ));
+                        false
                     }
-                }
+                };
+                statuses.push(HotkeyRegistrationStatus {
+                    action: action.to_string(),
+                    shortcut: label.to_string(),
+                    native_registered,
+                    fallback_active: cfg!(target_os = "windows"),
+                });
+            }
+            if let Ok(mut guard) = state.hotkey_statuses.lock() {
+                *guard = statuses;
             }
             state.logger.info(&format!(
-                "Registered {}/{} default global shortcuts",
+                "Registered {}/{} default global shortcuts (fallback_polling={})",
                 registered_count,
-                default_global_shortcuts().len()
+                default_global_shortcuts().len(),
+                cfg!(target_os = "windows")
             ));
+
+            #[cfg(target_os = "windows")]
+            {
+                let app_handle = app.handle().clone();
+                let guard_arc = Arc::clone(&state.hotkey_guard);
+                let actions: Vec<&'static str> = default_global_shortcuts()
+                    .iter()
+                    .map(|(_, _, action)| *action)
+                    .collect();
+                thread::spawn(move || loop {
+                    thread::sleep(Duration::from_millis(25));
+                    let now = Instant::now();
+                    let mut triggered: Vec<&'static str> = Vec::new();
+                    if let Ok(mut guard) = guard_arc.lock() {
+                        for &action in &actions {
+                            let Some((key_down, expected_mods, actual_mods)) =
+                                skyduet_platform::hotkeys::poll_hotkey_raw_windows(action)
+                            else {
+                                continue;
+                            };
+                            if guard.poll_edge(action, key_down, expected_mods, actual_mods, now) {
+                                triggered.push(action);
+                            }
+                        }
+                    }
+                    for action in triggered {
+                        dispatch_hotkey_action(&app_handle, action);
+                    }
+                });
+            }
 
             app.manage(state);
             Ok(())
@@ -2356,6 +2945,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_instruments,
             register_custom_instrument,
+            update_instrument_sustain,
+            load_instrument_sample_pack,
             list_custom_instrument_icons,
             save_custom_instrument_icon,
             delete_custom_instrument_icon,
@@ -2378,6 +2969,10 @@ pub fn run() {
             get_playback_snapshot,
             set_overlay_visibility,
             set_overlay_click_through,
+            set_overlay_window_size,
+            recover_overlay_window,
+            get_hotkey_statuses,
+            is_running_as_admin,
             get_platform_info,
             get_app_version,
             check_for_updates,
@@ -2659,5 +3254,108 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_instrument_sustain_override_persistence_and_archetype_sync() {
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_sustain_override_test_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let state = SharedAppState::new(dir.clone());
+        {
+            let reg = state.registry.lock().unwrap();
+            let ocarina = reg.get("ocarina").expect("ocarina must exist");
+            assert!(!ocarina.supports_sustain);
+            assert_eq!(
+                ocarina.archetype,
+                InstrumentArchetype::Melody15KeyNonsustain
+            );
+        }
+
+        save_instrument_sustain_override(&dir, "ocarina", true).unwrap();
+        save_instrument_sustain_override(&dir, "drum_fortune", true).unwrap();
+
+        let reloaded = SharedAppState::new(dir.clone());
+        let reg = reloaded.registry.lock().unwrap();
+        let ocarina = reg.get("ocarina").expect("ocarina must exist");
+        assert!(ocarina.supports_sustain);
+        assert_eq!(ocarina.archetype, InstrumentArchetype::Melody15KeySustain);
+
+        let drum = reg.get("drum_fortune").expect("drum_fortune must exist");
+        assert!(drum.supports_sustain);
+        assert_eq!(drum.archetype, InstrumentArchetype::Unpitched8KeyPercussion);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_instrument_sample_pack_reads_native_sr_and_blocks_traversal() {
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_sample_pack_test_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let inst_dir = dir.join("ocarina");
+        fs::create_dir_all(&inst_dir).unwrap();
+
+        // Build minimal valid 48kHz 16-bit mono WAV
+        let mut wav = Vec::new();
+        let sr = 48_000u32;
+        let data_bytes = 4u32;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36u32 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.extend_from_slice(&[0u8, 0, 10, 0]);
+
+        fs::write(inst_dir.join("key_00.wav"), &wav).unwrap();
+        fs::write(inst_dir.join("key_14.wav"), &wav).unwrap();
+
+        let pack = load_instrument_sample_pack_from_dir(&dir, "ocarina")
+            .unwrap()
+            .expect("pack must be loaded");
+        assert_eq!(pack.instrument_id, "ocarina");
+        assert_eq!(pack.sample_rate, 48_000);
+        assert_eq!(pack.key_wavs_base64.len(), 2);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(pack.key_wavs_base64.get(&0).unwrap())
+            .unwrap();
+        assert_eq!(decoded, wav);
+
+        assert!(load_instrument_sample_pack_from_dir(&dir, "unsampled_inst")
+            .unwrap()
+            .is_none());
+        assert!(load_instrument_sample_pack_from_dir(&dir, "../evil").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_hotkey_registration_status_defaults_and_camel_case_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_hotkey_status_test_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+        let statuses = state.hotkey_statuses.lock().unwrap().clone();
+        assert_eq!(statuses.len(), 7);
+        let json = serde_json::to_string(&statuses[0]).unwrap();
+        assert!(json.contains("\"nativeRegistered\""));
+        assert!(json.contains("\"fallbackActive\""));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

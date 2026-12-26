@@ -8,6 +8,8 @@ import {
   ChevronDown,
   ChevronUp,
   CircleDashed,
+  ClipboardCopy,
+  Code2,
   Download,
   ExternalLink,
   FolderOpen,
@@ -15,10 +17,13 @@ import {
   KeyRound,
   Keyboard,
   Loader2,
+  MessageSquarePlus,
   Mic,
   Package,
   Play,
   RefreshCw,
+  Shield,
+  ShieldAlert,
   ShieldCheck,
   Sliders,
   SunMoon,
@@ -37,6 +42,8 @@ import {
   type AudioDeviceInfo,
   type CalibrationResponse,
   type GithubTokenStatus,
+  type HotkeyRegistrationStatus,
+  type KeyTestDoneEvent,
   type LocaleMode,
   type ThemeMode,
   type UpdateCheckResult,
@@ -45,7 +52,10 @@ import {
 } from "../types";
 import {
   getDataDirPath,
+  getHotkeyStatuses,
+  isRunningAsAdmin,
   isTauriRuntime,
+  onKeyTestDone,
   openDataDir,
   readRecentLogs,
   testKeySequence,
@@ -74,6 +84,7 @@ interface SettingsPageProps {
   githubTokenStatus: GithubTokenStatus;
   onSaveGithubToken: (token: string) => Promise<boolean>;
   onOpenFeedback: () => void;
+  onCopyDiagnosticSummary: () => Promise<void>;
   appVersion: string;
   updateInfo: UpdateCheckResult | null;
   updateChecking: boolean;
@@ -124,69 +135,25 @@ function formatReleaseDate(iso: string, lang: string): string {
   }
 }
 
-const PRESETS_15: Record<string, { labelKey: TranslationKey; keys: string[] }> =
-  {
-    standard_right_hand: {
-      labelKey: "settings.keybinds.presetStandard",
-      keys: [
-        "Y",
-        "U",
-        "I",
-        "O",
-        "P",
-        "H",
-        "J",
-        "K",
-        "L",
-        ";",
-        "N",
-        "M",
-        ",",
-        ".",
-        "/",
-      ],
-    },
-    compact_left_hand: {
-      labelKey: "settings.keybinds.presetLeft",
-      keys: [
-        "Q",
-        "W",
-        "E",
-        "R",
-        "T",
-        "A",
-        "S",
-        "D",
-        "F",
-        "G",
-        "Z",
-        "X",
-        "C",
-        "V",
-        "B",
-      ],
-    },
-    number_row_hybrid: {
-      labelKey: "settings.keybinds.presetNumber",
-      keys: [
-        "1",
-        "2",
-        "3",
-        "4",
-        "5",
-        "Q",
-        "W",
-        "E",
-        "R",
-        "T",
-        "A",
-        "S",
-        "D",
-        "F",
-        "G",
-      ],
-    },
-  };
+const STEAM_DEFAULT_KEYS_15 = [
+  "Y",
+  "U",
+  "I",
+  "O",
+  "P",
+  "H",
+  "J",
+  "K",
+  "L",
+  ";",
+  "N",
+  "M",
+  ",",
+  ".",
+  "/",
+];
+
+const STEAM_DEFAULT_KEYS_8 = ["Y", "U", "I", "O", "P", "H", "J", "K"];
 
 export const SettingsPage: React.FC<SettingsPageProps> = ({
   settings,
@@ -209,6 +176,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   githubTokenStatus,
   onSaveGithubToken,
   onOpenFeedback,
+  onCopyDiagnosticSummary,
   appVersion,
   updateInfo,
   updateChecking,
@@ -239,15 +207,26 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   // Key sequence self-test state
   const [testingGrid, setTestingGrid] = useState<"15" | "8" | null>(null);
   const [keyTestMsg, setKeyTestMsg] = useState<string | null>(null);
+  const [keyTestDone, setKeyTestDone] = useState<KeyTestDoneEvent | null>(null);
+
+  // Hotkey statuses & admin check state
+  const [hotkeyStatuses, setHotkeyStatuses] = useState<
+    HotkeyRegistrationStatus[]
+  >([]);
+  const [runningAsAdmin, setRunningAsAdmin] = useState<boolean | null>(null);
+  const [refreshingHotkeys, setRefreshingHotkeys] = useState(false);
 
   // Diagnostics logs & data dir state
   const [dataDirPath, setDataDirPath] = useState<string>("");
   const [logs, setLogs] = useState<string[]>([]);
   const [logsExpanded, setLogsExpanded] = useState(false);
   const [loadingLogs, setLoadingLogs] = useState(false);
+  const [copyingDiag, setCopyingDiag] = useState(false);
   const [diagMsg, setDiagMsg] = useState<string | null>(null);
   const [githubTokenInput, setGithubTokenInput] = useState("");
   const [savingGithubToken, setSavingGithubToken] = useState(false);
+
+  const developerMode = Boolean(settings.developerMode);
 
   const aiInstalling = Boolean(
     aiStatus?.installing ||
@@ -282,11 +261,46 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     { label: "NVIDIA GPU", ok: Boolean(aiStatus?.gpuAvailable) },
   ];
 
+  const refreshHotkeyDiagnostics = async () => {
+    setRefreshingHotkeys(true);
+    try {
+      const [statuses, isAdmin] = await Promise.all([
+        getHotkeyStatuses().catch(() => []),
+        isRunningAsAdmin().catch(() => false),
+      ]);
+      setHotkeyStatuses(statuses);
+      setRunningAsAdmin(isAdmin);
+    } finally {
+      setRefreshingHotkeys(false);
+    }
+  };
+
   useEffect(() => {
+    void refreshHotkeyDiagnostics();
     if (!isTauriRuntime()) return;
     void getDataDirPath()
       .then(setDataDirPath)
       .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    void onKeyTestDone((ev) => {
+      if (cancelled) return;
+      setKeyTestDone(ev);
+      setTestingGrid(null);
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
   }, []);
 
   useEffect(() => {
@@ -328,10 +342,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     patchSettings((d) => {
       if (rebinding.grid === "15") {
         d.keys15[rebinding.idx] = key;
-        d.keybindPresetName = "custom";
       } else {
         d.keys8[rebinding.idx] = key;
       }
+      d.keybindPresetName = "custom";
     });
     setRebinding(null);
   };
@@ -343,6 +357,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
     setTestingGrid(grid);
     setKeyTestMsg(null);
+    setKeyTestDone(null);
     try {
       const msg = await testKeySequence(grid, 3);
       setKeyTestMsg(t("settings.keybinds.testStarted", { msg }));
@@ -889,27 +904,40 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             <Keyboard className="w-4 h-4 text-[var(--accent-primary)]" />
             {t("settings.keybinds.title")}
           </div>
-          <select
-            value={settings.keybindPresetName}
-            onChange={(e) => {
-              const preset = PRESETS_15[e.target.value];
-              if (!preset) return;
-              patchSettings((d) => {
-                d.keybindPresetName = e.target.value;
-                d.keys15 = [...preset.keys];
-              });
-            }}
-            className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs"
-          >
-            {Object.entries(PRESETS_15).map(([id, p]) => (
-              <option key={id} value={id}>
-                {t(p.labelKey)}
-              </option>
-            ))}
-            <option value="custom">
+          <div className="inline-flex rounded border border-[var(--border-subtle)] p-0.5 bg-[var(--bg-surface)] text-xs">
+            <button
+              type="button"
+              onClick={() =>
+                patchSettings((d) => {
+                  d.keybindPresetName = "standard_right_hand";
+                  d.keys15 = [...STEAM_DEFAULT_KEYS_15];
+                  d.keys8 = [...STEAM_DEFAULT_KEYS_8];
+                })
+              }
+              className={`px-2.5 py-1 rounded cursor-pointer transition ${
+                settings.keybindPresetName !== "custom"
+                  ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] font-medium"
+                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {t("settings.keybinds.presetStandard")}
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                patchSettings((d) => {
+                  d.keybindPresetName = "custom";
+                })
+              }
+              className={`px-2.5 py-1 rounded cursor-pointer transition ${
+                settings.keybindPresetName === "custom"
+                  ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] font-medium"
+                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              }`}
+            >
               {t("settings.keybinds.presetCustom")}
-            </option>
-          </select>
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -999,9 +1027,53 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             </div>
           </div>
 
-          {keyTestMsg && (
+          {keyTestMsg && !keyTestDone && (
             <div className="rounded bg-[var(--bg-surface)] border border-[var(--accent-primary)]/30 px-3 py-2 text-xs text-[var(--text-primary)]">
               {keyTestMsg}
+            </div>
+          )}
+
+          {keyTestDone && (
+            <div
+              data-testid="key-test-done-banner"
+              className={`rounded-md border px-3 py-2.5 text-xs space-y-1 ${
+                keyTestDone.completed
+                  ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                  : "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 font-medium">
+                <span className="inline-flex items-center gap-1.5">
+                  {keyTestDone.completed ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>
+                    {keyTestDone.completed
+                      ? t("settings.keybinds.testDoneTitle", {
+                          count: keyTestDone.keyCount,
+                        })
+                      : t("settings.keybinds.testStoppedTitle")}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setKeyTestDone(null)}
+                  className="p-0.5 rounded hover:bg-black/10 cursor-pointer"
+                  title={t("common.close")}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              {keyTestDone.message && (
+                <div className="text-[11px] opacity-90">
+                  {keyTestDone.message}
+                </div>
+              )}
+              <div className="text-[11px] opacity-90">
+                {t("settings.keybinds.testDoneHint")}
+              </div>
             </div>
           )}
         </div>
@@ -1137,46 +1209,129 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         )}
       </section>
 
-      {/* Section 5: Global Hotkeys Reference */}
-      <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 space-y-2">
-        <div className="text-sm font-medium">{t("settings.hotkeys.title")}</div>
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
+      {/* Section 5: Global Hotkeys Status & Admin Check */}
+      <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-medium">
+              {t("settings.hotkeys.title")}
+            </span>
+            {runningAsAdmin === true && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 px-2 py-0.5 text-[11px] font-medium">
+                <Shield className="w-3 h-3" />
+                {t("settings.hotkeys.adminActive")}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            disabled={refreshingHotkeys}
+            onClick={() => void refreshHotkeyDiagnostics()}
+            className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw
+              className={`w-3 h-3 ${refreshingHotkeys ? "animate-spin" : ""}`}
+            />
+            {t("settings.hotkeys.refreshBtn")}
+          </button>
+        </div>
+
+        {runningAsAdmin === false && (
+          <div className="rounded-md border border-amber-500/30 bg-amber-500/8 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300 flex items-start gap-2">
+            <ShieldAlert className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <span>{t("settings.hotkeys.adminHint")}</span>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs">
           {[
             {
+              action: "calibrate_key",
               label: t("settings.hotkeys.calibrateKey"),
               key: settings.hotkeys.calibrateKey,
             },
             {
+              action: "toggle_overlay",
               label: t("settings.hotkeys.toggleOverlay"),
               key: settings.hotkeys.toggleOverlay,
             },
             {
+              action: "play_or_arm",
               label: t("settings.hotkeys.playOrArm"),
               key: settings.hotkeys.playOrArm,
             },
             {
+              action: "emergency_stop",
               label: t("settings.hotkeys.emergencyStop"),
               key: settings.hotkeys.emergencyStop,
             },
             {
-              label: t("settings.hotkeys.switchTrack"),
-              key: `${settings.hotkeys.prevTrack} / ${settings.hotkeys.nextTrack}`,
+              action: "prev_track",
+              label: t("settings.hotkeys.prevTrack"),
+              key: settings.hotkeys.prevTrack,
             },
             {
+              action: "next_track",
+              label: t("settings.hotkeys.nextTrack"),
+              key: settings.hotkeys.nextTrack,
+            },
+            {
+              action: "toggle_guide",
               label: t("settings.hotkeys.toggleGuide"),
               key: settings.hotkeys.toggleGuide,
             },
-          ].map((h) => (
-            <div
-              key={h.label}
-              className="flex items-center justify-between rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5"
-            >
-              <span className="text-[var(--text-muted)]">{h.label}</span>
-              <kbd className="font-mono-num font-semibold text-[11px] px-1.5 py-0.5 rounded bg-[var(--bg-muted)]">
-                {h.key}
-              </kbd>
-            </div>
-          ))}
+          ].map((h) => {
+            const st = hotkeyStatuses.find((s) => s.action === h.action);
+            const isNative = st?.nativeRegistered ?? true;
+            const isFallback = !isNative && Boolean(st?.fallbackActive);
+            const isConflict = st !== undefined && !isNative && !isFallback;
+
+            const badgeClass = isConflict
+              ? "bg-red-500/12 text-red-600 dark:text-red-400 border-red-500/30"
+              : isFallback
+                ? "bg-blue-500/12 text-blue-600 dark:text-blue-400 border-blue-500/30"
+                : "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 border-emerald-500/30";
+            const badgeText = isConflict
+              ? t("settings.hotkeys.statusConflict")
+              : isFallback
+                ? t("settings.hotkeys.statusFallback")
+                : t("settings.hotkeys.statusNative");
+            const channelText = isNative
+              ? t("settings.hotkeys.channelNative")
+              : isFallback
+                ? t("settings.hotkeys.channelFallback")
+                : t("settings.hotkeys.channelNone");
+
+            return (
+              <div
+                key={h.action}
+                className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 space-y-1"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[var(--text-muted)] truncate">
+                    {h.label}
+                  </span>
+                  <kbd className="font-mono-num font-semibold text-[11px] px-1.5 py-0.5 rounded bg-[var(--bg-muted)] shrink-0">
+                    {st?.shortcut || h.key}
+                  </kbd>
+                </div>
+                <div className="flex items-center justify-between gap-2 text-[10px]">
+                  <span
+                    className={`inline-flex items-center px-1.5 py-0.5 rounded-full border font-medium ${badgeClass}`}
+                  >
+                    {badgeText}
+                  </span>
+                  {developerMode && (
+                    <span className="text-[var(--text-muted)] font-mono-num truncate">
+                      {t("settings.hotkeys.channelDetail", {
+                        channel: channelText,
+                      })}
+                    </span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
         </div>
       </section>
 
@@ -1511,213 +1666,305 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         </div>
       </section>
 
-      {/* Section 7: Diagnostics Logs & Data Directory */}
-      <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-sm font-medium">
-            <Terminal className="w-4 h-4 text-[var(--accent-primary)]" />
-            {t("settings.diag.title")}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <button
-              onClick={() => void handleOpenDataDir()}
-              className="inline-flex items-center gap-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer"
-            >
-              <FolderOpen className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
-              {t("settings.diag.openDirBtn")}
-            </button>
-            <button
-              disabled={loadingLogs}
-              onClick={() => void handleRefreshLogs()}
-              className="inline-flex items-center gap-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 ${loadingLogs ? "animate-spin" : ""}`}
-              />
-              {t("settings.diag.refreshLogsBtn")}
-            </button>
-            <button
-              onClick={() => {
-                const next = !logsExpanded;
-                setLogsExpanded(next);
-                if (next && logs.length === 0 && isTauriRuntime()) {
-                  void handleRefreshLogs();
-                }
-              }}
-              className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2.5 py-1.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
-            >
-              {logsExpanded ? (
-                <>
-                  {t("settings.diag.collapseLogs")}
-                  <ChevronUp className="w-3.5 h-3.5" />
-                </>
-              ) : (
-                <>
-                  {t("settings.diag.expandLogs")}
-                  <ChevronDown className="w-3.5 h-3.5" />
-                </>
-              )}
-            </button>
-          </div>
-        </div>
-
-        <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs flex items-center justify-between gap-2">
-          <span className="text-[var(--text-muted)] shrink-0">
-            {t("settings.diag.dirLabel")}
-          </span>
-          <span className="font-mono-num truncate text-[var(--text-primary)]">
-            {dataDirPath || t("settings.diag.dirDesktopOnly")}
-          </span>
-        </div>
-
-        {/* One-click Redacted GitHub Issue Entry */}
-        <div className="rounded-lg border border-[var(--accent-primary)]/30 bg-[var(--accent-primary)]/6 p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+      {/* Section 7: Lightweight Feedback & Developer Mode Toggle */}
+      <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 space-y-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-0.5 min-w-0 flex-1">
-            <div className="font-medium text-[var(--text-primary)] flex items-center gap-1.5">
-              <Bug className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
-              <span>{t("settings.diag.reportIssueBtn")}</span>
+            <div className="text-sm font-medium flex items-center gap-2 text-[var(--text-primary)]">
+              <MessageSquarePlus className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
+              <span>{t("settings.feedbackCard.title")}</span>
             </div>
             <p className="text-[11px] text-[var(--text-muted)]">
-              {t("settings.diag.reportIssueHint")}
+              {t("settings.feedbackCard.desc")}
             </p>
           </div>
           <button
             type="button"
             onClick={onOpenFeedback}
-            className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3.5 py-1.5 font-medium hover:opacity-90 transition cursor-pointer shrink-0"
+            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] transition cursor-pointer shrink-0"
           >
-            <Bug className="w-3.5 h-3.5" />
-            {t("settings.diag.reportIssueBtn")}
+            <Bug className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+            {t("settings.feedbackCard.btn")}
           </button>
         </div>
 
-        {/* Optional GitHub Fine-grained PAT Config Row */}
-        <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 space-y-2.5 text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
-              <KeyRound className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
-              <span>{t("settings.diag.tokenTitle")}</span>
+        <div className="pt-3 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5 min-w-0 flex-1">
+            <div className="font-medium text-[var(--text-primary)] flex items-center gap-1.5">
+              <Code2 className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
+              <span>{t("settings.devMode.title")}</span>
             </div>
-            {githubTokenStatus.configured ? (
-              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 px-2.5 py-0.5 text-[11px] font-mono-num font-medium">
-                <CheckCircle2 className="w-3 h-3" />
-                {t("settings.diag.tokenConfigured", {
-                  preview: githubTokenStatus.maskedPreview ?? "****",
-                })}
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-muted)] text-[var(--text-muted)] border border-[var(--border-subtle)] px-2.5 py-0.5 text-[11px]">
-                {t("settings.diag.tokenNotConfigured")}
-              </span>
-            )}
+            <p className="text-[11px] text-[var(--text-muted)]">
+              {t("settings.devMode.desc")}
+            </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              type="password"
-              autoComplete="off"
-              spellCheck={false}
-              disabled={savingGithubToken}
-              value={githubTokenInput}
-              onChange={(e) => setGithubTokenInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (
-                  e.key === "Enter" &&
-                  githubTokenInput.trim() &&
-                  !savingGithubToken
-                ) {
-                  e.preventDefault();
-                  void (async () => {
-                    setSavingGithubToken(true);
-                    try {
-                      const ok = await onSaveGithubToken(
-                        githubTokenInput.trim()
-                      );
-                      if (ok) setGithubTokenInput("");
-                    } finally {
-                      setSavingGithubToken(false);
-                    }
-                  })();
-                }
-              }}
-              placeholder={t("settings.diag.tokenPlaceholder")}
-              className="flex-1 min-w-[220px] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-3 py-1.5 text-xs font-mono-num outline-none focus:border-[var(--accent-primary)]"
+          <button
+            type="button"
+            role="switch"
+            aria-checked={developerMode}
+            data-testid="developer-mode-toggle"
+            onClick={() =>
+              patchSettings((d) => {
+                d.developerMode = !Boolean(d.developerMode);
+              })
+            }
+            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition cursor-pointer ${
+              developerMode
+                ? "bg-[var(--accent-primary)] border-[var(--accent-primary)]"
+                : "bg-[var(--bg-muted)] border-[var(--border-subtle)]"
+            }`}
+          >
+            <span
+              className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${
+                developerMode ? "translate-x-5" : "translate-x-1"
+              }`}
             />
-            <button
-              type="button"
-              disabled={savingGithubToken || !githubTokenInput.trim()}
-              onClick={async () => {
-                const trimmed = githubTokenInput.trim();
-                if (!trimmed) return;
-                setSavingGithubToken(true);
-                try {
-                  const ok = await onSaveGithubToken(trimmed);
-                  if (ok) setGithubTokenInput("");
-                } finally {
-                  setSavingGithubToken(false);
-                }
-              }}
-              className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3 py-1.5 font-medium hover:opacity-90 transition cursor-pointer disabled:opacity-50"
-            >
-              {savingGithubToken && (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              )}
-              {t("settings.diag.tokenSaveBtn")}
-            </button>
-            <button
-              type="button"
-              disabled={
-                savingGithubToken ||
-                (!githubTokenStatus.configured && !githubTokenInput)
-              }
-              onClick={async () => {
-                setSavingGithubToken(true);
-                try {
-                  const ok = await onSaveGithubToken("");
-                  if (ok) setGithubTokenInput("");
-                } finally {
-                  setSavingGithubToken(false);
-                }
-              }}
-              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1.5 font-medium text-[var(--text-muted)] hover:text-red-500 hover:border-red-500/40 transition cursor-pointer disabled:opacity-50"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              {t("settings.diag.tokenClearBtn")}
-            </button>
-          </div>
-
-          <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-            <ShieldCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-            <span>{t("settings.diag.tokenPrivacyNote")}</span>
-          </div>
+          </button>
         </div>
-
-        {diagMsg && (
-          <div className="rounded bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-xs text-amber-600 dark:text-amber-400">
-            {diagMsg}
-          </div>
-        )}
-
-        {logsExpanded && (
-          <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 max-h-64 overflow-y-auto font-mono-num text-[11px] leading-relaxed space-y-0.5">
-            {logs.length === 0 ? (
-              <div className="text-[var(--text-muted)]">
-                {t("settings.diag.emptyLogs")}
-              </div>
-            ) : (
-              logs.map((line, i) => (
-                <div
-                  key={i}
-                  className="whitespace-pre-wrap break-all text-[var(--text-primary)]/90"
-                >
-                  {line}
-                </div>
-              ))
-            )}
-          </div>
-        )}
       </section>
+
+      {/* Section 8: Developer & Diagnostics Toolbox (Developer Mode only) */}
+      {developerMode && (
+        <section
+          data-testid="developer-toolbox"
+          className="rounded-lg border border-[var(--accent-primary)]/35 bg-[var(--bg-card)] p-4 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-medium">
+              <Terminal className="w-4 h-4 text-[var(--accent-primary)]" />
+              {t("settings.devMode.toolboxTitle")}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <button
+                type="button"
+                disabled={copyingDiag}
+                onClick={async () => {
+                  setCopyingDiag(true);
+                  try {
+                    await onCopyDiagnosticSummary();
+                  } finally {
+                    setCopyingDiag(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3 py-1.5 font-medium hover:opacity-90 transition cursor-pointer disabled:opacity-50"
+              >
+                {copyingDiag ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <ClipboardCopy className="w-3.5 h-3.5" />
+                )}
+                {copyingDiag
+                  ? t("settings.devMode.copyingDiagBtn")
+                  : t("settings.devMode.copyDiagBtn")}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleOpenDataDir()}
+                className="inline-flex items-center gap-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer"
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                {t("settings.diag.openDirBtn")}
+              </button>
+              <button
+                type="button"
+                disabled={loadingLogs}
+                onClick={() => void handleRefreshLogs()}
+                className="inline-flex items-center gap-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${loadingLogs ? "animate-spin" : ""}`}
+                />
+                {t("settings.diag.refreshLogsBtn")}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !logsExpanded;
+                  setLogsExpanded(next);
+                  if (next && logs.length === 0 && isTauriRuntime()) {
+                    void handleRefreshLogs();
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2.5 py-1.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
+              >
+                {logsExpanded ? (
+                  <>
+                    {t("settings.diag.collapseLogs")}
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  </>
+                ) : (
+                  <>
+                    {t("settings.diag.expandLogs")}
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          <p className="text-[11px] text-[var(--text-muted)]">
+            {t("settings.devMode.copyDiagHint")}
+          </p>
+
+          <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs flex items-center justify-between gap-2">
+            <span className="text-[var(--text-muted)] shrink-0">
+              {t("settings.diag.dirLabel")}
+            </span>
+            <span className="font-mono-num truncate text-[var(--text-primary)]">
+              {dataDirPath || t("settings.diag.dirDesktopOnly")}
+            </span>
+          </div>
+
+          {/* Full GitHub Issue Direct Submit Entry */}
+          <div className="rounded-lg border border-[var(--accent-primary)]/30 bg-[var(--accent-primary)]/6 p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="space-y-0.5 min-w-0 flex-1">
+              <div className="font-medium text-[var(--text-primary)] flex items-center gap-1.5">
+                <Bug className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
+                <span>{t("settings.diag.reportIssueBtn")}</span>
+              </div>
+              <p className="text-[11px] text-[var(--text-muted)]">
+                {t("settings.diag.reportIssueHint")}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenFeedback}
+              className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3.5 py-1.5 font-medium hover:opacity-90 transition cursor-pointer shrink-0"
+            >
+              <Bug className="w-3.5 h-3.5" />
+              {t("settings.diag.reportIssueBtn")}
+            </button>
+          </div>
+
+          {/* Optional GitHub Fine-grained PAT Config Row */}
+          <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 space-y-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                <KeyRound className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                <span>{t("settings.diag.tokenTitle")}</span>
+              </div>
+              {githubTokenStatus.configured ? (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 px-2.5 py-0.5 text-[11px] font-mono-num font-medium">
+                  <CheckCircle2 className="w-3 h-3" />
+                  {t("settings.diag.tokenConfigured", {
+                    preview: githubTokenStatus.maskedPreview ?? "****",
+                  })}
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-muted)] text-[var(--text-muted)] border border-[var(--border-subtle)] px-2.5 py-0.5 text-[11px]">
+                  {t("settings.diag.tokenNotConfigured")}
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="password"
+                autoComplete="off"
+                spellCheck={false}
+                disabled={savingGithubToken}
+                value={githubTokenInput}
+                onChange={(e) => setGithubTokenInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (
+                    e.key === "Enter" &&
+                    githubTokenInput.trim() &&
+                    !savingGithubToken
+                  ) {
+                    e.preventDefault();
+                    void (async () => {
+                      setSavingGithubToken(true);
+                      try {
+                        const ok = await onSaveGithubToken(
+                          githubTokenInput.trim()
+                        );
+                        if (ok) setGithubTokenInput("");
+                      } finally {
+                        setSavingGithubToken(false);
+                      }
+                    })();
+                  }
+                }}
+                placeholder={t("settings.diag.tokenPlaceholder")}
+                className="flex-1 min-w-[220px] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-3 py-1.5 text-xs font-mono-num outline-none focus:border-[var(--accent-primary)]"
+              />
+              <button
+                type="button"
+                disabled={savingGithubToken || !githubTokenInput.trim()}
+                onClick={async () => {
+                  const trimmed = githubTokenInput.trim();
+                  if (!trimmed) return;
+                  setSavingGithubToken(true);
+                  try {
+                    const ok = await onSaveGithubToken(trimmed);
+                    if (ok) setGithubTokenInput("");
+                  } finally {
+                    setSavingGithubToken(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3 py-1.5 font-medium hover:opacity-90 transition cursor-pointer disabled:opacity-50"
+              >
+                {savingGithubToken && (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                )}
+                {t("settings.diag.tokenSaveBtn")}
+              </button>
+              <button
+                type="button"
+                disabled={
+                  savingGithubToken ||
+                  (!githubTokenStatus.configured && !githubTokenInput)
+                }
+                onClick={async () => {
+                  setSavingGithubToken(true);
+                  try {
+                    const ok = await onSaveGithubToken("");
+                    if (ok) setGithubTokenInput("");
+                  } finally {
+                    setSavingGithubToken(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1.5 font-medium text-[var(--text-muted)] hover:text-red-500 hover:border-red-500/40 transition cursor-pointer disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {t("settings.diag.tokenClearBtn")}
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+              <span>{t("settings.diag.tokenPrivacyNote")}</span>
+            </div>
+          </div>
+
+          {diagMsg && (
+            <div className="rounded bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-xs text-amber-600 dark:text-amber-400">
+              {diagMsg}
+            </div>
+          )}
+
+          {logsExpanded && (
+            <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 max-h-64 overflow-y-auto font-mono-num text-[11px] leading-relaxed space-y-0.5">
+              {logs.length === 0 ? (
+                <div className="text-[var(--text-muted)]">
+                  {t("settings.diag.emptyLogs")}
+                </div>
+              ) : (
+                logs.map((line, i) => (
+                  <div
+                    key={i}
+                    className="whitespace-pre-wrap break-all text-[var(--text-primary)]/90"
+                  >
+                    {line}
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </section>
+      )}
     </div>
   );
 };

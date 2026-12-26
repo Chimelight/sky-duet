@@ -29,6 +29,7 @@ import { useI18n, type TranslationKey } from "../lib/i18n";
 
 interface FeedbackModalProps {
   open: boolean;
+  developerMode?: boolean;
   githubTokenStatus: GithubTokenStatus;
   onClose: () => void;
   onOpenSettings: () => void;
@@ -47,6 +48,7 @@ const MODULE_OPTIONS: Array<{ id: ModuleId; labelKey: TranslationKey }> = [
 
 export const FeedbackModal: React.FC<FeedbackModalProps> = ({
   open,
+  developerMode = false,
   githubTokenStatus,
   onClose,
   onOpenSettings,
@@ -377,37 +379,39 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
             />
           </div>
 
-          {/* Token Availability Status Hint */}
-          <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
-            <span className="flex items-center gap-1.5 min-w-0">
-              <ShieldCheck
-                className={`w-3.5 h-3.5 shrink-0 ${
-                  githubTokenStatus.configured
-                    ? "text-emerald-500"
-                    : "text-[var(--text-muted)]"
-                }`}
-              />
-              <span className="truncate">
-                {githubTokenStatus.configured
-                  ? t("feedback.tokenReadyHint", {
-                      preview: githubTokenStatus.maskedPreview ?? "****",
-                    })
-                  : t("feedback.tokenMissingHint")}
+          {/* Token Availability Status Hint (Developer Mode only) */}
+          {developerMode && (
+            <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+              <span className="flex items-center gap-1.5 min-w-0">
+                <ShieldCheck
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    githubTokenStatus.configured
+                      ? "text-emerald-500"
+                      : "text-[var(--text-muted)]"
+                  }`}
+                />
+                <span className="truncate">
+                  {githubTokenStatus.configured
+                    ? t("feedback.tokenReadyHint", {
+                        preview: githubTokenStatus.maskedPreview ?? "****",
+                      })
+                    : t("feedback.tokenMissingHint")}
+                </span>
               </span>
-            </span>
-            {!githubTokenStatus.configured && (
-              <button
-                type="button"
-                onClick={() => {
-                  handleClose();
-                  onOpenSettings();
-                }}
-                className="text-[var(--accent-primary)] hover:underline font-medium cursor-pointer shrink-0"
-              >
-                {t("feedback.configureTokenLink")}
-              </button>
-            )}
-          </div>
+              {!githubTokenStatus.configured && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleClose();
+                    onOpenSettings();
+                  }}
+                  className="text-[var(--accent-primary)] hover:underline font-medium cursor-pointer shrink-0"
+                >
+                  {t("feedback.configureTokenLink")}
+                </button>
+              )}
+            </div>
+          )}
 
           {/* Generated Redacted Report Preview */}
           {draft && (
@@ -498,7 +502,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
               disabled={busy}
               onClick={() => void handleOpenInBrowser()}
               className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition cursor-pointer disabled:opacity-50 ${
-                githubTokenStatus.configured
+                developerMode && githubTokenStatus.configured
                   ? "border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--bg-muted)]"
                   : "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:opacity-90"
               }`}
@@ -513,30 +517,32 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                 : t("feedback.openBrowserBtn")}
             </button>
 
-            <button
-              type="button"
-              disabled={busy || !githubTokenStatus.configured}
-              onClick={() => void handleDirectSubmit()}
-              title={
-                githubTokenStatus.configured
-                  ? undefined
-                  : t("feedback.submitNeedsTokenTooltip")
-              }
-              className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 font-medium transition ${
-                githubTokenStatus.configured
-                  ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:opacity-90 cursor-pointer disabled:opacity-50"
-                  : "border border-[var(--border-subtle)] bg-[var(--bg-muted)] text-[var(--text-muted)] cursor-not-allowed opacity-60"
-              }`}
-            >
-              {submitting ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Send className="w-3.5 h-3.5" />
-              )}
-              {submitting
-                ? t("feedback.submittingBtn")
-                : t("feedback.submitDirectBtn")}
-            </button>
+            {developerMode && (
+              <button
+                type="button"
+                disabled={busy || !githubTokenStatus.configured}
+                onClick={() => void handleDirectSubmit()}
+                title={
+                  githubTokenStatus.configured
+                    ? undefined
+                    : t("feedback.submitNeedsTokenTooltip")
+                }
+                className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 font-medium transition ${
+                  githubTokenStatus.configured
+                    ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:opacity-90 cursor-pointer disabled:opacity-50"
+                    : "border border-[var(--border-subtle)] bg-[var(--bg-muted)] text-[var(--text-muted)] cursor-not-allowed opacity-60"
+                }`}
+              >
+                {submitting ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Send className="w-3.5 h-3.5" />
+                )}
+                {submitting
+                  ? t("feedback.submittingBtn")
+                  : t("feedback.submitDirectBtn")}
+              </button>
+            )}
           </div>
         </div>
       </div>

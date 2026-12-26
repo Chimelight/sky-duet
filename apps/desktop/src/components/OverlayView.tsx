@@ -3,11 +3,13 @@ import {
   ChevronDown,
   ChevronUp,
   Grid,
+  Lock,
   Mic,
   Pause,
   Play,
   Radio,
   Square,
+  Unlock,
   X,
 } from "lucide-react";
 import {
@@ -18,13 +20,17 @@ import {
   type InstrumentProfile,
   type PlaybackSnapshot,
   type ProjectAnalysisResponse,
+  type SamplerProgressEvent,
 } from "../types";
 import {
   listCustomInstrumentIcons,
   onHotkey,
   onInstrumentIconsUpdated,
+  onOverlayBanner,
+  onSamplerProgress,
   onSettingsUpdated,
   setOverlayClickThrough,
+  setOverlayWindowSize,
 } from "../lib/bridge";
 import { useI18n } from "../lib/i18n";
 import { InstrumentIcon } from "./InstrumentIcon";
@@ -50,6 +56,8 @@ interface OverlayViewProps {
   onRefreshSnapshot?: () => Promise<void>;
 }
 
+type BannerTone = "info" | "success" | "danger";
+
 export const OverlayView: React.FC<OverlayViewProps> = ({
   analysis,
   instruments,
@@ -68,6 +76,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 }) => {
   const { t, instrumentName } = useI18n();
   const [expanded, setExpanded] = useState(true);
+  const [clickThroughLocked, setClickThroughLocked] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
   const [selectedTrackId, setSelectedTrackId] = useState<string>("");
   const [recordedIds, setRecordedIds] = useState<Set<string>>(new Set());
@@ -77,24 +86,30 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   const [localCustomIcons, setLocalCustomIcons] = useState<
     Record<string, string>
   >({});
-  const [hotkeyNotice, setHotkeyNotice] = useState<{
+  const [bannerNotice, setBannerNotice] = useState<{
     text: string;
-    tone: "info" | "danger";
+    tone: BannerTone;
   } | null>(null);
+  const [samplerProgress, setSamplerProgress] =
+    useState<SamplerProgressEvent | null>(null);
 
   const noticeTimerRef = useRef<number | null>(null);
+  const samplerClearTimerRef = useRef<number | null>(null);
   const lastProjectTitleRef = useRef<string | null>(null);
+  const lastWindowSizeRef = useRef<{ width: number; height: number } | null>(
+    null
+  );
 
   const flashNotice = useCallback(
-    (text: string, tone: "info" | "danger" = "info") => {
-      setHotkeyNotice({ text, tone });
+    (text: string, tone: BannerTone = "info", durationMs = 3600) => {
+      setBannerNotice({ text, tone });
       if (noticeTimerRef.current !== null) {
         window.clearTimeout(noticeTimerRef.current);
       }
       noticeTimerRef.current = window.setTimeout(() => {
-        setHotkeyNotice(null);
+        setBannerNotice(null);
         noticeTimerRef.current = null;
-      }, 2800);
+      }, durationMs);
     },
     []
   );
@@ -103,6 +118,9 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     return () => {
       if (noticeTimerRef.current !== null) {
         window.clearTimeout(noticeTimerRef.current);
+      }
+      if (samplerClearTimerRef.current !== null) {
+        window.clearTimeout(samplerClearTimerRef.current);
       }
     };
   }, []);
@@ -135,6 +153,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     }
   }, [tracks, selectedTrackId, project]);
 
+  // Subscribe to icons, settings, sampler progress, and non-focus-stealing overlay banners
   useEffect(() => {
     let cancelled = false;
     const loadIcons = () => {
@@ -154,6 +173,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       } else {
         unlisteners.push(uIcons);
       }
+
       const uSettings = await onSettingsUpdated(() => {
         loadIcons();
       });
@@ -162,23 +182,93 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       } else {
         unlisteners.push(uSettings);
       }
+
+      const uSampler = await onSamplerProgress((ev) => {
+        if (cancelled) return;
+        setSamplerProgress(ev);
+        if (samplerClearTimerRef.current !== null) {
+          window.clearTimeout(samplerClearTimerRef.current);
+          samplerClearTimerRef.current = null;
+        }
+        const finished =
+          ev.phase === "done" ||
+          ev.phase === "completed" ||
+          ev.phase === "error" ||
+          (ev.totalKeys > 0 && ev.currentKey >= ev.totalKeys);
+        if (finished) {
+          samplerClearTimerRef.current = window.setTimeout(() => {
+            setSamplerProgress(null);
+            samplerClearTimerRef.current = null;
+          }, 4000);
+        }
+      });
+      if (cancelled) {
+        uSampler();
+      } else {
+        unlisteners.push(uSampler);
+      }
+
+      const uBanner = await onOverlayBanner((payload) => {
+        if (cancelled) return;
+        flashNotice(payload.text, payload.tone ?? "info", 4000);
+      });
+      if (cancelled) {
+        uBanner();
+      } else {
+        unlisteners.push(uBanner);
+      }
     })();
 
     return () => {
       cancelled = true;
       for (const fn of unlisteners) fn();
     };
-  }, []);
+  }, [flashNotice]);
 
   const effectiveCustomIcons = customInstrumentIcons
     ? { ...localCustomIcons, ...customInstrumentIcons }
     : localCustomIcons;
 
+  // Only enable OS click-through when explicitly locked by user or Armed overdub mode
   useEffect(() => {
     if (!isStandaloneWindow) return;
-    // Enable click-through automatically when collapsed into Mini Capsule in standalone Tauri overlay
-    void setOverlayClickThrough(!expanded).catch(() => {});
-  }, [expanded, isStandaloneWindow]);
+    void setOverlayClickThrough(clickThroughLocked).catch(() => {});
+  }, [clickThroughLocked, isStandaloneWindow]);
+
+  const is8Key =
+    activeTrack?.mapping.mode === "gm_drum_8key" ||
+    activeTrack?.mapping.mode === "melody_to_drum_8key" ||
+    activeTrack?.mapping.mode === "pitched_8key";
+
+  // Dynamically resize native overlay window to match visible content tightly
+  useEffect(() => {
+    if (!isStandaloneWindow) return;
+    const hasBanner = Boolean(bannerNotice || samplerProgress);
+    const hasLockHint = clickThroughLocked;
+
+    const width = expanded ? 436 : 408;
+    let height = expanded ? 336 : 68;
+    if (hasBanner) height += 34;
+    if (hasLockHint) height += 24;
+    if (showGuide) {
+      height += is8Key ? 132 : 172;
+    }
+
+    const prev = lastWindowSizeRef.current;
+    if (prev && prev.width === width && prev.height === height) {
+      return;
+    }
+    lastWindowSizeRef.current = { width, height };
+    void setOverlayWindowSize(width, height).catch(() => {});
+  }, [
+    isStandaloneWindow,
+    expanded,
+    showGuide,
+    clickThroughLocked,
+    bannerNotice,
+    samplerProgress,
+    is8Key,
+  ]);
 
   const statusColor =
     snapshot.state === "playing"
@@ -202,10 +292,10 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
             ? t("overlay.status.calibrating")
             : t("overlay.status.idle");
 
-  const is8Key =
-    activeTrack?.mapping.mode === "gm_drum_8key" ||
-    activeTrack?.mapping.mode === "melody_to_drum_8key" ||
-    activeTrack?.mapping.mode === "pitched_8key";
+  const progressPct =
+    snapshot.totalMs > 0
+      ? Math.max(0, Math.min(100, (snapshot.currentMs / snapshot.totalMs) * 100))
+      : 0;
 
   const handleCalibrate = async () => {
     if (calibrating) return;
@@ -216,12 +306,15 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
         t("overlay.notice.calibrated", {
           key: res.keyName,
           octave: res.octave,
-        })
+        }),
+        "success",
+        4000
       );
     } catch (err) {
       flashNotice(
         t("overlay.notice.calibrateFailed", { error: String(err) }),
-        "danger"
+        "danger",
+        4000
       );
     } finally {
       setCalibrating(false);
@@ -246,9 +339,13 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     });
     if (isDuetOverdub) {
       setExpanded(false);
-      flashNotice(t("overlay.notice.armed", { track: activeTrack.name }));
+      setClickThroughLocked(true);
+      flashNotice(t("overlay.notice.armed", { track: activeTrack.name }), "info");
     } else {
-      flashNotice(t("overlay.notice.started", { track: activeTrack.name }));
+      flashNotice(
+        t("overlay.notice.started", { track: activeTrack.name }),
+        "success"
+      );
     }
     setRecordedIds((prev) => new Set(prev).add(activeTrack.id));
   };
@@ -257,6 +354,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   const latestRef = useRef({
     tracks,
     activeTrack,
+    clickThroughLocked,
     handleCalibrate,
     handlePrimaryAction,
     onRefreshSnapshot,
@@ -266,6 +364,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   latestRef.current = {
     tracks,
     activeTrack,
+    clickThroughLocked,
     handleCalibrate,
     handlePrimaryAction,
     onRefreshSnapshot,
@@ -285,7 +384,12 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
           void cur.handleCalibrate();
           break;
         case "toggle_overlay":
-          setExpanded((v) => !v);
+          if (cur.clickThroughLocked) {
+            setClickThroughLocked(false);
+            setExpanded(true);
+          } else {
+            setExpanded((v) => !v);
+          }
           break;
         case "play_or_arm":
           void cur.handlePrimaryAction();
@@ -345,88 +449,192 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     backgroundColor: `rgba(15, 20, 32, ${settings.overlayOpacity})`,
   };
 
+  const isArmed = snapshot.state === "armed";
+
   return (
     <div
       className={`${
-        isStandaloneWindow ? "w-full p-2" : "w-full max-w-[600px]"
+        isStandaloneWindow
+          ? "w-full p-1.5"
+          : expanded
+            ? "w-[430px] max-w-[92vw]"
+            : "w-[400px] max-w-[92vw]"
       } text-slate-100 select-none`}
     >
-      {/* State 1: Mini Capsule Bar (Always visible header) */}
+      {/* State 1: Modern Mini Player Bar (Always clickable & draggable unless locked) */}
       <div
         style={bgStyle}
         data-tauri-drag-region
-        className="h-9 px-3 rounded-lg border border-white/15 backdrop-blur-md flex items-center justify-between gap-3 shadow-lg text-xs"
+        data-testid="overlay-mini-bar"
+        className="rounded-lg border border-white/15 backdrop-blur-md shadow-lg overflow-hidden"
       >
-        <div className="flex items-center gap-2 min-w-0">
-          <span className={`w-2 h-2 rounded-full shrink-0 ${statusColor}`} />
-          <span className="font-medium shrink-0">{statusLabel}</span>
-          <span className="text-white/40">|</span>
-          <span className="truncate font-medium">
-            {project?.meta.title ?? t("overlay.noProject")}
-          </span>
-          {activeTrack && (
-            <span className="shrink-0 text-[11px] px-1.5 py-0.5 rounded bg-white/10 text-slate-200">
-              {activeTrack.name} · {instrumentName(activeInst)}
-            </span>
-          )}
+        <div className="h-11 px-2.5 flex items-center justify-between gap-2 text-xs">
+          {/* Left: Status dot + Armed badge + Title / Active Track */}
+          <div
+            data-tauri-drag-region
+            className="flex items-center gap-2 min-w-0 flex-1"
+          >
+            <span className={`w-2 h-2 rounded-full shrink-0 ${statusColor}`} />
+            {isArmed && (
+              <span className="shrink-0 px-1.5 py-0.5 rounded bg-blue-500/25 border border-blue-400/50 text-blue-200 text-[10px] font-semibold tracking-wide">
+                {t("overlay.armedBadge")}
+              </span>
+            )}
+            <div className="min-w-0 flex-1 leading-tight">
+              <div className="truncate font-medium text-[12px] text-white">
+                {project?.meta.title ?? t("overlay.noProject")}
+              </div>
+              <div className="truncate text-[10px] text-slate-300/85 font-mono-num">
+                {activeTrack
+                  ? `${activeTrack.name} · ${instrumentName(activeInst)}`
+                  : statusLabel}
+              </div>
+            </div>
+          </div>
+
+          {/* Right: Inline Play/Pause + Stop + Spaced Lock Toggle + Expand + Close */}
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handlePrimaryAction()}
+              disabled={!activeTrack && snapshot.state === "idle"}
+              className="p-1.5 rounded-md bg-blue-600/85 hover:bg-blue-500 text-white cursor-pointer disabled:opacity-40 transition"
+              title={t("overlay.miniPlayTooltip", {
+                hotkey: settings.hotkeys.playOrArm,
+              })}
+              data-testid="overlay-mini-play-btn"
+            >
+              {snapshot.state === "playing" ? (
+                <Pause className="w-3.5 h-3.5" />
+              ) : (
+                <Play className="w-3.5 h-3.5" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                void onEmergencyStop();
+                flashNotice(t("overlay.notice.stoppedManual"), "danger");
+              }}
+              className="p-1.5 rounded-md bg-red-500/20 hover:bg-red-500/35 text-red-300 cursor-pointer transition"
+              title={t("overlay.miniStopTooltip", {
+                hotkey: settings.hotkeys.emergencyStop,
+              })}
+              data-testid="overlay-mini-stop-btn"
+            >
+              <Square className="w-3 h-3" />
+            </button>
+
+            <span className="w-px h-4 bg-white/15 mx-1" aria-hidden="true" />
+
+            <button
+              type="button"
+              onClick={() => setClickThroughLocked((v) => !v)}
+              className={`p-1.5 rounded-md cursor-pointer transition ${
+                clickThroughLocked
+                  ? "bg-amber-500/25 text-amber-300 border border-amber-400/40"
+                  : "hover:bg-white/10 text-slate-300"
+              }`}
+              title={
+                clickThroughLocked
+                  ? t("overlay.unlockTooltip")
+                  : t("overlay.lockTooltip")
+              }
+              data-testid="overlay-lock-btn"
+            >
+              {clickThroughLocked ? (
+                <Lock className="w-3.5 h-3.5" />
+              ) : (
+                <Unlock className="w-3.5 h-3.5" />
+              )}
+            </button>
+
+            <span className="w-px h-4 bg-white/15 mx-0.5" aria-hidden="true" />
+
+            <button
+              type="button"
+              onClick={() => setExpanded((v) => !v)}
+              className="p-1.5 rounded-md hover:bg-white/10 text-slate-200 cursor-pointer transition"
+              title={t("overlay.toggleConsoleTooltip")}
+              data-testid="overlay-expand-btn"
+            >
+              {expanded ? (
+                <ChevronUp className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={onCloseOverlay}
+              className="p-1.5 rounded-md hover:bg-white/10 text-slate-300 hover:text-white cursor-pointer transition"
+              title={t("overlay.closeTooltip")}
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0 font-mono-num">
-          <span className="text-[11px] text-slate-300">
-            {formatTimeMs(snapshot.currentMs)}/{formatTimeMs(snapshot.totalMs)}
-          </span>
-          <span className="text-[11px] px-1.5 py-0.5 rounded bg-white/10">
-            {t("overlay.keyTag", {
-              key: KEY_NAMES[settings.sync.detectedSceneKey],
-            })}
-          </span>
-          <button
-            onClick={() => setExpanded((v) => !v)}
-            className="p-1 rounded hover:bg-white/10 cursor-pointer"
-            title={t("overlay.toggleConsoleTooltip")}
-          >
-            {expanded ? (
-              <ChevronUp className="w-3.5 h-3.5" />
-            ) : (
-              <ChevronDown className="w-3.5 h-3.5" />
-            )}
-          </button>
-          <button
-            onClick={onCloseOverlay}
-            className="p-1 rounded hover:bg-white/10 cursor-pointer"
-            title={t("overlay.closeTooltip")}
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
+        {/* Ultra-thin Mini Music Player Progress Bar */}
+        <div className="h-[3px] w-full bg-white/10">
+          <div
+            className="h-full bg-blue-400 transition-all duration-150"
+            style={{ width: `${progressPct}%` }}
+          />
         </div>
       </div>
 
-      {/* Hotkey Live Feedback Strip (visible even in Mini Capsule mode) */}
-      {hotkeyNotice && (
+      {/* Live Sampler Progress / Non-intrusive Result Banner */}
+      {(samplerProgress || bannerNotice) && (
         <div
-          className={`mt-1 px-3 py-1 rounded-md border text-[11px] backdrop-blur-md shadow ${
-            hotkeyNotice.tone === "danger"
-              ? "bg-red-950/85 border-red-400/50 text-red-200"
-              : "bg-slate-900/85 border-blue-400/40 text-blue-200"
+          className={`mt-1 px-2.5 py-1 rounded-md border text-[11px] backdrop-blur-md shadow flex items-center justify-between gap-2 ${
+            samplerProgress
+              ? "bg-slate-900/90 border-blue-400/40 text-blue-200"
+              : bannerNotice?.tone === "danger"
+                ? "bg-red-950/90 border-red-400/50 text-red-200"
+                : bannerNotice?.tone === "success"
+                  ? "bg-emerald-950/90 border-emerald-400/45 text-emerald-200"
+                  : "bg-slate-900/90 border-blue-400/40 text-blue-200"
           }`}
         >
-          {hotkeyNotice.text}
+          <span className="truncate">
+            {samplerProgress
+              ? `${t("overlay.samplerProgress", {
+                  current: samplerProgress.currentKey,
+                  total: samplerProgress.totalKeys,
+                })}${samplerProgress.message ? ` · ${samplerProgress.message}` : ""}`
+              : bannerNotice?.text}
+          </span>
+          {samplerProgress && samplerProgress.totalKeys > 0 && (
+            <span className="shrink-0 font-mono-num text-[10px]">
+              {Math.min(
+                100,
+                Math.round(
+                  (samplerProgress.currentKey / samplerProgress.totalKeys) * 100
+                )
+              )}
+              %
+            </span>
+          )}
         </div>
       )}
 
-      {/* State 2: Expanded Console */}
+      {/* State 2: Compact Expanded Console (~430x330) */}
       {expanded && (
         <div
           style={bgStyle}
-          className="mt-1.5 rounded-lg border border-white/15 backdrop-blur-md p-3.5 shadow-xl space-y-3 text-xs"
+          data-testid="overlay-expanded-console"
+          className="mt-1.5 rounded-lg border border-white/15 backdrop-blur-md p-3 shadow-xl space-y-2.5 text-xs"
         >
           {/* Scene Key Row */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-white/10">
-            <div className="flex items-center gap-2">
-              <span className="text-slate-400">
+          <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/10">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="text-slate-400 shrink-0">
                 {t("overlay.sceneKeyLabel")}
               </span>
-              <span className="font-mono-num font-semibold text-white">
+              <span className="font-mono-num font-semibold text-white truncate">
                 {t("overlay.sceneKeyValue", {
                   key: KEY_NAMES[settings.sync.detectedSceneKey],
                   octave: settings.sync.detectedSceneOctave,
@@ -434,30 +642,31 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
               </span>
             </div>
             <button
+              type="button"
               disabled={calibrating}
               onClick={() => void handleCalibrate()}
-              className="inline-flex items-center gap-1 rounded bg-white/10 hover:bg-white/15 px-2.5 py-1 font-medium cursor-pointer disabled:opacity-50"
+              className="shrink-0 inline-flex items-center gap-1 rounded bg-white/10 hover:bg-white/15 px-2 py-1 font-medium cursor-pointer disabled:opacity-50"
             >
-              <Mic className="w-3.5 h-3.5 text-blue-400" />
+              <Mic className="w-3 h-3 text-blue-400" />
               {calibrating
                 ? t("overlay.calibrating")
                 : t("overlay.calibrateBtn")}
             </button>
           </div>
 
-          {/* Track Picker for Duet Overdubbing */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-[11px] text-slate-400">
-              <span>
+          {/* Compact Track Picker */}
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-[10px] text-slate-400">
+              <span className="truncate">
                 {project?.playMode === "duet"
                   ? t("overlay.trackHintDuet")
                   : t("overlay.trackHintSolo")}
               </span>
-              <span className="font-mono-num text-[10px] opacity-80">
+              <span className="font-mono-num shrink-0 ml-2 opacity-80">
                 {t("overlay.switchTrackHotkey")}
               </span>
             </div>
-            <div className="space-y-1 max-h-36 overflow-y-auto">
+            <div className="space-y-1 max-h-28 overflow-y-auto pr-0.5">
               {tracks.map((tr) => {
                 const inst = instMap.get(tr.mapping.targetInstrumentId);
                 const selected = activeTrack?.id === tr.id;
@@ -465,14 +674,15 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                 return (
                   <button
                     key={tr.id}
+                    type="button"
                     onClick={() => setSelectedTrackId(tr.id)}
-                    className={`w-full text-left px-2.5 py-1.5 rounded border flex items-center justify-between cursor-pointer transition ${
+                    className={`w-full text-left px-2 py-1 rounded border flex items-center justify-between cursor-pointer transition ${
                       selected
                         ? "border-blue-400 bg-blue-500/20"
                         : "border-white/10 bg-white/5 hover:bg-white/10"
                     }`}
                   >
-                    <div className="flex items-center gap-2 min-w-0">
+                    <div className="flex items-center gap-1.5 min-w-0">
                       <InstrumentIcon
                         instrument={inst}
                         customIconUrl={
@@ -480,7 +690,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                         }
                         size="xs"
                       />
-                      <span className="font-mono-num text-[11px] text-blue-300 shrink-0">
+                      <span className="font-mono-num text-[10px] text-blue-300 shrink-0">
                         {tr.isAnchorTrack
                           ? t("overlay.trackAnchorTag")
                           : t("overlay.trackOrderTag", {
@@ -488,11 +698,11 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                             })}
                       </span>
                       <span className="truncate font-medium">{tr.name}</span>
-                      <span className="text-[11px] text-slate-400 truncate">
+                      <span className="text-[10px] text-slate-400 truncate">
                         {instrumentName(inst)}
                       </span>
                     </div>
-                    <span className="text-[11px] text-emerald-400 shrink-0">
+                    <span className="text-[10px] text-emerald-400 shrink-0 ml-1">
                       {done
                         ? t("overlay.trackDone")
                         : tr.isAnchorTrack
@@ -505,30 +715,32 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
             </div>
           </div>
 
-          {/* Sync Mode & Offset Controls */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px]">
+          {/* Sync Mode & Offset Micro-Adjustment */}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
             <label className="flex items-center gap-1.5 cursor-pointer">
               <input
                 type="checkbox"
                 checked={useAudioSync}
                 onChange={(e) => setUseAudioSync(e.target.checked)}
               />
-              {t("overlay.armCheckbox")}
+              <span className="truncate">{t("overlay.armCheckbox")}</span>
             </label>
 
-            <div className="flex items-center gap-1 font-mono-num">
+            <div className="flex items-center gap-1 font-mono-num shrink-0">
               <span className="text-slate-400">{t("overlay.offsetLabel")}</span>
               <button
+                type="button"
                 onClick={() => void onChangeOffset(-5)}
                 className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 cursor-pointer"
               >
                 -5
               </button>
-              <span className="w-12 text-center">
+              <span className="w-11 text-center">
                 {settings.sync.userOffsetMs > 0 ? "+" : ""}
                 {settings.sync.userOffsetMs}ms
               </span>
               <button
+                type="button"
                 onClick={() => void onChangeOffset(5)}
                 className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 cursor-pointer"
               >
@@ -537,84 +749,95 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
             </div>
           </div>
 
-          {/* Action Buttons */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/10">
-            <div className="flex items-center gap-2">
-              <button
-                onClick={() => void handlePrimaryAction()}
-                disabled={!activeTrack}
-                className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 hover:bg-blue-500 text-white px-3 py-1.5 font-medium cursor-pointer disabled:opacity-40"
-              >
-                {snapshot.state === "playing" ? (
-                  <>
-                    <Pause className="w-3.5 h-3.5" />
-                    {t("overlay.btnPause")}
-                  </>
-                ) : snapshot.state === "paused" ? (
-                  <>
-                    <Play className="w-3.5 h-3.5" />
-                    {t("overlay.btnResume")}
-                  </>
-                ) : project?.playMode === "duet" &&
-                  activeTrack &&
-                  !activeTrack.isAnchorTrack &&
-                  useAudioSync ? (
-                  <>
-                    <Radio className="w-3.5 h-3.5" />
-                    {t("overlay.btnArm")}
-                  </>
-                ) : (
-                  <>
-                    <Play className="w-3.5 h-3.5" />
-                    {t("overlay.btnPlay")}
-                  </>
-                )}
-              </button>
+          {/* Bottom Compact Playback Controls & Progress */}
+          <div className="pt-2 border-t border-white/10 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handlePrimaryAction()}
+                  disabled={!activeTrack}
+                  className="inline-flex items-center gap-1 rounded-md bg-blue-600 hover:bg-blue-500 text-white px-2.5 py-1 font-medium cursor-pointer disabled:opacity-40"
+                >
+                  {snapshot.state === "playing" ? (
+                    <>
+                      <Pause className="w-3.5 h-3.5" />
+                      {t("overlay.btnPause")}
+                    </>
+                  ) : snapshot.state === "paused" ? (
+                    <>
+                      <Play className="w-3.5 h-3.5" />
+                      {t("overlay.btnResume")}
+                    </>
+                  ) : project?.playMode === "duet" &&
+                    activeTrack &&
+                    !activeTrack.isAnchorTrack &&
+                    useAudioSync ? (
+                    <>
+                      <Radio className="w-3.5 h-3.5" />
+                      {t("overlay.btnArm")}
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-3.5 h-3.5" />
+                      {t("overlay.btnPlay")}
+                    </>
+                  )}
+                </button>
 
-              <button
-                onClick={() => {
-                  void onEmergencyStop();
-                  flashNotice(t("overlay.notice.stoppedManual"), "danger");
-                }}
-                className="inline-flex items-center gap-1 rounded-md bg-red-500/20 hover:bg-red-500/30 border border-red-500/40 text-red-300 px-2.5 py-1.5 font-medium cursor-pointer"
-              >
-                <Square className="w-3 h-3" />
-                {t("overlay.btnStop")}
-              </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void onEmergencyStop();
+                    flashNotice(t("overlay.notice.stoppedManual"), "danger");
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md bg-red-500/20 hover:bg-red-500/30 border border-red-500/40 text-red-300 px-2 py-1 font-medium cursor-pointer"
+                >
+                  <Square className="w-3 h-3" />
+                  {t("overlay.btnStop")}
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={speed}
+                  onChange={(e) => setSpeed(Number(e.target.value))}
+                  className="rounded bg-white/10 border border-white/15 px-1.5 py-1 text-[11px] font-mono-num"
+                >
+                  {[0.75, 0.9, 1.0, 1.1, 1.25].map((s) => (
+                    <option key={s} value={s} className="bg-slate-900">
+                      {s.toFixed(2)}x
+                    </option>
+                  ))}
+                </select>
+
+                <button
+                  type="button"
+                  onClick={() => setShowGuide((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded px-2 py-1 border cursor-pointer ${
+                    showGuide
+                      ? "border-blue-400 bg-blue-500/20 text-blue-300"
+                      : "border-white/15 bg-white/5 text-slate-300"
+                  }`}
+                  title={t("overlay.guideTooltip")}
+                >
+                  <Grid className="w-3 h-3" />
+                  {t("overlay.guideBtn")}
+                </button>
+              </div>
             </div>
 
-            <div className="flex items-center gap-2">
-              <select
-                value={speed}
-                onChange={(e) => setSpeed(Number(e.target.value))}
-                className="rounded bg-white/10 border border-white/15 px-1.5 py-1 text-[11px] font-mono-num"
-              >
-                {[0.75, 0.9, 1.0, 1.1, 1.25].map((s) => (
-                  <option key={s} value={s} className="bg-slate-900">
-                    {s.toFixed(2)}x
-                  </option>
-                ))}
-              </select>
-
-              <button
-                onClick={() => setShowGuide((v) => !v)}
-                className={`inline-flex items-center gap-1 rounded px-2 py-1 border cursor-pointer ${
-                  showGuide
-                    ? "border-blue-400 bg-blue-500/20 text-blue-300"
-                    : "border-white/15 bg-white/5 text-slate-300"
-                }`}
-                title={t("overlay.guideTooltip")}
-              >
-                <Grid className="w-3.5 h-3.5" />
-                {t("overlay.guideBtn")}
-              </button>
+            <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400 font-mono-num">
+              <span className="truncate">
+                {t("overlay.statusLine", {
+                  message: snapshot.statusMessage || statusLabel,
+                })}
+              </span>
+              <span className="shrink-0">
+                {formatTimeMs(snapshot.currentMs)} /{" "}
+                {formatTimeMs(snapshot.totalMs)}
+              </span>
             </div>
-          </div>
-
-          <div className="text-[11px] text-slate-400 truncate">
-            {t("overlay.statusLine", {
-              message: snapshot.statusMessage || statusLabel,
-            })}
           </div>
         </div>
       )}
@@ -623,9 +846,9 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       {showGuide && (
         <div
           style={bgStyle}
-          className="mt-1.5 rounded-lg border border-white/15 backdrop-blur-md p-3 shadow-lg"
+          className="mt-1.5 rounded-lg border border-white/15 backdrop-blur-md p-2.5 shadow-lg"
         >
-          <div className="text-[11px] text-slate-400 mb-2">
+          <div className="text-[10px] text-slate-400 mb-1.5">
             {t("overlay.guideHeader", {
               layout: is8Key
                 ? t("overlay.guideLayout8")
@@ -633,14 +856,14 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
             })}
           </div>
           <div
-            className={`grid gap-1.5 ${is8Key ? "grid-cols-4" : "grid-cols-5"}`}
+            className={`grid gap-1 ${is8Key ? "grid-cols-4" : "grid-cols-5"}`}
           >
             {(is8Key ? settings.keys8 : settings.keys15).map((label, idx) => {
               const lit = snapshot.activeKeys.includes(idx);
               return (
                 <div
                   key={idx}
-                  className={`h-10 rounded border flex items-center justify-center font-mono-num text-xs font-semibold transition ${
+                  className={`h-9 rounded border flex items-center justify-center font-mono-num text-xs font-semibold transition ${
                     lit
                       ? "bg-blue-500 text-white border-blue-300 scale-95"
                       : "bg-white/5 text-slate-300 border-white/10"
@@ -651,6 +874,18 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
               );
             })}
           </div>
+        </div>
+      )}
+
+      {/* Ultra-thin Click-Through Lock Hint */}
+      {clickThroughLocked && (
+        <div
+          data-testid="overlay-lock-hint"
+          className="mt-1 px-2.5 py-0.5 rounded bg-slate-950/85 border border-amber-400/40 text-amber-200 text-[10px] text-center font-mono-num"
+        >
+          {t("overlay.clickThroughHint", {
+            hotkey: settings.hotkeys.toggleOverlay,
+          })}
         </div>
       )}
     </div>

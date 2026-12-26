@@ -9,6 +9,7 @@ import {
   Layers,
   LayoutGrid,
   Merge,
+  Pause,
   Play,
   RefreshCw,
   Save,
@@ -35,11 +36,13 @@ import {
   type SkyDuetProject,
   type Track,
 } from "../types";
-import { auditionEngine } from "../lib/audioEngine";
+import { auditionEngine, type AuditionTrack } from "../lib/auditionEngine";
 import { useI18n, type TranslationKey } from "../lib/i18n";
 import { InstrumentIcon } from "./InstrumentIcon";
 
 type PickerFilter = "all" | "15key" | "8key" | "sustain" | "sampled";
+
+const SPEED_PRESETS = [0.5, 0.75, 0.85, 1.0, 1.15, 1.25, 1.5] as const;
 
 interface StudioPageProps {
   analysis: ProjectAnalysisResponse | null;
@@ -47,6 +50,7 @@ interface StudioPageProps {
   customInstrumentIcons: Record<string, string>;
   sampledIds: Set<string>;
   drumProfiles: Record<string, DrumInstrumentProfile>;
+  developerMode?: boolean;
   onUpdateProject: (project: SkyDuetProject) => Promise<void>;
   onSplitTrack: (trackId: string) => Promise<void>;
   onDuplicateTrack: (trackId: string) => Promise<void>;
@@ -158,6 +162,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   customInstrumentIcons,
   sampledIds,
   drumProfiles,
+  developerMode = false,
   onUpdateProject,
   onSplitTrack,
   onDuplicateTrack,
@@ -174,6 +179,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const [soloTrackId, setSoloTrackId] = useState<string | null>(null);
   const [auditionPlaying, setAuditionPlaying] = useState(false);
   const [auditionMs, setAuditionMs] = useState(0);
+  const [auditionDurationMs, setAuditionDurationMs] = useState(1000);
   const [speed, setSpeed] = useState(1.0);
   const [exporting, setExporting] = useState(false);
   const [copyingPath, setCopyingPath] = useState(false);
@@ -182,6 +188,11 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerQuery, setPickerQuery] = useState("");
   const [pickerFilter, setPickerFilter] = useState<PickerFilter>("all");
+
+  const instMap = useMemo(
+    () => new Map(instruments.map((i) => [i.id, i])),
+    [instruments]
+  );
 
   const pickerCounts = useMemo(
     () => ({
@@ -226,11 +237,126 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     );
   }, [analysis, activeTrack]);
 
+  // Subscribe to real-time AuditionEngine state
   useEffect(() => {
+    const unsub = auditionEngine.subscribe((st) => {
+      setAuditionPlaying(st.playing);
+      setAuditionMs(st.currentTimeMs);
+      if (st.durationMs > 0) {
+        setAuditionDurationMs(st.durationMs);
+      }
+    });
     return () => {
+      unsub();
       auditionEngine.stop();
     };
   }, []);
+
+  // Build structural fingerprint excluding mute/solo so toggling M/S mid-playback never restarts engine
+  const auditionContentSignature = useMemo(() => {
+    if (!analysis || !project) return "";
+    const parts = [
+      project.meta.title,
+      project.playMode,
+      String(project.tuning.targetKey),
+      String(project.duetClip.startMs),
+      String(project.duetClip.endMs),
+    ];
+    if (project.playMode === "solo" && analysis.soloMixdownReport) {
+      parts.push(`solo:${analysis.soloMixdownReport.events.length}`);
+    } else {
+      for (const rep of analysis.mappedTracks) {
+        parts.push(
+          `${rep.trackId}:${rep.instrumentId}:${rep.events.length}:${rep.chosenOctaveShift}`
+        );
+      }
+    }
+    return parts.join("|");
+  }, [analysis, project]);
+
+  // Sync tracks into AuditionEngine when song structure / instrument / key changes
+  useEffect(() => {
+    if (!analysis || !project) return;
+    const clipDur = Math.max(
+      1000,
+      project.duetClip.endMs - project.duetClip.startMs
+    );
+    const windowMs = Math.max(
+      1000,
+      project.playMode === "duet" ? clipDur : project.meta.durationMs
+    );
+
+    if (project.playMode === "solo" && analysis.soloMixdownReport) {
+      const piano = instMap.get("piano_standard") ?? instruments[0];
+      const soloTracks: AuditionTrack[] = [
+        {
+          id: "solo_mixdown",
+          muted: false,
+          solo: false,
+          instrumentId: piano?.id ?? "piano_standard",
+          instrument: piano,
+          events: analysis.soloMixdownReport.events.map((e) => ({
+            timeMs: e.timeMs,
+            durationMs: e.durationMs,
+            keyIndex: e.keyIndex,
+            sourceMidi: e.sourceMidi,
+            velocity: e.velocity,
+          })),
+        },
+      ];
+      auditionEngine.load({
+        tracks: soloTracks,
+        durationMs: windowMs,
+        targetKey: project.tuning.targetKey,
+      });
+      return;
+    }
+
+    const multiTracks: AuditionTrack[] = analysis.mappedTracks.map((rep) => {
+      const tr = project.tracks.find((x) => x.id === rep.trackId);
+      const inst = instMap.get(rep.instrumentId) ?? instruments[0];
+      return {
+        id: rep.trackId,
+        muted: Boolean(tr?.muted),
+        solo: soloTrackId === rep.trackId,
+        instrumentId: rep.instrumentId,
+        instrument: inst,
+        events: rep.events.map((e) => ({
+          timeMs: e.timeMs,
+          durationMs: e.durationMs,
+          keyIndex: e.keyIndex,
+          sourceMidi: e.sourceMidi,
+          velocity: e.velocity,
+        })),
+      };
+    });
+
+    auditionEngine.load({
+      tracks: multiTracks,
+      durationMs: windowMs,
+      targetKey: project.tuning.targetKey,
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [auditionContentSignature, instMap]);
+
+  // Real-time Mute / Solo synchronization without interrupting playback
+  useEffect(() => {
+    if (!project) return;
+    if (project.playMode === "solo") {
+      auditionEngine.setTrackMix({
+        solo_mixdown: { muted: false, solo: false },
+      });
+      return;
+    }
+    const mix: Record<string, { muted: boolean; solo: boolean }> = {};
+    for (const tr of project.tracks) {
+      mix[tr.id] = {
+        muted: Boolean(tr.muted),
+        solo: soloTrackId === tr.id,
+      };
+    }
+    auditionEngine.setTrackMix(mix);
+  }, [project, soloTrackId]);
 
   if (!analysis || !project) {
     return (
@@ -244,7 +370,6 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     );
   }
 
-  const instMap = new Map(instruments.map((i) => [i.id, i]));
   const totalDuration = Math.max(1, project.meta.durationMs);
   const clipDuration = Math.max(
     1000,
@@ -254,7 +379,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     1000,
     project.playMode === "duet" ? clipDuration : project.meta.durationMs
   );
-  const playheadScoreMs = auditionMs * speed;
+  const playheadScoreMs = auditionMs;
 
   const mutateProject = (fn: (draft: SkyDuetProject) => void) => {
     const draft: SkyDuetProject = JSON.parse(JSON.stringify(project));
@@ -264,44 +389,24 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
   const handleToggleAudition = async () => {
     if (auditionPlaying) {
-      auditionEngine.stop();
-      setAuditionPlaying(false);
-      setAuditionMs(0);
+      auditionEngine.pause();
       return;
     }
+    await auditionEngine.play();
+  };
 
-    if (project.playMode === "solo" && analysis.soloMixdownReport) {
-      const piano = instMap.get("piano_standard") ?? instruments[0];
-      await auditionEngine.startMixdown(
-        [{ report: analysis.soloMixdownReport, inst: piano, muted: false }],
-        project.tuning.targetKey,
-        speed,
-        (ms, isPlaying) => {
-          setAuditionMs(ms);
-          setAuditionPlaying(isPlaying);
-        }
-      );
-      return;
-    }
+  const handleStopAudition = () => {
+    auditionEngine.stop();
+  };
 
-    const items = analysis.mappedTracks.map((rep) => {
-      const tr = project.tracks.find((x) => x.id === rep.trackId);
-      const inst = instMap.get(rep.instrumentId) ?? instruments[0];
-      const muted = soloTrackId
-        ? rep.trackId !== soloTrackId
-        : Boolean(tr?.muted);
-      return { report: rep, inst, muted };
-    });
+  const handleSeekAudition = (targetMs: number) => {
+    auditionEngine.seek(targetMs);
+  };
 
-    await auditionEngine.startMixdown(
-      items,
-      project.tuning.targetKey,
-      speed,
-      (ms, isPlaying) => {
-        setAuditionMs(ms);
-        setAuditionPlaying(isPlaying);
-      }
-    );
+  const handleSpeedChange = (nextRate: number) => {
+    const clamped = Math.max(0.5, Math.min(2.0, Math.round(nextRate * 100) / 100));
+    setSpeed(clamped);
+    auditionEngine.setSpeed(clamped);
   };
 
   const updateTrackMapping = (patch: Partial<Track["mapping"]>) => {
@@ -472,41 +577,47 @@ export const StudioPage: React.FC<StudioPageProps> = ({
             {t("studio.exportButton")}
           </button>
 
-          <button
-            disabled={copyingPath}
-            onClick={async () => {
-              setCopyingPath(true);
-              try {
-                await onCopyProjectPath();
-              } finally {
-                setCopyingPath(false);
-              }
-            }}
-            className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
-            title={t("studio.copyPathTooltip")}
-          >
-            <ClipboardCopy className="w-3.5 h-3.5" />
-            {t("studio.copyPathButton")}
-          </button>
+          {developerMode && (
+            <>
+              <button
+                disabled={copyingPath}
+                onClick={async () => {
+                  setCopyingPath(true);
+                  try {
+                    await onCopyProjectPath();
+                  } finally {
+                    setCopyingPath(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
+                title={t("studio.copyPathTooltip")}
+                data-testid="studio-copy-path-btn"
+              >
+                <ClipboardCopy className="w-3.5 h-3.5" />
+                {t("studio.copyPathButton")}
+              </button>
 
-          <button
-            disabled={reloadingDisk}
-            onClick={async () => {
-              setReloadingDisk(true);
-              try {
-                await onReloadFromDisk();
-              } finally {
-                setReloadingDisk(false);
-              }
-            }}
-            className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
-            title={t("studio.reloadDiskTooltip")}
-          >
-            <RefreshCw
-              className={`w-3.5 h-3.5 ${reloadingDisk ? "animate-spin" : ""}`}
-            />
-            {t("studio.reloadDiskButton")}
-          </button>
+              <button
+                disabled={reloadingDisk}
+                onClick={async () => {
+                  setReloadingDisk(true);
+                  try {
+                    await onReloadFromDisk();
+                  } finally {
+                    setReloadingDisk(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
+                title={t("studio.reloadDiskTooltip")}
+                data-testid="studio-reload-disk-btn"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${reloadingDisk ? "animate-spin" : ""}`}
+                />
+                {t("studio.reloadDiskButton")}
+              </button>
+            </>
+          )}
         </div>
       </header>
 
@@ -867,8 +978,21 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     </div>
                   </div>
 
-                  {/* Mini Piano Roll Strip */}
-                  <div className="relative h-9 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
+                  {/* Mini Piano Roll Strip (click anywhere to seek) */}
+                  <div
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      if (rect.width <= 0) return;
+                      const ratio = Math.max(
+                        0,
+                        Math.min(1, (e.clientX - rect.left) / rect.width)
+                      );
+                      handleSeekAudition(ratio * rowTotalMs);
+                    }}
+                    title={t("studio.track.clickSeekHint")}
+                    className="relative h-9 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden cursor-pointer hover:border-[var(--accent-primary)]/50 transition"
+                  >
                     {events.length > 0 ? (
                       <MiniPianoRollSvg
                         events={events}
@@ -908,52 +1032,124 @@ export const StudioPage: React.FC<StudioPageProps> = ({
           </div>
 
           {/* Bottom Audition & Launch Overlay Bar */}
-          <footer className="shrink-0 flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-t border-[var(--border-subtle)] bg-[var(--bg-card)]">
-            <div className="flex items-center gap-3">
-              <button
-                onClick={() => void handleToggleAudition()}
-                className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3.5 py-1.5 text-xs font-medium hover:opacity-90 cursor-pointer"
-              >
-                {auditionPlaying ? (
-                  <>
-                    <Square className="w-3.5 h-3.5" />
+          <footer className="shrink-0 px-4 py-2.5 border-t border-[var(--border-subtle)] bg-[var(--bg-card)] space-y-2">
+            {/* Row 1: Play/Pause/Stop + Seekable Progress Slider + Launch Overlay */}
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleToggleAudition()}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3 py-1.5 text-xs font-medium hover:opacity-90 cursor-pointer"
+                >
+                  {auditionPlaying ? (
+                    <>
+                      <Pause className="w-3.5 h-3.5" />
+                      {t("studio.footer.pauseAudition")}
+                    </>
+                  ) : auditionMs > 0 ? (
+                    <>
+                      <Play className="w-3.5 h-3.5" />
+                      {t("studio.footer.resumeAudition")}
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-3.5 h-3.5" />
+                      {t("studio.footer.startAudition")}
+                    </>
+                  )}
+                </button>
+
+                {(auditionPlaying || auditionMs > 0) && (
+                  <button
+                    type="button"
+                    onClick={handleStopAudition}
+                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-muted)] px-2.5 py-1.5 text-xs font-medium cursor-pointer"
+                    title={t("studio.footer.stopAudition")}
+                  >
+                    <Square className="w-3 h-3" />
                     {t("studio.footer.stopAudition")}
-                  </>
-                ) : (
-                  <>
-                    <Play className="w-3.5 h-3.5" />
-                    {t("studio.footer.startAudition")}
-                  </>
+                  </button>
                 )}
-              </button>
-              <span className="text-xs font-mono-num text-[var(--text-muted)]">
-                {formatTimeMs(playheadScoreMs)} /{" "}
-                {formatTimeMs(
-                  project.playMode === "duet"
-                    ? clipDuration
-                    : project.meta.durationMs
-                )}
-              </span>
-              <select
-                value={speed}
-                onChange={(e) => setSpeed(Number(e.target.value))}
-                className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs font-mono-num"
+              </div>
+
+              {/* Seekable Progress Slider */}
+              <div
+                className="flex items-center gap-2 flex-1 min-w-[180px]"
+                title={t("studio.footer.seekTooltip")}
               >
-                {[0.75, 0.9, 1.0, 1.1, 1.25].map((s) => (
-                  <option key={s} value={s}>
-                    {s.toFixed(2)}x
-                  </option>
-                ))}
-              </select>
+                <span
+                  data-testid="audition-current-time"
+                  className="text-xs font-mono-num text-[var(--text-primary)] w-11 text-right shrink-0"
+                >
+                  {formatTimeMs(playheadScoreMs)}
+                </span>
+                <input
+                  type="range"
+                  data-testid="audition-seek-slider"
+                  min={0}
+                  max={Math.max(1000, auditionDurationMs)}
+                  step={50}
+                  value={Math.min(Math.max(1000, auditionDurationMs), Math.round(playheadScoreMs))}
+                  onChange={(e) => handleSeekAudition(Number(e.target.value))}
+                  className="flex-1 h-1.5 accent-[var(--accent-primary)] cursor-pointer"
+                />
+                <span className="text-xs font-mono-num text-[var(--text-muted)] w-11 shrink-0">
+                  {formatTimeMs(auditionDurationMs)}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                onClick={onOpenOverlay}
+                className="shrink-0 inline-flex items-center gap-1.5 rounded-md border border-[var(--accent-primary)] text-[var(--accent-primary)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--accent-primary)]/10 cursor-pointer"
+              >
+                {t("studio.footer.openOverlay")}
+                <ExternalLink className="w-3.5 h-3.5" />
+              </button>
             </div>
 
-            <button
-              onClick={onOpenOverlay}
-              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--accent-primary)] text-[var(--accent-primary)] px-3.5 py-1.5 text-xs font-medium hover:bg-[var(--accent-primary)]/10 cursor-pointer"
-            >
-              {t("studio.footer.openOverlay")}
-              <ExternalLink className="w-3.5 h-3.5" />
-            </button>
+            {/* Row 2: Stepless Speed Slider (0.50x-2.00x) + 7 Quick Presets */}
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="text-[var(--text-muted)] shrink-0">
+                {t("studio.footer.speedLabel")}
+              </span>
+              <input
+                type="range"
+                data-testid="audition-speed-slider"
+                min={0.5}
+                max={2.0}
+                step={0.05}
+                value={speed}
+                onChange={(e) => handleSpeedChange(Number(e.target.value))}
+                className="w-28 h-1.5 accent-[var(--accent-primary)] cursor-pointer"
+              />
+              <span
+                data-testid="audition-speed-value"
+                className="font-mono-num font-semibold text-[var(--text-primary)] w-11 shrink-0"
+              >
+                {speed.toFixed(2)}x
+              </span>
+
+              <div className="flex flex-wrap items-center gap-1">
+                {SPEED_PRESETS.map((preset) => {
+                  const active = Math.abs(speed - preset) < 0.005;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => handleSpeedChange(preset)}
+                      className={`px-2 py-0.5 rounded-full border font-mono-num text-[11px] transition cursor-pointer ${
+                        active
+                          ? "border-[var(--accent-primary)] bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] font-medium"
+                          : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
+                      }`}
+                    >
+                      {preset}x
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           </footer>
         </div>
 

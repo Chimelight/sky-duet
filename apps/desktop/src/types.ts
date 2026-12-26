@@ -349,6 +349,36 @@ export interface AppSettings {
   enforceFocusGuard: boolean;
   autoCheckUpdates?: boolean;
   includePrereleases?: boolean;
+  developerMode?: boolean;
+}
+
+export interface HotkeyRegistrationStatus {
+  action: string;
+  shortcut: string;
+  nativeRegistered: boolean;
+  fallbackActive: boolean;
+}
+
+export interface SamplerProgressEvent {
+  instrumentId: string;
+  currentKey: number;
+  totalKeys: number;
+  phase: string;
+  message: string;
+}
+
+export interface KeyTestDoneEvent {
+  grid: string;
+  keyCount: number;
+  completed: boolean;
+  message: string;
+}
+
+export interface InstrumentSamplePackResponse {
+  instrumentId: string;
+  sampleRate: number;
+  /** key index (0..14 or 0..7) -> base64 WAV bytes */
+  keyWavsBase64: Record<number, string>;
 }
 
 export interface AudioDeviceInfo {

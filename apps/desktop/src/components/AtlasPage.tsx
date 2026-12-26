@@ -22,8 +22,9 @@ import {
   type DrumInstrumentProfile,
   type InstrumentProfile,
   type QuietnessLevel,
+  type SamplerProgressEvent,
 } from "../types";
-import { auditionEngine } from "../lib/audioEngine";
+import { auditionEngine } from "../lib/auditionEngine";
 import { useI18n, type TranslationKey } from "../lib/i18n";
 import { InstrumentIcon } from "./InstrumentIcon";
 
@@ -36,7 +37,12 @@ interface AtlasPageProps {
   drumProfiles: Record<string, DrumInstrumentProfile>;
   customSpots: CustomRealmSpot[];
   keys8Labels: string[];
+  samplerProgress?: SamplerProgressEvent | null;
   onRegisterInstrument: (profile: InstrumentProfile) => Promise<void>;
+  onToggleInstrumentSustain: (
+    inst: InstrumentProfile,
+    nextSustain: boolean
+  ) => Promise<void>;
   onUploadInstrumentIcon: (
     instrumentId: string,
     file: File,
@@ -78,7 +84,9 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
   drumProfiles,
   customSpots,
   keys8Labels,
+  samplerProgress,
   onRegisterInstrument,
+  onToggleInstrumentSustain,
   onUploadInstrumentIcon,
   onResetInstrumentIcon,
   onAutoSampleInstrument,
@@ -103,6 +111,9 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
     null
   );
   const [samplingId, setSamplingId] = useState<string | null>(null);
+  const [togglingSustainId, setTogglingSustainId] = useState<string | null>(
+    null
+  );
   const [uploadingIconId, setUploadingIconId] = useState<string | null>(null);
 
   const cardIconInputRef = useRef<HTMLInputElement | null>(null);
@@ -507,7 +518,13 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
             {filteredInstruments.map((inst) => {
               const isSampled = sampledIds.has(inst.id);
-              const isSampling = samplingId === inst.id;
+              const cardSamplerProgress =
+                samplerProgress && samplerProgress.instrumentId === inst.id
+                  ? samplerProgress
+                  : null;
+              const isSampling =
+                samplingId === inst.id || Boolean(cardSamplerProgress);
+              const isTogglingSustain = togglingSustainId === inst.id;
               const isUploadingIcon = uploadingIconId === inst.id;
               const customIconUrl = customInstrumentIcons[inst.id];
               const hasCustomIcon = Boolean(customIconUrl);
@@ -561,10 +578,32 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                         C{inst.baseOctave}–C{inst.baseOctave + 2}
                       </span>
                     )}
-                    {inst.supportsSustain && (
-                      <span className="px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-500">
-                        {t("atlas.card.sustainTag")}
-                      </span>
+                    {inst.keyCount === 15 && (
+                      <button
+                        type="button"
+                        disabled={isTogglingSustain}
+                        onClick={async () => {
+                          setTogglingSustainId(inst.id);
+                          try {
+                            await onToggleInstrumentSustain(
+                              inst,
+                              !inst.supportsSustain
+                            );
+                          } finally {
+                            setTogglingSustainId(null);
+                          }
+                        }}
+                        title={t("atlas.card.toggleSustainTooltip")}
+                        className={`px-1.5 py-0.5 rounded border transition cursor-pointer disabled:opacity-50 ${
+                          inst.supportsSustain
+                            ? "bg-blue-500/12 border-blue-500/35 text-blue-600 dark:text-blue-400 hover:bg-blue-500/20"
+                            : "bg-[var(--bg-surface)] border-dashed border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:border-[var(--accent-primary)]/40"
+                        }`}
+                      >
+                        {inst.supportsSustain
+                          ? t("atlas.card.sustainTag")
+                          : t("atlas.card.noSustainTag")}
+                      </button>
                     )}
                     {isUnpitchedDrum && hasDrumProfile && (
                       <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
@@ -577,6 +616,51 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                       </span>
                     )}
                   </div>
+
+                  {cardSamplerProgress && (
+                    <div className="rounded-md border border-[var(--accent-primary)]/30 bg-[var(--accent-primary)]/8 px-2.5 py-1.5 space-y-1 text-[11px]">
+                      <div className="flex items-center justify-between gap-2 text-[var(--accent-primary)] font-medium">
+                        <span className="truncate">
+                          {t("atlas.card.samplingProgress", {
+                            current: cardSamplerProgress.currentKey,
+                            total: cardSamplerProgress.totalKeys,
+                          })}
+                        </span>
+                        {cardSamplerProgress.totalKeys > 0 && (
+                          <span className="font-mono-num shrink-0">
+                            {Math.min(
+                              100,
+                              Math.round(
+                                (cardSamplerProgress.currentKey /
+                                  cardSamplerProgress.totalKeys) *
+                                  100
+                              )
+                            )}
+                            %
+                          </span>
+                        )}
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-[var(--bg-muted)] overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-[var(--accent-primary)] transition-all duration-200"
+                          style={{
+                            width: `${
+                              cardSamplerProgress.totalKeys > 0
+                                ? Math.min(
+                                    100,
+                                    Math.round(
+                                      (cardSamplerProgress.currentKey /
+                                        cardSamplerProgress.totalKeys) *
+                                        100
+                                    )
+                                  )
+                                : 0
+                            }%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
 
                   <div className="space-y-1.5 pt-2 border-t border-[var(--border-subtle)]">
                     <div className="flex items-center gap-1.5">
@@ -618,11 +702,16 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                         className="flex-1 inline-flex items-center justify-center gap-1 rounded border border-[var(--accent-primary)]/40 text-[var(--accent-primary)] px-2 py-1 text-xs hover:bg-[var(--accent-primary)]/10 cursor-pointer disabled:opacity-50"
                       >
                         <Mic className="w-3.5 h-3.5" />
-                        {isSampling
-                          ? t("atlas.card.sampling")
-                          : isSampled
-                            ? t("atlas.card.resample")
-                            : t("atlas.card.autoSample")}
+                        {cardSamplerProgress
+                          ? t("atlas.card.samplingProgress", {
+                              current: cardSamplerProgress.currentKey,
+                              total: cardSamplerProgress.totalKeys,
+                            })
+                          : isSampling
+                            ? t("atlas.card.sampling")
+                            : isSampled
+                              ? t("atlas.card.resample")
+                              : t("atlas.card.autoSample")}
                       </button>
                     </div>
 
