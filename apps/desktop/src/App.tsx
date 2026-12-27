@@ -308,6 +308,8 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   const toastTimerRef = useRef<number | null>(null);
   const snapshotInFlightRef = useRef(false);
   const aiStatusReqSeqRef = useRef(0);
+  const projectUpdateReqSeqRef = useRef(0);
+  const projectUpdateInFlightRef = useRef(0);
   const settingsRef = useRef<AppSettings>(settings);
   settingsRef.current = settings;
 
@@ -578,6 +580,10 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
 
     const register = async () => {
       const uProj = await onProjectUpdated((analysis) => {
+        if (projectUpdateInFlightRef.current > 0) {
+          return;
+        }
+        projectUpdateReqSeqRef.current += 1;
         setActiveAnalysis(analysis);
         if (isOverlayWindow) {
           void listInstruments()
@@ -713,9 +719,12 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
               setAiLastError(null);
               void (async () => {
                 await refreshSavedProjects();
+                const reqSeq = ++projectUpdateReqSeqRef.current;
                 try {
                   const latest = await getActiveAnalysis();
-                  if (latest) setActiveAnalysis(latest);
+                  if (latest && reqSeq === projectUpdateReqSeqRef.current) {
+                    setActiveAnalysis(latest);
+                  }
                 } catch {
                   // skyduet://project-updated also keeps activeAnalysis synced
                 }
@@ -854,6 +863,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     }
     setLoading(true);
     try {
+      projectUpdateReqSeqRef.current += 1;
       const res = await loadDemoProject();
       setActiveAnalysis(res);
       await refreshSavedProjects();
@@ -1000,6 +1010,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     setLoading(true);
     try {
       const b64 = await fileToBase64(file);
+      projectUpdateReqSeqRef.current += 1;
       const res = await importScoreBase64(file.name, b64);
       setActiveAnalysis(res);
       await refreshSavedProjects();
@@ -1021,6 +1032,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   const handleOpenSavedProject = async (projectId: string) => {
     setLoading(true);
     try {
+      projectUpdateReqSeqRef.current += 1;
       const res = await loadSavedProject(projectId);
       setActiveAnalysis(res);
       setActiveProjectId(projectId);
@@ -1036,6 +1048,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   const handleLaunchSavedProjectOverlay = async (projectId: string) => {
     setLoading(true);
     try {
+      projectUpdateReqSeqRef.current += 1;
       const res = await loadSavedProject(projectId);
       setActiveAnalysis(res);
       setActiveProjectId(projectId);
@@ -1084,6 +1097,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       const resp = await renameSavedProject(projectId, trimmed);
       setSavedProjects(resp.projects);
       if (resp.activeAnalysis) {
+        projectUpdateReqSeqRef.current += 1;
         setActiveAnalysis(resp.activeAnalysis);
       }
       const savedTitle =
@@ -1096,13 +1110,28 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     }
   };
 
-  const handleUpdateProject = async (next: SkyDuetProject) => {
+  const handleUpdateProject = async (next: SkyDuetProject): Promise<boolean> => {
+    const reqSeq = ++projectUpdateReqSeqRef.current;
+    projectUpdateInFlightRef.current += 1;
     try {
       const res = await analyzeProject(next);
+      if (reqSeq !== projectUpdateReqSeqRef.current) {
+        return false;
+      }
       setActiveAnalysis(res);
       await refreshSavedProjects();
+      return true;
     } catch (e) {
+      if (reqSeq !== projectUpdateReqSeqRef.current) {
+        return false;
+      }
       showToast(t("toast.updateProjectFailed", { error: formatError(e) }));
+      return false;
+    } finally {
+      projectUpdateInFlightRef.current = Math.max(
+        0,
+        projectUpdateInFlightRef.current - 1
+      );
     }
   };
 
@@ -1155,6 +1184,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       return;
     }
     try {
+      projectUpdateReqSeqRef.current += 1;
       const reloaded = await reloadActiveProjectFromDisk();
       setActiveAnalysis(reloaded);
       await refreshSavedProjects();
@@ -1365,33 +1395,59 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     }
   }, [showToast]);
 
-  const handleSaveDrumProfile = async (profile: DrumInstrumentProfile) => {
+  const handleSaveDrumProfile = async (
+    profile: DrumInstrumentProfile
+  ): Promise<boolean> => {
     try {
       if (isTauriRuntime()) {
         const updated = await saveDrumProfile(profile);
         setDrumProfiles(updated);
-        // Re-analyze active project if any track uses this drum so mapping stays synced
-        if (
-          activeAnalysis?.project.tracks.some(
-            (tr) => tr.mapping.targetInstrumentId === profile.instrumentId
-          )
-        ) {
-          const res = await analyzeProject(activeAnalysis.project);
-          setActiveAnalysis(res);
-        }
       } else {
         setDrumProfiles((prev) => ({
           ...prev,
           [profile.instrumentId]: profile,
         }));
       }
-      showToast(t("toast.drumProfileSaved"));
     } catch (e) {
       showToast(t("toast.drumProfileSaveFailed", { error: formatError(e) }));
+      return false;
     }
+
+    // Re-analyze active project if any track uses this drum so mapping stays synced;
+    // isolate follow-up refresh errors so the already-persisted profile still reports success.
+    if (
+      isTauriRuntime() &&
+      activeAnalysis?.project.tracks.some(
+        (tr) => tr.mapping.targetInstrumentId === profile.instrumentId
+      )
+    ) {
+      const reqSeq = ++projectUpdateReqSeqRef.current;
+      projectUpdateInFlightRef.current += 1;
+      try {
+        const res = await analyzeProject(activeAnalysis.project);
+        if (reqSeq === projectUpdateReqSeqRef.current) {
+          setActiveAnalysis(res);
+        }
+      } catch (e) {
+        if (reqSeq === projectUpdateReqSeqRef.current) {
+          showToast(t("toast.updateProjectFailed", { error: formatError(e) }));
+        }
+        return true;
+      } finally {
+        projectUpdateInFlightRef.current = Math.max(
+          0,
+          projectUpdateInFlightRef.current - 1
+        );
+      }
+    }
+
+    showToast(t("toast.drumProfileSaved"));
+    return true;
   };
 
-  const handleSaveCustomSpots = async (spots: CustomRealmSpot[]) => {
+  const handleSaveCustomSpots = async (
+    spots: CustomRealmSpot[]
+  ): Promise<boolean> => {
     try {
       if (isTauriRuntime()) {
         const saved = await saveCustomRealmSpots(spots);
@@ -1400,8 +1456,10 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         setCustomSpots(spots);
       }
       showToast(t("toast.customSpotsSaved"));
+      return true;
     } catch (e) {
       showToast(t("toast.customSpotsSaveFailed", { error: formatError(e) }));
+      return false;
     }
   };
 
@@ -1511,16 +1569,31 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     }
   };
 
-  const handleAutoSampleInstrument = async (inst: InstrumentProfile) => {
+  const handleAutoSampleInstrument = async (
+    inst: InstrumentProfile
+  ): Promise<boolean> => {
+    if (!isTauriRuntime()) {
+      showToast(t("toast.tauriRequiredCore"));
+      return false;
+    }
     try {
       const res = await runAutoSampler(inst.id, inst.keyCount);
       auditionEngine.clearSampleCache(inst.id);
-      const [insts, sampled] = await Promise.all([
-        listInstruments(),
-        listSampledInstruments(),
-      ]);
-      setInstruments(insts);
-      setSampledIds(new Set(sampled));
+      setSampledIds((prev) => {
+        const next = new Set(prev);
+        next.add(inst.id);
+        return next;
+      });
+      try {
+        const [insts, sampled] = await Promise.all([
+          listInstruments(),
+          listSampledInstruments(),
+        ]);
+        setInstruments(insts);
+        setSampledIds(new Set(sampled));
+      } catch {
+        // Primary auto-sampling already persisted WAVs; keep sampledIds updated and succeed.
+      }
       showToast(
         t("toast.autoSampleDone", {
           name: instrumentName(inst),
@@ -1529,8 +1602,10 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           sustain: res.detectedSupportsSustain ? t("common.yes") : t("common.no"),
         })
       );
+      return true;
     } catch (e) {
       showToast(t("toast.autoSampleFailed", { error: formatError(e) }));
+      return false;
     } finally {
       setSamplerProgress(null);
     }
@@ -1810,6 +1885,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             onSplitTrack={async (trackId) => {
               if (!activeAnalysis) return;
               try {
+                projectUpdateReqSeqRef.current += 1;
                 const res = await splitTrack(activeAnalysis.project, trackId);
                 setActiveAnalysis(res);
                 await refreshSavedProjects();
@@ -1821,6 +1897,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             onDuplicateTrack={async (trackId) => {
               if (!activeAnalysis) return;
               try {
+                projectUpdateReqSeqRef.current += 1;
                 const res = await duplicateTrack(
                   activeAnalysis.project,
                   trackId
@@ -1837,6 +1914,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             onMergeTracks={async (trackIds) => {
               if (!activeAnalysis) return;
               try {
+                projectUpdateReqSeqRef.current += 1;
                 const res = await mergeTracks(activeAnalysis.project, trackIds);
                 setActiveAnalysis(res);
                 await refreshSavedProjects();
@@ -1866,16 +1944,22 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             keys8Labels={settings.keys8}
             samplerProgress={samplerProgress}
             onRegisterInstrument={async (profile) => {
+              if (!isTauriRuntime()) {
+                showToast(t("toast.tauriRequiredCore"));
+                return false;
+              }
               try {
                 const all = await registerCustomInstrument(profile);
                 setInstruments(all);
                 showToast(
                   t("toast.instrumentAdded", { name: instrumentName(profile) })
                 );
+                return true;
               } catch (e) {
                 showToast(
                   t("toast.instrumentAddFailed", { error: formatError(e) })
                 );
+                return false;
               }
             }}
             onToggleInstrumentSustain={handleToggleInstrumentSustain}

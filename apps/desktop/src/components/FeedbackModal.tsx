@@ -122,7 +122,9 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
       if (e.key === "Escape") {
+        e.preventDefault();
         handleClose();
       }
     };

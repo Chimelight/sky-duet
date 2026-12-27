@@ -42,7 +42,7 @@ interface AtlasPageProps {
   keys15Labels: string[];
   keys8Labels: string[];
   samplerProgress?: SamplerProgressEvent | null;
-  onRegisterInstrument: (profile: InstrumentProfile) => Promise<void>;
+  onRegisterInstrument: (profile: InstrumentProfile) => Promise<boolean>;
   onToggleInstrumentSustain: (
     inst: InstrumentProfile,
     nextSustain: boolean
@@ -56,9 +56,9 @@ interface AtlasPageProps {
     instrumentId: string,
     displayName?: string
   ) => Promise<void>;
-  onAutoSampleInstrument: (inst: InstrumentProfile) => Promise<void>;
-  onSaveDrumProfile: (profile: DrumInstrumentProfile) => Promise<void>;
-  onSaveCustomSpots: (spots: CustomRealmSpot[]) => Promise<void>;
+  onAutoSampleInstrument: (inst: InstrumentProfile) => Promise<boolean>;
+  onSaveDrumProfile: (profile: DrumInstrumentProfile) => Promise<boolean>;
+  onSaveCustomSpots: (spots: CustomRealmSpot[]) => Promise<boolean>;
 }
 
 const PRESET_ROLE_SET = new Set<string>(DRUM_ROLE_PRESETS);
@@ -170,6 +170,8 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
     null
   );
   const [samplingId, setSamplingId] = useState<string | null>(null);
+  const [registeringInst, setRegisteringInst] = useState(false);
+  const [savingSpots, setSavingSpots] = useState(false);
   const [togglingSustainId, setTogglingSustainId] = useState<string | null>(
     null
   );
@@ -402,12 +404,14 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
         (lbl, idx) => lbl.trim() || DEFAULT_DRUM_PAD_LABELS[idx]
       ) as [string, string, string, string, string, string, string, string];
       const gmDrumMap = deriveGmDrumMapFromPadLabels(normalized);
-      await onSaveDrumProfile({
+      const saved = await onSaveDrumProfile({
         instrumentId: calibratingDrum.id,
         padLabels: normalized,
         gmDrumMap,
       });
-      setCalibratingDrum(null);
+      if (saved) {
+        setCalibratingDrum(null);
+      }
     } catch {
       // Parent callback reports the error; keep wizard open for retry or cancel
     } finally {
@@ -499,7 +503,7 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
 
   const handleAddInstrument = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newName.trim()) return;
+    if (!newName.trim() || registeringInst) return;
     const id = `custom_${Date.now()}`;
     const minMidiC = newKeyCount === 15 ? (newOctave + 1) * 12 : 0;
     const profile: InstrumentProfile = {
@@ -522,18 +526,26 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
         newKeyCount === 8 ? "drum_kit" : newSustain ? "bowed_high" : "piano",
       verifiedOnSteam: false,
     };
-    await onRegisterInstrument(profile);
-    if (newIconFile) {
-      await onUploadInstrumentIcon(id, newIconFile, instrumentName(profile));
+    setRegisteringInst(true);
+    try {
+      const registered = await onRegisterInstrument(profile);
+      if (!registered) return;
+      if (newIconFile) {
+        await onUploadInstrumentIcon(id, newIconFile, instrumentName(profile));
+      }
+      setNewName("");
+      setNewIconFile(null);
+      setNewIconPreviewUrl(null);
+      setShowAddInst(false);
+    } catch {
+      // Parent callback reports the error; keep form open with user edits intact
+    } finally {
+      setRegisteringInst(false);
     }
-    setNewName("");
-    setNewIconFile(null);
-    setNewIconPreviewUrl(null);
-    setShowAddInst(false);
   };
 
   const handleAddCustomSpot = async () => {
-    if (!newSpotLoc.trim()) return;
+    if (!newSpotLoc.trim() || savingSpots) return;
     const nextSpot: CustomRealmSpot = {
       id: `spot_${Date.now()}`,
       keyIndex: selectedKey,
@@ -543,13 +555,30 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
       tip: newSpotTip.trim() || t("atlas.realm.defaultCustomTip"),
       isCustom: true,
     };
-    await onSaveCustomSpots([...customSpots, nextSpot]);
-    setNewSpotLoc("");
-    setNewSpotTip("");
+    setSavingSpots(true);
+    try {
+      const saved = await onSaveCustomSpots([...customSpots, nextSpot]);
+      if (saved) {
+        setNewSpotLoc("");
+        setNewSpotTip("");
+      }
+    } catch {
+      // Parent callback reports the error; preserve unsaved custom spot edits
+    } finally {
+      setSavingSpots(false);
+    }
   };
 
   const handleDeleteCustomSpot = async (spotId: string) => {
-    await onSaveCustomSpots(customSpots.filter((s) => s.id !== spotId));
+    if (savingSpots) return;
+    setSavingSpots(true);
+    try {
+      await onSaveCustomSpots(customSpots.filter((s) => s.id !== spotId));
+    } catch {
+      // Parent callback reports the error
+    } finally {
+      setSavingSpots(false);
+    }
   };
 
   return (
@@ -704,7 +733,8 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
               )}
               <button
                 type="submit"
-                className="rounded bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3 py-1.5 font-medium cursor-pointer"
+                disabled={registeringInst}
+                className="rounded bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3 py-1.5 font-medium cursor-pointer disabled:opacity-50"
               >
                 {t("atlas.form.submit")}
               </button>
@@ -941,10 +971,12 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                         onClick={async () => {
                           setSamplingId(inst.id);
                           try {
-                            await onAutoSampleInstrument(inst);
-                            if (isUnpitchedDrum) {
+                            const sampled = await onAutoSampleInstrument(inst);
+                            if (sampled && isUnpitchedDrum) {
                               openDrumWizard(inst);
                             }
+                          } catch {
+                            // Parent callback reports the error; do not force-open wizard
                           } finally {
                             setSamplingId(null);
                           }
@@ -1070,8 +1102,9 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                   })}
                 </span>
                 <button
+                  disabled={savingSpots}
                   onClick={() => void handleDeleteCustomSpot(spot.id)}
-                  className="p-1.5 rounded border border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-red-500 hover:border-red-500/40 transition cursor-pointer"
+                  className="p-1.5 rounded border border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-red-500 hover:border-red-500/40 transition cursor-pointer disabled:opacity-50"
                   title={t("atlas.realm.deleteSpotTooltip")}
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -1112,8 +1145,9 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
             className="w-44 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] px-3 py-1.5 text-xs"
           />
           <button
+            disabled={savingSpots}
             onClick={() => void handleAddCustomSpot()}
-            className="rounded bg-[var(--bg-muted)] hover:bg-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium cursor-pointer"
+            className="rounded bg-[var(--bg-muted)] hover:bg-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
           >
             {t("atlas.realm.addButton")}
           </button>
