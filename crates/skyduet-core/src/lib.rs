@@ -582,6 +582,73 @@ mod tests {
     }
 
     #[test]
+    fn test_audio_sync_trigger_works_at_44100_48000_and_96000_hz() {
+        let f_anchor = midi_to_freq(65); // F4 (349.23Hz)
+        let anchor_time_ms = 3_000u64;
+        let user_offset_ms = -35i64;
+        let hit_time_ms = 1_200usize;
+        let total_sec = 3usize;
+
+        for sr in [44_100u32, 48_000, 96_000] {
+            let mut pcm = vec![0.0f32; (sr as usize) * total_sec];
+
+            // Inject broadband wind/rain ambience (amplitude 0.03)
+            let mut seed = 0x51A0_0001u64 ^ (sr as u64);
+            for s in &mut pcm {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let n = (((seed >> 33) as f64) / (u32::MAX as f64)) * 2.0 - 1.0;
+                *s = (n * 0.03) as f32;
+            }
+
+            // Inject anchor note at hit_time_ms = 1200ms with fundamental + 2nd harmonic
+            let hit_sample = (sr as usize * hit_time_ms) / 1000;
+            let note_len = (sr as usize) / 2;
+            for i in 0..note_len {
+                let t = (i as f64) / (sr as f64);
+                pcm[hit_sample + i] += (0.60 * (2.0 * PI * f_anchor * t).sin()
+                    + 0.15 * (2.0 * PI * 2.0 * f_anchor * t).sin())
+                    as f32;
+            }
+
+            let trigger = AudioSyncTrigger::new(f_anchor, anchor_time_ms, user_offset_ms, sr);
+            let hit = trigger
+                .scan_stream(&pcm)
+                .unwrap_or_else(|| panic!("must trigger on anchor note at {} Hz", sr));
+
+            assert!(
+                (hit.clock_hit_ms as i64 - hit_time_ms as i64).abs() <= 20,
+                "at {} Hz expected hit near {}ms, got {}ms",
+                sr,
+                hit_time_ms,
+                hit.clock_hit_ms
+            );
+
+            let expected_origin_exact =
+                (hit.clock_hit_ms as i64) - (anchor_time_ms as i64) + user_offset_ms;
+            assert_eq!(hit.clock_origin_ms, expected_origin_exact);
+            let expected_origin_nominal =
+                (hit_time_ms as i64) - (anchor_time_ms as i64) + user_offset_ms;
+            assert!(
+                (hit.clock_origin_ms - expected_origin_nominal).abs() <= 20,
+                "at {} Hz expected clock_origin_ms near {}ms, got {}ms",
+                sr,
+                expected_origin_nominal,
+                hit.clock_origin_ms
+            );
+
+            // Regression check: a hardcoded 48kHz trigger must fail on 96kHz audio
+            if sr == 96_000 {
+                let wrong_sr_trigger =
+                    AudioSyncTrigger::new(f_anchor, anchor_time_ms, user_offset_ms, 48_000);
+                assert!(
+                    wrong_sr_trigger.scan_stream(&pcm).is_none(),
+                    "hardcoded 48kHz trigger should not falsely match 96kHz anchor audio"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_handpan_pitched_8key_mapping() {
         let reg = InstrumentRegistry::load_embedded().unwrap();
         let handpan = reg.get("handpan_sanctuary").unwrap();

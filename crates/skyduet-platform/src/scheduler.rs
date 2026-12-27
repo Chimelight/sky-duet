@@ -113,6 +113,10 @@ fn next_signed_jitter(state: &mut u64, max_abs: u64) -> i64 {
     (centered * (max_abs as f64)).round() as i64
 }
 
+const MAX_WAIT_SLICE: Duration = Duration::from_millis(12);
+const FINE_SPIN_WINDOW: Duration = Duration::from_millis(3);
+const SPIN_MARGIN: Duration = Duration::from_millis(2);
+
 /// High-precision playback runner with instant stop, focus guard, and zero-stuck-key guarantee.
 #[allow(clippy::too_many_arguments)]
 pub fn run_timeline_blocking<D: KeyOutputDriver>(
@@ -128,32 +132,37 @@ pub fn run_timeline_blocking<D: KeyOutputDriver>(
     let mut origin = Instant::now();
     let mut idx = 0usize;
 
-    while idx < actions.len() {
-        if stop_flag.load(Ordering::Relaxed) {
-            guard.release_all_pressed();
-            if let Some(ak) = live_active_keys {
-                if let Ok(mut set) = ak.lock() {
-                    set.clear();
-                }
+    let clear_live_keys = |live_keys: Option<&Arc<Mutex<BTreeSet<u8>>>>| {
+        if let Some(ak) = live_keys {
+            if let Ok(mut set) = ak.lock() {
+                set.clear();
             }
+        }
+    };
+
+    while idx < actions.len() {
+        if stop_flag.load(Ordering::Acquire) {
+            guard.release_all_pressed();
+            clear_live_keys(live_active_keys);
             return false;
         }
 
-        if pause_flag.load(Ordering::Relaxed)
+        if pause_flag.load(Ordering::Acquire)
             || (enforce_focus_guard && !guard.is_target_focused(target_process))
         {
             guard.release_all_pressed();
-            if let Some(ak) = live_active_keys {
-                if let Ok(mut set) = ak.lock() {
-                    set.clear();
-                }
-            }
+            clear_live_keys(live_active_keys);
             let paused_at = Instant::now();
-            while !stop_flag.load(Ordering::Relaxed)
-                && (pause_flag.load(Ordering::Relaxed)
+            while !stop_flag.load(Ordering::Acquire)
+                && (pause_flag.load(Ordering::Acquire)
                     || (enforce_focus_guard && !guard.is_target_focused(target_process)))
             {
-                thread::sleep(Duration::from_millis(15));
+                thread::sleep(MAX_WAIT_SLICE);
+            }
+            if stop_flag.load(Ordering::Acquire) {
+                guard.release_all_pressed();
+                clear_live_keys(live_active_keys);
+                return false;
             }
             // Shift origin forward by paused duration so playback resumes seamlessly
             origin += paused_at.elapsed();
@@ -165,11 +174,17 @@ pub fn run_timeline_blocking<D: KeyOutputDriver>(
         let now = Instant::now();
         if target_instant > now {
             let remaining = target_instant - now;
-            if remaining > Duration::from_millis(3) {
-                thread::sleep(remaining - Duration::from_millis(2));
+            if remaining > FINE_SPIN_WINDOW {
+                // Bounded short sleep slice so emergency stop, pause, and focus guard
+                // respond within <= 12ms even across multi-second rests or held notes.
+                let sleep_dur = (remaining - SPIN_MARGIN).min(MAX_WAIT_SLICE);
+                thread::sleep(sleep_dur);
             } else {
                 // Fine spin wait for sub-millisecond timing accuracy
-                while Instant::now() < target_instant && !stop_flag.load(Ordering::Relaxed) {
+                while Instant::now() < target_instant
+                    && !stop_flag.load(Ordering::Acquire)
+                    && !pause_flag.load(Ordering::Acquire)
+                {
                     std::hint::spin_loop();
                 }
             }
@@ -201,10 +216,288 @@ pub fn run_timeline_blocking<D: KeyOutputDriver>(
     }
 
     guard.release_all_pressed();
-    if let Some(ak) = live_active_keys {
-        if let Ok(mut set) = ak.lock() {
-            set.clear();
+    clear_live_keys(live_active_keys);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppSettings;
+    use crate::driver::MockPlatformDriver;
+
+    #[test]
+    fn test_scheduler_emergency_stop_interrupts_long_rest_promptly() {
+        let mut settings = AppSettings::default();
+        settings.humanize.enabled = false;
+        let events = vec![
+            MappedEvent {
+                time_ms: 0,
+                duration_ms: 5_000,
+                key_index: 0,
+                source_midi: Some(60),
+                was_folded: false,
+                was_accidental: false,
+                velocity: 100,
+            },
+            MappedEvent {
+                time_ms: 10_000,
+                duration_ms: 500,
+                key_index: 1,
+                source_midi: Some(62),
+                was_folded: false,
+                was_accidental: false,
+                velocity: 100,
+            },
+        ];
+
+        let actions = build_action_timeline(&events, &settings.keys_15, 1.0, &settings.humanize, 7);
+        let mock = MockPlatformDriver::new();
+        let guard = SafeKeyGuard::new(mock.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
+        let active_keys = Arc::new(Mutex::new(BTreeSet::new()));
+
+        let stop_trigger = Arc::clone(&stop);
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            let sent_at = Instant::now();
+            stop_trigger.store(true, Ordering::SeqCst);
+            sent_at
+        });
+
+        let started_at = Instant::now();
+        let completed = run_timeline_blocking(
+            &actions,
+            &guard,
+            &stop,
+            &pause,
+            false,
+            "Sky.exe",
+            Some(&active_keys),
+            None,
+        );
+        let stopped_at = Instant::now();
+        let stop_sent_at = stopper.join().expect("stopper thread joined");
+        let stop_latency = stopped_at.saturating_duration_since(stop_sent_at);
+
+        assert!(!completed, "playback must report stopped");
+        assert!(
+            stop_latency < Duration::from_millis(150),
+            "emergency stop should exit in < 150ms, got {:?}",
+            stop_latency
+        );
+        assert!(
+            started_at.elapsed() < Duration::from_millis(500),
+            "scheduler should not block for the 5s note duration"
+        );
+        assert_eq!(guard.pressed_count(), 0, "zero stuck keys after stop");
+        assert!(
+            active_keys.lock().unwrap().is_empty(),
+            "live active keys must be cleared after stop"
+        );
+
+        let recorded = mock.recorded_events();
+        let downs = recorded.iter().filter(|(_, is_down)| *is_down).count();
+        let ups = recorded.iter().filter(|(_, is_down)| !*is_down).count();
+        assert!(downs >= 1, "first key should have been pressed before stop");
+        assert_eq!(downs, ups, "every pressed key must have a matching key_up");
+    }
+
+    #[test]
+    fn test_scheduler_pause_and_focus_loss_release_keys_promptly() {
+        let mut settings = AppSettings::default();
+        settings.humanize.enabled = false;
+        let long_event = vec![MappedEvent {
+            time_ms: 0,
+            duration_ms: 5_000,
+            key_index: 0,
+            source_midi: Some(60),
+            was_folded: false,
+            was_accidental: false,
+            velocity: 100,
+        }];
+        let long_actions =
+            build_action_timeline(&long_event, &settings.keys_15, 1.0, &settings.humanize, 11);
+
+        // Case 1: Pause during a 5s sustained note releases held keys in < 150ms
+        {
+            let mock = MockPlatformDriver::new();
+            let guard = Arc::new(SafeKeyGuard::new(mock.clone()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let pause = Arc::new(AtomicBool::new(false));
+            let active_keys = Arc::new(Mutex::new(BTreeSet::new()));
+
+            let worker_actions = long_actions.clone();
+            let worker_guard = Arc::clone(&guard);
+            let worker_stop = Arc::clone(&stop);
+            let worker_pause = Arc::clone(&pause);
+            let worker_active = Arc::clone(&active_keys);
+
+            let handle = thread::spawn(move || {
+                run_timeline_blocking(
+                    &worker_actions,
+                    &worker_guard,
+                    &worker_stop,
+                    &worker_pause,
+                    false,
+                    "Sky.exe",
+                    Some(&worker_active),
+                    None,
+                )
+            });
+
+            let wait_press = Instant::now();
+            while guard.pressed_count() == 0 && wait_press.elapsed() < Duration::from_millis(200) {
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(guard.pressed_count(), 1, "key should be held before pause");
+
+            let paused_at = Instant::now();
+            pause.store(true, Ordering::SeqCst);
+            while (guard.pressed_count() > 0 || !active_keys.lock().unwrap().is_empty())
+                && paused_at.elapsed() < Duration::from_millis(500)
+            {
+                thread::sleep(Duration::from_millis(2));
+            }
+            let release_latency = paused_at.elapsed();
+            assert_eq!(guard.pressed_count(), 0, "pause must release held keys");
+            assert!(active_keys.lock().unwrap().is_empty());
+            assert!(
+                release_latency < Duration::from_millis(150),
+                "pause key release took {:?}, expected < 150ms",
+                release_latency
+            );
+
+            // Emergency stop while paused must also exit promptly
+            let stop_at = Instant::now();
+            stop.store(true, Ordering::SeqCst);
+            let completed = handle.join().expect("worker joined");
+            assert!(!completed);
+            assert!(
+                stop_at.elapsed() < Duration::from_millis(150),
+                "stop while paused took {:?}",
+                stop_at.elapsed()
+            );
+            assert_eq!(guard.pressed_count(), 0);
+        }
+
+        // Case 2: Focus loss during a 5s sustained note releases held keys in < 150ms
+        {
+            let mock = MockPlatformDriver::new();
+            let guard = Arc::new(SafeKeyGuard::new(mock.clone()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let pause = Arc::new(AtomicBool::new(false));
+            let active_keys = Arc::new(Mutex::new(BTreeSet::new()));
+
+            let worker_actions = long_actions.clone();
+            let worker_guard = Arc::clone(&guard);
+            let worker_stop = Arc::clone(&stop);
+            let worker_pause = Arc::clone(&pause);
+            let worker_active = Arc::clone(&active_keys);
+
+            let handle = thread::spawn(move || {
+                run_timeline_blocking(
+                    &worker_actions,
+                    &worker_guard,
+                    &worker_stop,
+                    &worker_pause,
+                    true,
+                    "Sky.exe",
+                    Some(&worker_active),
+                    None,
+                )
+            });
+
+            let wait_press = Instant::now();
+            while guard.pressed_count() == 0 && wait_press.elapsed() < Duration::from_millis(200) {
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(
+                guard.pressed_count(),
+                1,
+                "key should be held before focus loss"
+            );
+
+            let unfocused_at = Instant::now();
+            *mock.focused.lock().unwrap() = false;
+            while (guard.pressed_count() > 0 || !active_keys.lock().unwrap().is_empty())
+                && unfocused_at.elapsed() < Duration::from_millis(500)
+            {
+                thread::sleep(Duration::from_millis(2));
+            }
+            let release_latency = unfocused_at.elapsed();
+            assert_eq!(
+                guard.pressed_count(),
+                0,
+                "focus loss must release held keys"
+            );
+            assert!(active_keys.lock().unwrap().is_empty());
+            assert!(
+                release_latency < Duration::from_millis(150),
+                "focus loss key release took {:?}, expected < 150ms",
+                release_latency
+            );
+
+            let stop_at = Instant::now();
+            stop.store(true, Ordering::SeqCst);
+            let completed = handle.join().expect("worker joined");
+            assert!(!completed);
+            assert!(
+                stop_at.elapsed() < Duration::from_millis(150),
+                "stop while unfocused took {:?}",
+                stop_at.elapsed()
+            );
+            assert_eq!(guard.pressed_count(), 0);
+        }
+
+        // Case 3: Resuming from pause accurately compensates paused duration
+        {
+            let short_event = vec![MappedEvent {
+                time_ms: 0,
+                duration_ms: 120,
+                key_index: 0,
+                source_midi: Some(60),
+                was_folded: false,
+                was_accidental: false,
+                velocity: 100,
+            }];
+            let short_actions =
+                build_action_timeline(&short_event, &settings.keys_15, 1.0, &settings.humanize, 13);
+            let mock = MockPlatformDriver::new();
+            let guard = SafeKeyGuard::new(mock);
+            let stop = Arc::new(AtomicBool::new(false));
+            let pause = Arc::new(AtomicBool::new(false));
+
+            let pause_ctrl = Arc::clone(&pause);
+            let pauser = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(30));
+                pause_ctrl.store(true, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(120));
+                pause_ctrl.store(false, Ordering::SeqCst);
+            });
+
+            let started = Instant::now();
+            let completed = run_timeline_blocking(
+                &short_actions,
+                &guard,
+                &stop,
+                &pause,
+                false,
+                "Sky.exe",
+                None,
+                None,
+            );
+            let total_elapsed = started.elapsed();
+            pauser.join().expect("pauser joined");
+
+            assert!(completed);
+            assert_eq!(guard.pressed_count(), 0);
+            assert!(
+                total_elapsed >= Duration::from_millis(210),
+                "expected pause duration compensation (>= 210ms), got {:?}",
+                total_elapsed
+            );
         }
     }
-    true
 }

@@ -473,7 +473,7 @@ impl AudioSyncTrigger {
         let sr = self.sample_rate as usize;
         let frame_len = (sr * 25) / 1000; // 25ms analysis frame
         let hop_len = (sr * 10) / 1000; // 10ms hop step
-        if samples.len() < frame_len {
+        if frame_len < 2 || hop_len == 0 || samples.len() < frame_len {
             return None;
         }
 

@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -167,6 +169,44 @@ pub trait AudioLoopbackSource: Send + Sync {
         let _ = pre_action_delay_ms;
         on_stream_ready()?;
         self.capture_mono_pcm(device_id, duration_ms)
+    }
+
+    /// Continuously monitors loopback audio in `chunk_ms` windows up to `max_duration_ms`,
+    /// passing `(mono_pcm_chunk, actual_sample_rate)` to `on_chunk`.
+    /// Stops immediately and returns `Ok(())` when `on_chunk` returns `true` (trigger hit),
+    /// `stop_flag` is set, or `max_duration_ms` elapses.
+    ///
+    /// Default implementation loops `capture_mono_pcm` for Mock / non-Windows sources;
+    /// Windows WASAPI overrides this to keep a single `IAudioClient` stream open continuously.
+    fn monitor_mono_pcm_stream(
+        &self,
+        device_id: Option<&str>,
+        max_duration_ms: u64,
+        chunk_ms: u64,
+        stop_flag: &AtomicBool,
+        on_chunk: &mut dyn FnMut(&[f32], u32) -> bool,
+    ) -> Result<(), PlatformError> {
+        let step_ms = chunk_ms.max(20);
+        let start = Instant::now();
+        let max_dur = Duration::from_millis(max_duration_ms);
+        let mut simulated_elapsed_ms = 0u64;
+
+        while !stop_flag.load(Ordering::Acquire)
+            && start.elapsed() < max_dur
+            && simulated_elapsed_ms < max_duration_ms
+        {
+            let remaining_ms = max_duration_ms.saturating_sub(simulated_elapsed_ms);
+            let capture_ms = step_ms.min(remaining_ms).max(1);
+            let (pcm, sr) = self.capture_mono_pcm(device_id, capture_ms)?;
+            simulated_elapsed_ms = simulated_elapsed_ms.saturating_add(capture_ms);
+            if stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            if !pcm.is_empty() && on_chunk(&pcm, sr) {
+                break;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -357,6 +397,7 @@ pub mod windows_impl {
     use std::collections::VecDeque;
     use std::ffi::c_void;
     use std::mem::size_of;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
     use wasapi::{
         get_default_device, initialize_mta, DeviceCollection, Direction, SampleType, ShareMode,
@@ -675,16 +716,17 @@ pub mod windows_impl {
             let bytes_per_sample = ((bits / 8) as usize).max(1);
             let frame_bytes = channels * bytes_per_sample;
 
-            let (_def_time, min_time) = audio_client
+            let (def_time, min_time) = audio_client
                 .get_periods()
                 .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
+            let buffer_time = def_time.max(min_time);
 
             // Initializing a Render device with Direction::Capture activates WASAPI Loopback
             // using native mix format with autoconvert = false to avoid silent AUDCLNT_E_UNSUPPORTED_FORMAT.
             audio_client
                 .initialize_client(
                     &mix,
-                    min_time,
+                    buffer_time,
                     &Direction::Capture,
                     &ShareMode::Shared,
                     false,
@@ -808,6 +850,135 @@ pub mod windows_impl {
                 Some(on_stream_ready),
             )
         }
+
+        fn monitor_mono_pcm_stream(
+            &self,
+            device_id: Option<&str>,
+            max_duration_ms: u64,
+            chunk_ms: u64,
+            stop_flag: &AtomicBool,
+            on_chunk: &mut dyn FnMut(&[f32], u32) -> bool,
+        ) -> Result<(), PlatformError> {
+            if stop_flag.load(Ordering::Acquire) || max_duration_ms == 0 {
+                return Ok(());
+            }
+
+            let _ = initialize_mta();
+            let selected = device_id.and_then(|target_id| {
+                let collection = DeviceCollection::new(&Direction::Render).ok()?;
+                let found = (&collection)
+                    .into_iter()
+                    .flatten()
+                    .find(|dev| dev.get_id().ok().as_deref() == Some(target_id));
+                found
+            });
+            let device = match selected {
+                Some(dev) => dev,
+                None => get_default_device(&Direction::Render)
+                    .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?,
+            };
+            let mut audio_client = device
+                .get_iaudioclient()
+                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
+
+            // Query device's native mix format once for the entire monitoring session
+            let mix = audio_client
+                .get_mixformat()
+                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
+            let channels = (mix.get_nchannels() as usize).max(1);
+            let sr = mix.get_samplespersec();
+            if sr == 0 {
+                return Err(PlatformError::AudioLoopback(
+                    "WASAPI mix format returned 0 Hz sample rate".to_string(),
+                ));
+            }
+            let bits = mix.get_bitspersample();
+            let is_float = matches!(
+                mix.get_subformat().unwrap_or(SampleType::Float),
+                SampleType::Float
+            );
+            let bytes_per_sample = ((bits / 8) as usize).max(1);
+            let frame_bytes = channels * bytes_per_sample;
+
+            let (def_time, min_time) = audio_client
+                .get_periods()
+                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
+            let buffer_time = def_time.max(min_time);
+
+            // Single continuous WASAPI loopback client initialization (no per-chunk teardown)
+            audio_client
+                .initialize_client(
+                    &mix,
+                    buffer_time,
+                    &Direction::Capture,
+                    &ShareMode::Shared,
+                    false,
+                )
+                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
+            let event = audio_client
+                .set_get_eventhandle()
+                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
+            let capture_client = audio_client
+                .get_audiocaptureclient()
+                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
+
+            audio_client
+                .start_stream()
+                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
+
+            let effective_chunk_ms = chunk_ms.max(20);
+            let chunk_samples =
+                ((sr as u64).saturating_mul(effective_chunk_ms) / 1000).max(1) as usize;
+            let flush_interval = Duration::from_millis(effective_chunk_ms);
+            let deadline = Instant::now() + Duration::from_millis(max_duration_ms);
+
+            let mut raw_queue: VecDeque<u8> = VecDeque::new();
+            let mut scratch: Vec<u8> = Vec::new();
+            let mut chunk_buf: Vec<f32> = Vec::with_capacity(chunk_samples * 2);
+            let mut last_flush = Instant::now();
+            let mut hit_found = false;
+
+            while !stop_flag.load(Ordering::Acquire) && Instant::now() < deadline {
+                let _ = event.wait_for_event(15);
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+
+                let _ = capture_client.read_from_device_to_deque(&mut raw_queue);
+                let avail_frames = raw_queue.len() / frame_bytes;
+                if avail_frames > 0 {
+                    let take_bytes = avail_frames * frame_bytes;
+                    scratch.clear();
+                    scratch.reserve(take_bytes);
+                    for _ in 0..take_bytes {
+                        if let Some(b) = raw_queue.pop_front() {
+                            scratch.push(b);
+                        }
+                    }
+                    let mono = downmix_pcm_bytes_to_mono(&scratch, channels, bits, is_float);
+                    chunk_buf.extend(mono);
+                }
+
+                let should_emit = chunk_buf.len() >= chunk_samples
+                    || (!chunk_buf.is_empty() && last_flush.elapsed() >= flush_interval);
+                if should_emit {
+                    let hit = on_chunk(&chunk_buf, sr);
+                    chunk_buf.clear();
+                    last_flush = Instant::now();
+                    if hit {
+                        hit_found = true;
+                        break;
+                    }
+                }
+            }
+
+            if !hit_found && !stop_flag.load(Ordering::Acquire) && !chunk_buf.is_empty() {
+                let _ = on_chunk(&chunk_buf, sr);
+            }
+
+            let _ = audio_client.stop_stream();
+            Ok(())
+        }
     }
 }
 
@@ -895,5 +1066,67 @@ mod tests {
         *mock.mock_focus_error.lock().unwrap() = None;
         guard.focus_target_window("Sky.exe").unwrap();
         assert!(guard.is_target_focused("Sky.exe"));
+    }
+
+    #[test]
+    fn test_monitor_mono_pcm_stream_stops_on_hit_and_reports_sample_rate() {
+        let mock = MockPlatformDriver::new();
+        let stop = AtomicBool::new(false);
+        let mut chunk_count = 0usize;
+        let mut observed_sr = 0u32;
+        let mut observed_samples = 0usize;
+
+        mock.monitor_mono_pcm_stream(None, 2_000, 80, &stop, &mut |pcm, sr| {
+            chunk_count += 1;
+            observed_sr = sr;
+            observed_samples += pcm.len();
+            chunk_count >= 2
+        })
+        .expect("stream monitor succeeds");
+
+        assert_eq!(
+            chunk_count, 2,
+            "must stop immediately once on_chunk returns true"
+        );
+        assert_eq!(observed_sr, 48_000);
+        assert!(observed_samples > 0);
+    }
+
+    #[test]
+    fn test_monitor_mono_pcm_stream_respects_stop_flag_and_max_duration() {
+        let mock = MockPlatformDriver::new();
+
+        // 1. Pre-set stop_flag skips capture completely
+        let pre_stopped = AtomicBool::new(true);
+        let mut calls = 0usize;
+        mock.monitor_mono_pcm_stream(None, 1_000, 80, &pre_stopped, &mut |_pcm, _sr| {
+            calls += 1;
+            false
+        })
+        .expect("pre-stopped monitor returns Ok");
+        assert_eq!(calls, 0);
+
+        // 2. Setting stop_flag inside callback exits immediately without extra chunks
+        let stop_mid = AtomicBool::new(false);
+        let mut mid_calls = 0usize;
+        mock.monitor_mono_pcm_stream(None, 5_000, 80, &stop_mid, &mut |_pcm, _sr| {
+            mid_calls += 1;
+            if mid_calls == 3 {
+                stop_mid.store(true, Ordering::SeqCst);
+            }
+            false
+        })
+        .expect("mid-stopped monitor returns Ok");
+        assert_eq!(mid_calls, 3);
+
+        // 3. Reaches max_duration_ms cleanly when callback never matches
+        let never_stop = AtomicBool::new(false);
+        let mut total_chunks = 0usize;
+        mock.monitor_mono_pcm_stream(None, 320, 80, &never_stop, &mut |_pcm, _sr| {
+            total_chunks += 1;
+            false
+        })
+        .expect("timed-out monitor returns Ok");
+        assert_eq!(total_chunks, 4);
     }
 }
