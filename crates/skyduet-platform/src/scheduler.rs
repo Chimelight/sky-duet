@@ -2,7 +2,7 @@ use crate::config::HumanizeConfig;
 use crate::driver::{KeyOutputDriver, SafeKeyGuard};
 use serde::{Deserialize, Serialize};
 use skyduet_core::model::MappedEvent;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -48,8 +48,16 @@ pub fn build_action_timeline(
     humanize: &HumanizeConfig,
     seed: u64,
 ) -> Vec<ScheduledAction> {
+    struct ScheduledNote {
+        key_index: u8,
+        key_label: String,
+        down_t: u64,
+        up_t: u64,
+        dropped: bool,
+    }
+
     let sp = speed.clamp(0.25, 2.0);
-    let mut actions = Vec::with_capacity(events.len() * 2);
+    let mut notes = Vec::with_capacity(events.len());
     let mut rng = seed ^ 0xA5A5_5A5A_1234_5678;
 
     let mut prev_time = u64::MAX;
@@ -81,16 +89,56 @@ pub fn build_action_timeline(
         let down_t = start_ms as u64;
         let up_t = (start_ms + dur_ms) as u64;
 
-        actions.push(ScheduledAction {
-            time_ms: down_t,
+        notes.push(ScheduledNote {
             key_index: ev.key_index,
             key_label: label.clone(),
+            down_t,
+            up_t,
+            dropped: false,
+        });
+    }
+
+    // Group scheduled notes by key_index and guarantee that for consecutive events on the same
+    // key, `cur.up_t <= next.down_t` (so KeyUp of cur never lands after KeyDown of next even
+    // under tight spacing, high speed, or humanization jitter).
+    let mut by_key: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
+    for (idx, note) in notes.iter().enumerate() {
+        by_key.entry(note.key_index).or_default().push(idx);
+    }
+
+    for indices in by_key.values_mut() {
+        indices.sort_by_key(|&i| (notes[i].down_t, notes[i].up_t));
+        for pair in indices.windows(2) {
+            let cur_idx = pair[0];
+            let next_idx = pair[1];
+            let cur_down = notes[cur_idx].down_t;
+            let next_down = notes[next_idx].down_t;
+            if cur_down == next_down {
+                // Coalesce simultaneous same-key starts (e.g. from humanize jitter) to avoid
+                // emitting an orphan KeyUp before KeyDown at the same timestamp.
+                notes[next_idx].up_t = notes[next_idx].up_t.max(notes[cur_idx].up_t);
+                notes[cur_idx].dropped = true;
+            } else {
+                notes[cur_idx].up_t = notes[cur_idx].up_t.min(next_down).max(cur_down);
+            }
+        }
+    }
+
+    let mut actions = Vec::with_capacity(notes.len() * 2);
+    for note in notes {
+        if note.dropped {
+            continue;
+        }
+        actions.push(ScheduledAction {
+            time_ms: note.down_t,
+            key_index: note.key_index,
+            key_label: note.key_label.clone(),
             is_down: true,
         });
         actions.push(ScheduledAction {
-            time_ms: up_t,
-            key_index: ev.key_index,
-            key_label: label.clone(),
+            time_ms: note.up_t,
+            key_index: note.key_index,
+            key_label: note.key_label,
             is_down: false,
         });
     }
@@ -499,5 +547,112 @@ mod tests {
                 total_elapsed
             );
         }
+    }
+
+    #[test]
+    fn test_build_action_timeline_caps_same_key_up_before_next_down_under_tight_spacing_and_high_speed(
+    ) {
+        let mut settings = AppSettings::default();
+        settings.humanize.enabled = false;
+
+        // Case 1: Tight 15ms spacing at speed = 1.0 (ev0 dur=15ms would previously be inflated to 25ms,
+        // causing KeyUp(ev0) at 125ms to cut off ev1's long sustain starting at 115ms!).
+        let tight_events = vec![
+            MappedEvent {
+                time_ms: 100,
+                duration_ms: 15,
+                key_index: 0,
+                source_midi: Some(60),
+                was_folded: false,
+                was_accidental: false,
+                velocity: 100,
+            },
+            MappedEvent {
+                time_ms: 115,
+                duration_ms: 1_000,
+                key_index: 0,
+                source_midi: Some(60),
+                was_folded: false,
+                was_accidental: false,
+                velocity: 100,
+            },
+        ];
+
+        let actions_1x =
+            build_action_timeline(&tight_events, &settings.keys_15, 1.0, &settings.humanize, 1);
+        assert_eq!(actions_1x.len(), 4);
+        assert_eq!((actions_1x[0].time_ms, actions_1x[0].is_down), (100, true));
+        assert_eq!((actions_1x[1].time_ms, actions_1x[1].is_down), (115, false));
+        assert_eq!((actions_1x[2].time_ms, actions_1x[2].is_down), (115, true));
+        assert_eq!(
+            (actions_1x[3].time_ms, actions_1x[3].is_down),
+            (1115, false)
+        );
+        assert!(actions_1x[1].time_ms <= actions_1x[2].time_ms);
+
+        // Case 2: 40ms spacing at speed = 2.0 -> scaled span is 20ms (< 25ms min duration!).
+        // KeyUp(ev0) must be capped to 70ms and ordered BEFORE KeyDown(ev1) at 70ms.
+        let fast_events = vec![
+            MappedEvent {
+                time_ms: 100,
+                duration_ms: 40,
+                key_index: 3,
+                source_midi: Some(65),
+                was_folded: false,
+                was_accidental: false,
+                velocity: 96,
+            },
+            MappedEvent {
+                time_ms: 140,
+                duration_ms: 800,
+                key_index: 3,
+                source_midi: Some(65),
+                was_folded: false,
+                was_accidental: false,
+                velocity: 96,
+            },
+        ];
+
+        let actions_2x =
+            build_action_timeline(&fast_events, &settings.keys_15, 2.0, &settings.humanize, 2);
+        assert_eq!(actions_2x.len(), 4);
+        assert_eq!((actions_2x[0].time_ms, actions_2x[0].is_down), (50, true));
+        assert_eq!((actions_2x[1].time_ms, actions_2x[1].is_down), (70, false));
+        assert_eq!((actions_2x[2].time_ms, actions_2x[2].is_down), (70, true));
+        assert_eq!((actions_2x[3].time_ms, actions_2x[3].is_down), (470, false));
+        assert!(actions_2x[1].time_ms <= actions_2x[2].time_ms);
+
+        // Case 3: With humanization enabled on tight same-key notes, KeyDown/KeyUp must still
+        // strictly alternate (never two KeyDowns in a row or KeyUp cutting into next sustain).
+        settings.humanize.enabled = true;
+        settings.humanize.onset_jitter_ms = 12;
+        settings.humanize.duration_jitter_ms = 10;
+        let actions_hum = build_action_timeline(
+            &tight_events,
+            &settings.keys_15,
+            2.0,
+            &settings.humanize,
+            99,
+        );
+        let mut held = false;
+        for act in &actions_hum {
+            assert_eq!(act.key_index, 0);
+            if act.is_down {
+                assert!(
+                    !held,
+                    "KeyDown emitted while key was already held: {:?}",
+                    actions_hum
+                );
+                held = true;
+            } else {
+                assert!(
+                    held,
+                    "KeyUp emitted while key was not held: {:?}",
+                    actions_hum
+                );
+                held = false;
+            }
+        }
+        assert!(!held, "all pressed keys must be released");
     }
 }

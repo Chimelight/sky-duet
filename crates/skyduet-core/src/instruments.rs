@@ -53,7 +53,7 @@ impl InstrumentRegistry {
         self.by_id.insert(profile.id.clone(), profile);
     }
 
-    fn legacy_alias(id: &str) -> Option<&'static str> {
+    pub fn legacy_alias(id: &str) -> Option<&'static str> {
         match id {
             "piano_rhythm" => Some("guitar_rhythm"),
             "harp_bass" => Some("harp_fledgling"),
@@ -142,4 +142,36 @@ pub fn default_gm_drum_map() -> BTreeMap<u8, u8> {
     map.insert(50, 7);
     map.insert(51, 7);
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bells_max_midi_c_matches_custom_pitches_top_note() {
+        let reg = InstrumentRegistry::load_embedded().expect("load embedded instruments");
+        for id in ["bell_small", "bell_large"] {
+            let bell = reg.get(id).expect("bell instrument must exist");
+            assert_eq!(bell.min_midi_c, 72, "{} minMidiC should be 72", id);
+            assert_eq!(
+                bell.max_midi_c, 84,
+                "{} maxMidiC must be 84 to match customPitchesC top note",
+                id
+            );
+            assert_eq!(
+                bell.custom_pitches_c.as_deref().and_then(|p| p.last()),
+                Some(&84)
+            );
+        }
+    }
+
+    #[test]
+    fn test_legacy_alias_public_lookup() {
+        assert_eq!(
+            InstrumentRegistry::legacy_alias("drum_large"),
+            Some("drum_fortune")
+        );
+        assert_eq!(InstrumentRegistry::legacy_alias("drum_fortune"), None);
+    }
 }

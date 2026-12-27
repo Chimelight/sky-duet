@@ -131,15 +131,67 @@ pub fn duplicate_track(source: &Track, new_id: &str, new_name: &str) -> Track {
     copy
 }
 
-/// Merges multiple pitched tracks into one combined track preserving all source notes.
-pub fn merge_tracks(tracks: &[&Track], new_id: &str, new_name: &str) -> Track {
+/// Merges multiple compatible tracks (either all pitched or all GM percussion) into one
+/// combined track preserving all source notes. Mixing pitched and percussion tracks is rejected.
+pub fn merge_tracks(tracks: &[&Track], new_id: &str, new_name: &str) -> Result<Track, String> {
+    if tracks.is_empty() {
+        return Err("无法合并：至少需要选择一条轨道".to_string());
+    }
+
+    let has_pitched = tracks.iter().any(|t| t.source_kind == SourceKind::Pitched);
+    let has_percussion = tracks
+        .iter()
+        .any(|t| t.source_kind == SourceKind::GmPercussion);
+
+    if has_pitched && has_percussion {
+        return Err(
+            "无法合并：打击乐轨道（GmPercussion）与旋律/和声轨道（Pitched）不能混合合并"
+                .to_string(),
+        );
+    }
+
+    if has_percussion {
+        let mut all_notes: Vec<SourceNote> = tracks
+            .iter()
+            .flat_map(|t| t.source_notes.iter().cloned())
+            .collect();
+        all_notes.sort_by_key(|n| (n.time_ms, n.gm_drum.unwrap_or(0), n.midi.unwrap_or(0)));
+
+        let first = tracks[0];
+        let mode = MappingMode::GmDrum8Key;
+        let target_instrument_id = if first.mapping.target_instrument_id.trim().is_empty() {
+            "drum_prophecy".to_string()
+        } else {
+            first.mapping.target_instrument_id.clone()
+        };
+
+        return Ok(Track {
+            id: new_id.to_string(),
+            name: new_name.to_string(),
+            source_kind: SourceKind::GmPercussion,
+            role: TrackRole::Percussion,
+            record_order: 1,
+            is_anchor_track: true,
+            muted: false,
+            mapping: TrackMapping {
+                mode,
+                target_instrument_id,
+                octave_shift: 0,
+                drum_simplify_level: first.mapping.drum_simplify_level,
+                drum_map: first.mapping.drum_map.clone(),
+                melody_to_drum_strategy: None,
+            },
+            source_notes: all_notes,
+        });
+    }
+
     let mut all_notes: Vec<SourceNote> = tracks
         .iter()
         .flat_map(|t| t.source_notes.iter().cloned())
         .collect();
     all_notes.sort_by_key(|n| (n.time_ms, n.midi.unwrap_or(0)));
 
-    Track {
+    Ok(Track {
         id: new_id.to_string(),
         name: new_name.to_string(),
         source_kind: SourceKind::Pitched,
@@ -156,7 +208,7 @@ pub fn merge_tracks(tracks: &[&Track], new_id: &str, new_name: &str) -> Track {
             melody_to_drum_strategy: None,
         },
         source_notes: all_notes,
-    }
+    })
 }
 
 /// Combines selected pitched tracks into a single clean solo track for Public Live Full-Song mode.
@@ -274,4 +326,113 @@ fn pick_melody_index(cluster: &[SourceNote], prev_melody: Option<i16>) -> usize 
         }
     }
     best_idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::DrumSimplifyLevel;
+
+    fn make_pitched_track(id: &str, midi: u8, time_ms: u64) -> Track {
+        Track {
+            id: id.to_string(),
+            name: format!("Pitched {}", id),
+            source_kind: SourceKind::Pitched,
+            role: TrackRole::Melody,
+            record_order: 1,
+            is_anchor_track: false,
+            muted: false,
+            mapping: TrackMapping {
+                mode: MappingMode::Melody15Key,
+                target_instrument_id: "piano_standard".to_string(),
+                octave_shift: 0,
+                drum_simplify_level: None,
+                drum_map: None,
+                melody_to_drum_strategy: None,
+            },
+            source_notes: vec![SourceNote {
+                time_ms,
+                duration_ms: 300,
+                midi: Some(midi),
+                gm_drum: None,
+                velocity: 100,
+            }],
+        }
+    }
+
+    fn make_drum_track(id: &str, instrument_id: &str, gm_drum: u8, time_ms: u64) -> Track {
+        Track {
+            id: id.to_string(),
+            name: format!("Drum {}", id),
+            source_kind: SourceKind::GmPercussion,
+            role: TrackRole::Percussion,
+            record_order: 2,
+            is_anchor_track: false,
+            muted: false,
+            mapping: TrackMapping {
+                mode: MappingMode::GmDrum8Key,
+                target_instrument_id: instrument_id.to_string(),
+                octave_shift: 0,
+                drum_simplify_level: Some(DrumSimplifyLevel::Full),
+                drum_map: None,
+                melody_to_drum_strategy: None,
+            },
+            source_notes: vec![SourceNote {
+                time_ms,
+                duration_ms: 80,
+                midi: None,
+                gm_drum: Some(gm_drum),
+                velocity: 110,
+            }],
+        }
+    }
+
+    #[test]
+    fn test_merge_tracks_rejects_mixed_pitched_and_percussion() {
+        let piano = make_pitched_track("t_piano", 60, 0);
+        let drum = make_drum_track("t_drum", "drum_fortune", 36, 100);
+
+        let err = merge_tracks(&[&piano, &drum], "merged_1", "合并轨道")
+            .expect_err("mixing pitched and percussion tracks must fail instead of dropping drums");
+        assert!(err.contains("打击乐"));
+    }
+
+    #[test]
+    fn test_merge_tracks_all_percussion_preserves_kind_mode_instrument_and_notes() {
+        let drum_a = make_drum_track("t_drum_a", "drum_fortune", 36, 200);
+        let drum_b = make_drum_track("t_drum_b", "drum_prophecy", 38, 100);
+
+        let merged = merge_tracks(&[&drum_a, &drum_b], "merged_drums", "合鼓轨")
+            .expect("merging percussion tracks must succeed");
+        assert_eq!(merged.source_kind, SourceKind::GmPercussion);
+        assert_eq!(merged.role, TrackRole::Percussion);
+        assert_eq!(merged.mapping.mode, MappingMode::GmDrum8Key);
+        assert_eq!(merged.mapping.target_instrument_id, "drum_fortune");
+        assert_eq!(
+            merged.mapping.drum_simplify_level,
+            Some(DrumSimplifyLevel::Full)
+        );
+        assert_eq!(merged.source_notes.len(), 2);
+        assert_eq!(merged.source_notes[0].time_ms, 100);
+        assert_eq!(merged.source_notes[0].gm_drum, Some(38));
+        assert_eq!(merged.source_notes[1].time_ms, 200);
+        assert_eq!(merged.source_notes[1].gm_drum, Some(36));
+    }
+
+    #[test]
+    fn test_merge_tracks_all_pitched_and_empty_rejection() {
+        let p1 = make_pitched_track("p1", 64, 300);
+        let p2 = make_pitched_track("p2", 60, 100);
+
+        let merged = merge_tracks(&[&p1, &p2], "merged_pitched", "合并旋律")
+            .expect("merging pitched tracks must succeed");
+        assert_eq!(merged.source_kind, SourceKind::Pitched);
+        assert_eq!(merged.mapping.mode, MappingMode::Melody15Key);
+        assert_eq!(merged.mapping.target_instrument_id, "piano_standard");
+        assert_eq!(merged.source_notes.len(), 2);
+        assert_eq!(merged.source_notes[0].midi, Some(60));
+        assert_eq!(merged.source_notes[1].midi, Some(64));
+
+        assert!(merge_tracks(&[], "empty", "空").is_err());
+    }
 }

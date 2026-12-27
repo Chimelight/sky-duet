@@ -1,11 +1,11 @@
 use crate::driver::PlatformError;
 use serde::{Deserialize, Serialize};
-use skyduet_core::instruments::default_gm_drum_map;
+use skyduet_core::instruments::{default_gm_drum_map, InstrumentRegistry};
 use skyduet_core::model::{PlayMode, SkyDuetProject, KEY_NAMES};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,6 +13,127 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
 pub const MAX_PROJECT_TITLE_CHARS: usize = 120;
 static PROJECT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct TempFileCleanup<'a> {
+    path: &'a Path,
+    active: bool,
+}
+
+impl Drop for TempFileCleanup<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            existing_file_name: *const u16,
+            new_file_name: *const u16,
+            flags: u32,
+        ) -> i32;
+    }
+
+    let src_wide: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_wide: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: Both slices are valid NUL-terminated UTF-16 buffers alive for the duration of the call.
+    let ok = unsafe {
+        MoveFileExW(
+            src_wide.as_ptr(),
+            dst_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
+}
+
+fn atomic_parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Atomically writes `bytes` to `path` by writing to a unique temporary file in the same
+/// directory, syncing it to disk, and replacing `path` atomically.
+/// On Windows, uses Win32 `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`.
+/// Cleans up the temporary file if any error occurs.
+pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = atomic_parent_dir(path);
+    fs::create_dir_all(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("file");
+
+    let pid = std::process::id();
+    let mut created = None;
+    for _ in 0..128 {
+        let seq = ATOMIC_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{}.{}.{}.tmp", file_name, pid, seq));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((file, candidate));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    let (mut file, tmp_path) = created.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary file for atomic write",
+        )
+    })?;
+
+    let mut cleanup = TempFileCleanup {
+        path: &tmp_path,
+        active: true,
+    };
+
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+
+    replace_file_atomic(&tmp_path, path)?;
+    cleanup.active = false;
+    Ok(())
+}
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -50,17 +171,18 @@ fn format_utc_timestamp(epoch_ms: u64) -> String {
     )
 }
 
-fn sanitize_id(raw: &str) -> Result<String, PlatformError> {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect();
-    if cleaned.is_empty() {
-        return Err(PlatformError::Storage(
-            "project_id contains no valid filename characters".to_string(),
-        ));
+fn validate_project_id(raw: &str) -> Result<&str, PlatformError> {
+    if raw.is_empty()
+        || !raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(PlatformError::Storage(format!(
+            "invalid project_id '{}': only ASCII alphanumeric, '_' and '-' are allowed",
+            raw
+        )));
     }
-    Ok(cleaned)
+    Ok(raw)
 }
 
 fn normalize_project_title(raw: &str) -> Result<String, PlatformError> {
@@ -219,9 +341,9 @@ impl ProjectStore {
 
     /// Returns the canonical absolute path of `projects/<id>.skyduet` if the ID is valid and the file exists.
     pub fn project_file_path(&self, project_id: &str) -> Option<PathBuf> {
+        let safe_id = validate_project_id(project_id).ok()?;
         let _guard = self.lock.lock().ok()?;
-        let safe_id = sanitize_id(project_id).ok()?;
-        let path = self.raw_project_file_path(&safe_id);
+        let path = self.raw_project_file_path(safe_id);
         if !path.is_file() {
             return None;
         }
@@ -244,9 +366,8 @@ impl ProjectStore {
     }
 
     fn write_index_unlocked(&self, index: &ProjectIndexFile) -> Result<(), PlatformError> {
-        fs::create_dir_all(&self.projects_dir)?;
         let json = serde_json::to_string_pretty(index)?;
-        fs::write(self.index_path(), json)?;
+        write_file_atomic(&self.index_path(), json.as_bytes())?;
         Ok(())
     }
 
@@ -265,22 +386,22 @@ impl ProjectStore {
         project: &SkyDuetProject,
         best_key_name: &str,
     ) -> Result<SavedProjectMeta, PlatformError> {
+        let safe_id = match project_id {
+            Some(id) => validate_project_id(id)?.to_string(),
+            None => {
+                let seq = PROJECT_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+                format!("proj_{}_{}", now_epoch_ms(), seq)
+            }
+        };
+
         let _guard = self
             .lock
             .lock()
             .map_err(|e| PlatformError::Storage(e.to_string()))?;
         fs::create_dir_all(&self.projects_dir)?;
 
-        let safe_id = match project_id {
-            Some(id) if !id.trim().is_empty() => sanitize_id(id)?,
-            _ => {
-                let seq = PROJECT_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-                format!("proj_{}_{}", now_epoch_ms(), seq)
-            }
-        };
-
         let proj_json = serde_json::to_string_pretty(project)?;
-        fs::write(self.raw_project_file_path(&safe_id), proj_json)?;
+        write_file_atomic(&self.raw_project_file_path(&safe_id), proj_json.as_bytes())?;
 
         let mut index = self.read_index_unlocked();
         let existing_favorite = index
@@ -319,20 +440,20 @@ impl ProjectStore {
             .lock()
             .map_err(|e| PlatformError::Storage(e.to_string()))?;
         let mut index = self.read_index_unlocked();
-        index
-            .projects
-            .retain(|m| self.raw_project_file_path(&m.id).exists());
+        index.projects.retain(|m| {
+            validate_project_id(&m.id).is_ok() && self.raw_project_file_path(&m.id).exists()
+        });
         Self::sort_metas(&mut index.projects);
         Ok(index.projects)
     }
 
     pub fn load_project(&self, project_id: &str) -> Result<SkyDuetProject, PlatformError> {
+        let safe_id = validate_project_id(project_id)?;
         let _guard = self
             .lock
             .lock()
             .map_err(|e| PlatformError::Storage(e.to_string()))?;
-        let safe_id = sanitize_id(project_id)?;
-        let path = self.raw_project_file_path(&safe_id);
+        let path = self.raw_project_file_path(safe_id);
         let raw = fs::read_to_string(&path).map_err(|e| {
             PlatformError::Storage(format!("failed to read project '{}': {}", safe_id, e))
         })?;
@@ -341,12 +462,12 @@ impl ProjectStore {
     }
 
     pub fn delete_project(&self, project_id: &str) -> Result<Vec<SavedProjectMeta>, PlatformError> {
+        let safe_id = validate_project_id(project_id)?;
         let _guard = self
             .lock
             .lock()
             .map_err(|e| PlatformError::Storage(e.to_string()))?;
-        let safe_id = sanitize_id(project_id)?;
-        let path = self.raw_project_file_path(&safe_id);
+        let path = self.raw_project_file_path(safe_id);
         if path.exists() {
             fs::remove_file(path)?;
         }
@@ -361,11 +482,11 @@ impl ProjectStore {
         &self,
         project_id: &str,
     ) -> Result<Vec<SavedProjectMeta>, PlatformError> {
+        let safe_id = validate_project_id(project_id)?;
         let _guard = self
             .lock
             .lock()
             .map_err(|e| PlatformError::Storage(e.to_string()))?;
-        let safe_id = sanitize_id(project_id)?;
         let mut index = self.read_index_unlocked();
         let entry = index
             .projects
@@ -384,20 +505,14 @@ impl ProjectStore {
         new_title: &str,
     ) -> Result<(SkyDuetProject, SavedProjectMeta, Vec<SavedProjectMeta>), PlatformError> {
         let normalized_title = normalize_project_title(new_title)?;
-        let safe_id = sanitize_id(project_id)?;
-        if safe_id != project_id {
-            return Err(PlatformError::Storage(format!(
-                "invalid project_id '{}': only ASCII alphanumeric, '_' and '-' are allowed",
-                project_id
-            )));
-        }
+        let safe_id = validate_project_id(project_id)?;
 
         let _guard = self
             .lock
             .lock()
             .map_err(|e| PlatformError::Storage(e.to_string()))?;
 
-        let path = self.raw_project_file_path(&safe_id);
+        let path = self.raw_project_file_path(safe_id);
         if !path.is_file() {
             return Err(PlatformError::Storage(format!(
                 "project '{}' not found",
@@ -412,7 +527,7 @@ impl ProjectStore {
         project.meta.title = normalized_title.clone();
 
         let proj_json = serde_json::to_string_pretty(&project)?;
-        fs::write(&path, proj_json)?;
+        write_file_atomic(&path, proj_json.as_bytes())?;
 
         let mut index = self.read_index_unlocked();
         let now = now_epoch_ms();
@@ -427,7 +542,7 @@ impl ProjectStore {
                 .unwrap_or("C")
                 .to_string();
             let meta = SavedProjectMeta {
-                id: safe_id.clone(),
+                id: safe_id.to_string(),
                 title: normalized_title,
                 source_type: project.meta.source_type.clone(),
                 duration_ms: project.meta.duration_ms,
@@ -482,6 +597,11 @@ pub fn default_drum_profile(instrument_id: &str) -> DrumInstrumentProfile {
     }
 }
 
+fn canonicalize_drum_id(id: &str) -> &str {
+    let trimmed = id.trim();
+    InstrumentRegistry::legacy_alias(trimmed).unwrap_or(trimmed)
+}
+
 /// Thread-safe store for per-drum 8-key mapping profiles (`data_dir/drum_profiles.json`).
 pub struct DrumProfileStore {
     file_path: PathBuf,
@@ -500,13 +620,7 @@ impl DrumProfileStore {
 
     fn seeded_defaults() -> BTreeMap<String, DrumInstrumentProfile> {
         let mut map = BTreeMap::new();
-        for id in [
-            "drum_prophecy",
-            "drum_standard",
-            "drum_fortune",
-            "cymbals",
-            "drum_large",
-        ] {
+        for id in ["drum_prophecy", "drum_standard", "drum_fortune", "cymbals"] {
             map.insert(id.to_string(), default_drum_profile(id));
         }
         map
@@ -517,8 +631,36 @@ impl DrumProfileStore {
         if let Ok(raw) = fs::read_to_string(&self.file_path) {
             if let Ok(saved) = serde_json::from_str::<BTreeMap<String, DrumInstrumentProfile>>(&raw)
             {
-                for (k, v) in saved {
-                    map.insert(k, v);
+                let mut canonical_from_disk: BTreeMap<String, DrumInstrumentProfile> =
+                    BTreeMap::new();
+                let mut legacy_entries: Vec<(String, DrumInstrumentProfile)> = Vec::new();
+
+                for (k, mut v) in saved {
+                    let trimmed_k = k.trim();
+                    let canonical = canonicalize_drum_id(trimmed_k).to_string();
+                    if canonical.is_empty() {
+                        continue;
+                    }
+                    v.instrument_id = canonical.clone();
+                    if canonical != trimmed_k {
+                        legacy_entries.push((canonical, v));
+                    } else {
+                        canonical_from_disk.insert(canonical.clone(), v.clone());
+                        map.insert(canonical, v);
+                    }
+                }
+
+                for (canonical, legacy_profile) in legacy_entries {
+                    let default_for_canonical = default_drum_profile(&canonical);
+                    let canonical_is_customized = canonical_from_disk
+                        .get(&canonical)
+                        .is_some_and(|existing| *existing != default_for_canonical);
+                    if !canonical_is_customized
+                        && (!canonical_from_disk.contains_key(&canonical)
+                            || legacy_profile != default_for_canonical)
+                    {
+                        map.insert(canonical, legacy_profile);
+                    }
                 }
             }
         }
@@ -541,24 +683,23 @@ impl DrumProfileStore {
             .lock
             .lock()
             .map_err(|e| PlatformError::Storage(e.to_string()))?;
-        if profile.instrument_id.trim().is_empty() {
+        let canonical_id = canonicalize_drum_id(&profile.instrument_id).to_string();
+        if canonical_id.is_empty() {
             return Err(PlatformError::Storage(
                 "drum profile instrumentId cannot be empty".to_string(),
             ));
         }
+        profile.instrument_id = canonical_id.clone();
         // Clamp all mapped key indices to 0..=7
         for pad in profile.gm_drum_map.values_mut() {
             *pad = (*pad).min(7);
         }
 
         let mut map = self.read_map_unlocked();
-        map.insert(profile.instrument_id.clone(), profile);
+        map.insert(canonical_id, profile);
 
-        if let Some(parent) = self.file_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(&map)?;
-        fs::write(&self.file_path, json)?;
+        write_file_atomic(&self.file_path, json.as_bytes())?;
         Ok(map)
     }
 }
@@ -627,11 +768,8 @@ impl RealmSpotStore {
                 spot.id = format!("spot_{}_{}", base_ts, idx);
             }
         }
-        if let Some(parent) = self.file_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(&spots)?;
-        fs::write(&self.file_path, json)?;
+        write_file_atomic(&self.file_path, json.as_bytes())?;
         Ok(spots)
     }
 }
@@ -732,8 +870,15 @@ impl InstrumentIconStore {
         &self.icons_dir
     }
 
-    fn remove_existing_variants_unlocked(&self, instrument_id: &str) -> Result<(), String> {
+    fn remove_existing_variants_unlocked(
+        &self,
+        instrument_id: &str,
+        keep_ext: Option<&str>,
+    ) -> Result<(), String> {
         for ext in ALLOWED_ICON_EXTS {
+            if keep_ext == Some(ext) {
+                continue;
+            }
             let candidate = self.icons_dir.join(format!("{}.{}", instrument_id, ext));
             if candidate.exists() {
                 fs::remove_file(&candidate).map_err(|e| {
@@ -765,10 +910,10 @@ impl InstrumentIconStore {
         let _guard = self.lock.lock().map_err(|e| e.to_string())?;
         fs::create_dir_all(&self.icons_dir)
             .map_err(|e| format!("创建自定义图标目录失败: {}", e))?;
-        self.remove_existing_variants_unlocked(id)?;
 
         let target = self.icons_dir.join(format!("{}.{}", id, norm_ext));
-        fs::write(&target, bytes).map_err(|e| format!("保存自定义图标失败: {}", e))?;
+        write_file_atomic(&target, bytes).map_err(|e| format!("保存自定义图标失败: {}", e))?;
+        self.remove_existing_variants_unlocked(id, Some(norm_ext.as_str()))?;
 
         Ok(format!("data:{};base64,{}", mime, encode_base64(bytes)))
     }
@@ -779,7 +924,7 @@ impl InstrumentIconStore {
         if !self.icons_dir.exists() {
             return Ok(());
         }
-        self.remove_existing_variants_unlocked(id)
+        self.remove_existing_variants_unlocked(id, None)
     }
 
     pub fn list_icon_data_urls(&self) -> Result<BTreeMap<String, String>, String> {
@@ -950,12 +1095,156 @@ mod tests {
             Some("path_song_1.skyduet")
         );
 
-        // Same ID sanitization rule as load_project
-        let sanitized_lookup = store.project_file_path("../path_song_1");
-        assert_eq!(sanitized_lookup, Some(resolved));
+        // Strict project_id validation rejects traversal instead of silently stripping '../'
+        assert!(store.project_file_path("../path_song_1").is_none());
+        assert!(store.project_file_path("..\\path_song_1").is_none());
+        assert!(store.project_file_path("dir/path_song_1").is_none());
+        assert!(store.project_file_path("path_song_1\0").is_none());
 
         store.delete_project("path_song_1").unwrap();
         assert!(store.project_file_path("path_song_1").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_project_store_strict_project_id_validation_across_all_methods() {
+        let dir = unique_tmp_dir("project_id_strict");
+        let store = ProjectStore::new(&dir);
+
+        let p1 = make_sample_project("Legit Song");
+        let saved = store.save_project(Some("legit_song-01"), &p1, "C").unwrap();
+        assert_eq!(saved.id, "legit_song-01");
+
+        let invalid_ids = [
+            "",
+            "   ",
+            "../legit_song-01",
+            "..\\legit_song-01",
+            "sub/legit_song-01",
+            "sub\\legit_song-01",
+            "legit_song-01\0",
+            "..",
+            ".",
+            "song.skyduet",
+            "song name",
+        ];
+
+        for bad in invalid_ids {
+            assert!(
+                store.save_project(Some(bad), &p1, "C").is_err(),
+                "save_project must reject invalid project_id {:?}",
+                bad
+            );
+            assert!(
+                store.load_project(bad).is_err(),
+                "load_project must reject invalid project_id {:?}",
+                bad
+            );
+            assert!(
+                store.delete_project(bad).is_err(),
+                "delete_project must reject invalid project_id {:?}",
+                bad
+            );
+            assert!(
+                store.toggle_favorite(bad).is_err(),
+                "toggle_favorite must reject invalid project_id {:?}",
+                bad
+            );
+            assert!(
+                store.rename_project(bad, "Renamed").is_err(),
+                "rename_project must reject invalid project_id {:?}",
+                bad
+            );
+            assert!(
+                store.project_file_path(bad).is_none(),
+                "project_file_path must return None for invalid project_id {:?}",
+                bad
+            );
+        }
+
+        // Legitimate project must remain completely intact after all rejected attempts
+        assert_eq!(
+            store.load_project("legit_song-01").unwrap().meta.title,
+            "Legit Song"
+        );
+        assert_eq!(store.list_projects().unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_write_file_atomic_creates_overwrites_and_leaves_no_stray_temp_files() {
+        let dir = unique_tmp_dir("atomic_write");
+        let target = dir.join("nested").join("config.json");
+
+        // 1. Create with automatic parent dir creation
+        write_file_atomic(&target, br#"{"v":1}"#).expect("initial atomic write");
+        assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"v":1}"#);
+
+        // 2. Overwrite existing file cleanly
+        write_file_atomic(&target, br#"{"v":2,"ok":true}"#).expect("overwrite atomic write");
+        assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"v":2,"ok":true}"#);
+
+        // 3. Error case: target is a directory -> must fail AND clean up temp file
+        let blocked = dir.join("nested").join("blocked_dir");
+        fs::create_dir_all(&blocked).unwrap();
+        assert!(write_file_atomic(&blocked, b"should fail").is_err());
+
+        // Verify zero stray `.tmp` files remain in parent directory
+        let tmp_files: Vec<_> = fs::read_dir(dir.join("nested"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"))
+            .collect();
+        assert!(
+            tmp_files.is_empty(),
+            "no stray .tmp files should remain, found {:?}",
+            tmp_files
+        );
+
+        // 4. Bare filename & relative path parent resolution + actual relative-path write
+        assert_eq!(
+            atomic_parent_dir(Path::new("settings.json")),
+            Path::new(".")
+        );
+        assert_eq!(
+            atomic_parent_dir(Path::new("sub/settings.json")),
+            Path::new("sub")
+        );
+        if let Ok(cwd) = std::env::current_dir() {
+            let prefix_of = |p: &Path| {
+                p.components().next().and_then(|c| match c {
+                    std::path::Component::Prefix(pref) => Some(pref.as_os_str().to_os_string()),
+                    _ => None,
+                })
+            };
+            // On Windows CI, cwd (e.g. D:\a\...) and temp_dir (C:\Users\...) may reside on
+            // different drives where a relative `..` path cannot cross drive letters.
+            if prefix_of(&cwd) == prefix_of(&target) {
+                let depth = cwd
+                    .components()
+                    .filter(|c| matches!(c, std::path::Component::Normal(_)))
+                    .count();
+                let mut rel_target = PathBuf::new();
+                for _ in 0..depth {
+                    rel_target.push("..");
+                }
+                for comp in target.components() {
+                    if let std::path::Component::Normal(part) = comp {
+                        rel_target.push(part);
+                    }
+                }
+                if !rel_target.is_absolute() {
+                    write_file_atomic(&rel_target, br#"{"v":3,"rel":true}"#)
+                        .expect("relative path atomic write");
+                    assert_eq!(
+                        fs::read_to_string(&target).unwrap(),
+                        r#"{"v":3,"rel":true}"#
+                    );
+                }
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1110,7 +1399,12 @@ mod tests {
         let initial = store.load_profiles().unwrap();
         assert!(initial.contains_key("drum_prophecy"));
         assert!(initial.contains_key("drum_standard"));
-        assert!(initial.contains_key("drum_large"));
+        assert!(initial.contains_key("drum_fortune"));
+        assert!(initial.contains_key("cymbals"));
+        assert!(
+            !initial.contains_key("drum_large"),
+            "legacy alias drum_large must not be seeded as a separate profile"
+        );
 
         let mut custom = initial.get("drum_prophecy").unwrap().clone();
         custom.pad_labels[0] = "超重底鼓".to_string();
@@ -1124,8 +1418,73 @@ mod tests {
         let store2 = DrumProfileStore::new(&dir);
         let reloaded = store2.load_profiles().unwrap();
         assert_eq!(reloaded["drum_prophecy"].pad_labels[0], "超重底鼓");
+        assert!(!reloaded.contains_key("drum_large"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_drum_profile_store_migrates_legacy_drum_large_to_drum_fortune() {
+        // Case 1: Legacy disk JSON has default drum_fortune + customized drum_large ->
+        // must preserve user's custom drum_large mapping under drum_fortune!
+        let dir1 = unique_tmp_dir("drums_migrate_legacy_custom");
+        fs::create_dir_all(&dir1).unwrap();
+        let mut legacy_custom = default_drum_profile("drum_large");
+        legacy_custom.pad_labels[0] = "旧版大鼓自定义".to_string();
+        legacy_custom.gm_drum_map.insert(36, 5);
+        let mut legacy_disk = BTreeMap::new();
+        legacy_disk.insert(
+            "drum_fortune".to_string(),
+            default_drum_profile("drum_fortune"),
+        );
+        legacy_disk.insert("drum_large".to_string(), legacy_custom.clone());
+        fs::write(
+            dir1.join("drum_profiles.json"),
+            serde_json::to_string_pretty(&legacy_disk).unwrap(),
+        )
+        .unwrap();
+
+        let store1 = DrumProfileStore::new(&dir1);
+        let loaded1 = store1.load_profiles().unwrap();
+        assert!(!loaded1.contains_key("drum_large"));
+        assert_eq!(loaded1["drum_fortune"].instrument_id, "drum_fortune");
+        assert_eq!(loaded1["drum_fortune"].pad_labels[0], "旧版大鼓自定义");
+        assert_eq!(loaded1["drum_fortune"].gm_drum_map.get(&36), Some(&5));
+
+        // Saving via legacy alias `drum_large` normalizes to `drum_fortune` and never persists `drum_large`
+        let mut save_via_alias = default_drum_profile("drum_large");
+        save_via_alias.pad_labels[1] = "幸运军鼓".to_string();
+        let after_save = store1.save_profile(save_via_alias).unwrap();
+        assert!(!after_save.contains_key("drum_large"));
+        assert_eq!(after_save["drum_fortune"].pad_labels[1], "幸运军鼓");
+        let raw_on_disk = fs::read_to_string(dir1.join("drum_profiles.json")).unwrap();
+        assert!(
+            !raw_on_disk.contains("drum_large"),
+            "drum_profiles.json must not persist stale drum_large key"
+        );
+
+        // Case 2: Both drum_fortune (customized) and drum_large (customized) exist ->
+        // canonical drum_fortune wins and stale drum_large is dropped
+        let dir2 = unique_tmp_dir("drums_migrate_canonical_wins");
+        fs::create_dir_all(&dir2).unwrap();
+        let mut fortune_custom = default_drum_profile("drum_fortune");
+        fortune_custom.pad_labels[0] = "新版幸运鼓".to_string();
+        let mut disk2 = BTreeMap::new();
+        disk2.insert("drum_fortune".to_string(), fortune_custom);
+        disk2.insert("drum_large".to_string(), legacy_custom);
+        fs::write(
+            dir2.join("drum_profiles.json"),
+            serde_json::to_string_pretty(&disk2).unwrap(),
+        )
+        .unwrap();
+
+        let store2 = DrumProfileStore::new(&dir2);
+        let loaded2 = store2.load_profiles().unwrap();
+        assert!(!loaded2.contains_key("drum_large"));
+        assert_eq!(loaded2["drum_fortune"].pad_labels[0], "新版幸运鼓");
+
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
     }
 
     #[test]
