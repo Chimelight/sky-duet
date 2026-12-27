@@ -21,6 +21,7 @@ import type {
   InstrumentProfile,
   InstrumentSamplePackResponse,
   KeyTestDoneEvent,
+  OverlayBannerEvent,
   PlaybackSnapshot,
   ProjectAnalysisResponse,
   RenameProjectResponse,
@@ -83,14 +84,45 @@ export function isIpcTimeoutError(err: unknown): err is IpcTimeoutError {
   return false;
 }
 
+export class DesktopRuntimeRequiredError extends Error {
+  readonly code = "DESKTOP_RUNTIME_REQUIRED";
+
+  constructor(message = "Tauri desktop runtime required") {
+    super(message);
+    this.name = "DesktopRuntimeRequiredError";
+  }
+}
+
+export function isDesktopRuntimeRequiredError(
+  err: unknown
+): err is DesktopRuntimeRequiredError {
+  if (err instanceof DesktopRuntimeRequiredError) return true;
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { code?: unknown }).code === "DESKTOP_RUNTIME_REQUIRED"
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function formatIpcError(
   err: unknown,
-  formatTimeout?: (command: string, seconds: number) => string
+  formatTimeout?: (command: string, seconds: number) => string,
+  formatDesktopRuntimeRequired?: () => string
 ): string {
   if (isIpcTimeoutError(err)) {
     const seconds = Math.max(1, Math.round(err.timeoutMs / 1000));
     if (formatTimeout) {
       return formatTimeout(err.command, seconds);
+    }
+    return err.message;
+  }
+  if (isDesktopRuntimeRequiredError(err)) {
+    if (formatDesktopRuntimeRequired) {
+      return formatDesktopRuntimeRequired();
     }
     return err.message;
   }
@@ -520,11 +552,11 @@ export async function onKeyTestDone(
 }
 
 export async function onOverlayBanner(
-  cb: (payload: { text: string; tone?: "info" | "success" | "danger" }) => void
+  cb: (payload: OverlayBannerEvent) => void
 ): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   try {
-    return await listen<{ text: string; tone?: "info" | "success" | "danger" }>(
+    return await listen<OverlayBannerEvent>(
       "skyduet://overlay-banner",
       (event) => {
         cb(event.payload);
@@ -707,14 +739,14 @@ export async function cancelAiTask(): Promise<void> {
 
 export async function uninstallAiTranscriber(): Promise<AiUninstallResult> {
   if (!isTauriRuntime()) {
-    throw new Error("Tauri desktop runtime required");
+    throw new DesktopRuntimeRequiredError();
   }
   return invokeWithTimeout("uninstall_ai_transcriber");
 }
 
 export async function openAiRuntimeDir(): Promise<void> {
   if (!isTauriRuntime()) {
-    throw new Error("Tauri desktop runtime required");
+    throw new DesktopRuntimeRequiredError();
   }
   return invokeWithTimeout("open_ai_runtime_dir");
 }
@@ -770,7 +802,7 @@ export async function downloadAndInstallUpdate(payload: {
   autoLaunch: boolean;
 }): Promise<string> {
   if (!isTauriRuntime()) {
-    throw new Error("Tauri desktop runtime required");
+    throw new DesktopRuntimeRequiredError();
   }
   return invokeWithTimeout("download_and_install_update", payload);
 }

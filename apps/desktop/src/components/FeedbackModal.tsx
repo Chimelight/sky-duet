@@ -82,8 +82,10 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
 
   const formatError = useCallback(
     (err: unknown) =>
-      formatIpcError(err, (command, seconds) =>
-        t("common.ipcTimeout", { command, seconds })
+      formatIpcError(
+        err,
+        (command, seconds) => t("common.ipcTimeout", { command, seconds }),
+        () => t("common.desktopRuntimeRequired")
       ),
     [t]
   );

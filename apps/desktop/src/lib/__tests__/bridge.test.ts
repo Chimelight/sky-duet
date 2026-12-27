@@ -2,17 +2,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import {
   DEFAULT_IPC_TIMEOUT_MS,
+  DesktopRuntimeRequiredError,
   EXTENDED_IPC_TIMEOUT_MS,
   IpcTimeoutError,
   calibrateSceneKey,
+  downloadAndInstallUpdate,
   formatIpcError,
   invokeWithTimeout,
+  isDesktopRuntimeRequiredError,
   isIpcTimeoutError,
+  openAiRuntimeDir,
   prepareDiagnosticIssueDraft,
   readRecentLogs,
   runAutoSampler,
   setIpcTimeoutOverrideForTest,
   setOverlayVisibility,
+  uninstallAiTranscriber,
 } from "../bridge";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -161,13 +166,48 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("formats timeout and generic errors cleanly via formatIpcError", () => {
+  it("formats timeout, desktop-runtime, and generic errors cleanly via formatIpcError", () => {
     const timeoutErr = new IpcTimeoutError("read_recent_logs", 12_000);
     expect(
       formatIpcError(timeoutErr, (cmd, secs) => `timeout:${cmd}:${secs}s`)
     ).toBe("timeout:read_recent_logs:12s");
     expect(formatIpcError(timeoutErr)).toContain("IPC_TIMEOUT");
+
+    const desktopErr = new DesktopRuntimeRequiredError();
+    expect(isDesktopRuntimeRequiredError(desktopErr)).toBe(true);
+    expect(
+      isDesktopRuntimeRequiredError({ code: "DESKTOP_RUNTIME_REQUIRED" })
+    ).toBe(true);
+    expect(isDesktopRuntimeRequiredError(new Error("other"))).toBe(false);
+    expect(
+      formatIpcError(
+        desktopErr,
+        (cmd, secs) => `timeout:${cmd}:${secs}s`,
+        () => "需要在桌面端运行"
+      )
+    ).toBe("需要在桌面端运行");
+    expect(formatIpcError(desktopErr)).toBe("Tauri desktop runtime required");
+
     expect(formatIpcError(new Error("boom"))).toBe("boom");
     expect(formatIpcError("raw failure")).toBe("raw failure");
+  });
+
+  it("throws typed DesktopRuntimeRequiredError outside Tauri runtime for desktop-only actions", async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+
+    await expect(uninstallAiTranscriber()).rejects.toBeInstanceOf(
+      DesktopRuntimeRequiredError
+    );
+    await expect(openAiRuntimeDir()).rejects.toBeInstanceOf(
+      DesktopRuntimeRequiredError
+    );
+    await expect(
+      downloadAndInstallUpdate({
+        assetName: "SkyDuet.exe",
+        downloadUrl: "https://example.com/SkyDuet.exe",
+        sha256sumsUrl: "https://example.com/SHA256SUMS.txt",
+        autoLaunch: true,
+      })
+    ).rejects.toBeInstanceOf(DesktopRuntimeRequiredError);
   });
 });

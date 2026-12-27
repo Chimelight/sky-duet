@@ -352,8 +352,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   };
 
   const formatError = (err: unknown) =>
-    formatIpcError(err, (command, seconds) =>
-      t("common.ipcTimeout", { command, seconds })
+    formatIpcError(
+      err,
+      (command, seconds) => t("common.ipcTimeout", { command, seconds }),
+      () => t("common.desktopRuntimeRequired")
     );
 
   const handleRunKeyTest = async (grid: "15" | "8") => {
@@ -1196,7 +1198,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   })
                 );
               } catch (err) {
-                setCalibMsg(String(err));
+                setCalibMsg(formatError(err));
               } finally {
                 setCalibrating(false);
               }

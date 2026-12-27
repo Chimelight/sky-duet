@@ -29,6 +29,10 @@ pub struct PlaybackSnapshot {
     pub speed: f64,
     pub active_keys: Vec<u8>,
     pub status_message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_params: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone)]
