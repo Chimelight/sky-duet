@@ -9,29 +9,16 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../lib/i18n";
-import type {
-  AppSettings,
-  HotkeyAction,
-  InstrumentProfile,
-  PlaybackSnapshot,
-  ProjectAnalysisResponse,
-} from "../../types";
-
-interface Deferred<T> {
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-  reject: (err: unknown) => void;
-}
-
-function createDeferred<T>(): Deferred<T> {
-  let resolve!: (value: T) => void;
-  let reject!: (err: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
+import type { AppSettings, HotkeyAction } from "../../types";
+import {
+  SAMPLE_PIANO,
+  createDeferred,
+  installMatchMediaMock,
+  makeMockAnalysis,
+  makeMockIdleSnapshot,
+  makeMockProject,
+  makeMockSettings,
+} from "./testFixtures";
 
 const bridgeMocks = vi.hoisted(() => ({
   hotkeyListeners: new Set<(action: HotkeyAction) => void>(),
@@ -174,133 +161,20 @@ vi.mock("../../lib/bridge", () => ({
 import { App } from "../../App";
 import { OverlayView } from "../OverlayView";
 
-const SAMPLE_PIANO: InstrumentProfile = {
-  id: "piano_standard",
-  nameZh: "常规钢琴",
-  nameEn: "Piano Keyboard",
-  archetype: "melody_15key_nonsustain",
-  keyCount: 15,
-  baseOctave: 4,
-  minMidiC: 60,
-  maxMidiC: 84,
-  supportsSustain: false,
-  recommendedRoles: ["melody", "harmony"],
-  synthTimbre: "piano",
-  verifiedOnSteam: true,
-  iconAsset: "piano_standard.webp",
-};
+const SAMPLE_SETTINGS = makeMockSettings();
 
-const SAMPLE_SETTINGS: AppSettings = {
-  theme: "dark",
-  locale: "zh-CN",
-  overlayOpacity: 0.86,
-  keybindPresetName: "standard_right_hand",
-  keys15: [
-    "Y",
-    "U",
-    "I",
-    "O",
-    "P",
-    "H",
-    "J",
-    "K",
-    "L",
-    ";",
-    "N",
-    "M",
-    ",",
-    ".",
-    "/",
-  ],
-  keys8: ["Y", "U", "I", "O", "P", "H", "J", "K"],
-  humanize: {
-    enabled: true,
-    onsetJitterMs: 8,
-    durationJitterMs: 5,
-    chordSpreadMs: 3,
-  },
-  sync: {
-    userOffsetMs: -35,
-    sustainReleaseGapMs: 35,
-    keyAdaptMode: "local_harmonious",
-    detectedSceneKey: 0,
-    detectedSceneOctave: 4,
-  },
-  hotkeys: {
-    calibrateKey: "F7",
-    toggleOverlay: "F8",
-    playOrArm: "F9",
-    emergencyStop: "F10",
-    prevTrack: "Alt+[",
-    nextTrack: "Alt+]",
-    toggleGuide: "Alt+V",
-  },
-  targetProcessName: "Sky.exe",
-  enforceFocusGuard: true,
-  autoCheckUpdates: false,
-};
-
-const SAMPLE_ANALYSIS: ProjectAnalysisResponse = {
-  project: {
-    schemaVersion: "1.1.0",
+const SAMPLE_ANALYSIS = makeMockAnalysis({
+  project: makeMockProject({
     meta: {
       title: "云野状态同步测试曲",
       sourceType: "midi",
       bpm: 120,
       durationMs: 30_000,
     },
-    playMode: "duet",
-    tuning: {
-      targetKey: 5,
-      accidentalPolicy: "nearest_diatonic",
-    },
-    duetClip: {
-      maxLimitMs: 60_000,
-      leadBufferMs: 1_000,
-      tailBufferMs: 1_000,
-      startMs: 0,
-      endMs: 30_000,
-    },
-    tracks: [
-      {
-        id: "track_1",
-        name: "主旋律",
-        sourceKind: "pitched",
-        role: "melody",
-        recordOrder: 1,
-        isAnchorTrack: true,
-        muted: false,
-        mapping: {
-          mode: "melody_15key",
-          targetInstrumentId: "piano_standard",
-          octaveShift: 0,
-        },
-        sourceNotes: [
-          { timeMs: 0, durationMs: 500, midi: 60, velocity: 100 },
-        ],
-      },
-    ],
-  },
-  bestKey: 5,
-  bestKeyName: "F",
-  bestHitRate: 0.98,
-  highlights: [],
-  trimmedLeadingSilenceMs: 0,
-  anchorTrackId: "track_1",
-  anchorTimeMs: 0,
-  mappedTracks: [],
-};
+  }),
+});
 
-const IDLE_SNAPSHOT: PlaybackSnapshot = {
-  state: "idle",
-  trackName: "",
-  instrumentName: "",
-  currentMs: 0,
-  totalMs: 30_000,
-  speed: 1.0,
-  activeKeys: [],
-  statusMessage: "",
-};
+const IDLE_SNAPSHOT = makeMockIdleSnapshot();
 
 function trackUnhandledRejections() {
   const unhandled: unknown[] = [];
@@ -378,6 +252,8 @@ function renderStandaloneOverlayView(overrides?: {
 }
 
 describe("Overlay cross-window state sync & error handling (GitHub Issue #49)", () => {
+  let restoreMatchMedia: (() => void) | null = null;
+
   beforeEach(() => {
     window.history.pushState({}, "", "/");
     bridgeMocks.hotkeyListeners.clear();
@@ -402,23 +278,13 @@ describe("Overlay cross-window state sync & error handling (GitHub Issue #49)", 
       .mockResolvedValue(undefined);
     bridgeMocks.recoverOverlayWindow.mockReset().mockResolvedValue(undefined);
 
-    Object.defineProperty(window, "matchMedia", {
-      writable: true,
-      value: vi.fn().mockImplementation((query: string) => ({
-        matches: true,
-        media: query,
-        onchange: null,
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
-        addListener: vi.fn(),
-        removeListener: vi.fn(),
-        dispatchEvent: vi.fn(),
-      })),
-    });
+    restoreMatchMedia = installMatchMediaMock(true);
   });
 
   afterEach(() => {
     cleanup();
+    restoreMatchMedia?.();
+    restoreMatchMedia = null;
     window.history.pushState({}, "", "/");
     vi.restoreAllMocks();
   });

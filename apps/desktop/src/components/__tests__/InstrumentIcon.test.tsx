@@ -22,12 +22,26 @@ const SAMPLE_DRUM = {
 };
 
 describe("InstrumentIcon self-healing & cleanup (Issue #30)", () => {
+  const originalVisibilityDescriptor = Object.getOwnPropertyDescriptor(
+    document,
+    "visibilityState"
+  );
+
   beforeEach(() => {
     vi.useFakeTimers();
   });
 
   afterEach(() => {
     cleanup();
+    if (originalVisibilityDescriptor) {
+      Object.defineProperty(
+        document,
+        "visibilityState",
+        originalVisibilityDescriptor
+      );
+    } else {
+      delete (document as { visibilityState?: unknown }).visibilityState;
+    }
     vi.useRealTimers();
     vi.restoreAllMocks();
   });
@@ -135,5 +149,194 @@ describe("InstrumentIcon self-healing & cleanup (Issue #30)", () => {
       ([ev]) => ev === "visibilitychange"
     ).length;
     expect(totalVisRemoves).toBe(totalVisAdds);
+  });
+
+  it("prioritizes customIconUrl, falls back on error, retries with backoff, and recovers on visible visibilitychange only", () => {
+    const customUrl = "data:image/png;base64,iVBORw0KGgo=";
+    const { container } = render(
+      <InstrumentIcon instrument={SAMPLE_PIANO} customIconUrl={customUrl} />
+    );
+
+    const customImg1 = container.querySelector("img");
+    expect(customImg1).toHaveAttribute("src", customUrl);
+    expect(customImg1).toHaveAttribute("alt", "Piano Keyboard");
+
+    // Successful load resets retry counter
+    fireEvent.load(customImg1!);
+
+    // First custom icon error -> falls back to built-in iconAsset while scheduling 400ms custom retry
+    fireEvent.error(customImg1!);
+    expect(container.querySelector("img")).toHaveAttribute(
+      "src",
+      "/instrument-icons/piano_standard.webp"
+    );
+
+    // Retry #1 after 400ms
+    act(() => {
+      vi.advanceTimersByTime(400);
+    });
+    const customImg2 = container.querySelector("img");
+    expect(customImg2).toHaveAttribute("src", customUrl);
+    fireEvent.error(customImg2!);
+
+    // Retry #2 after 1200ms
+    act(() => {
+      vi.advanceTimersByTime(1200);
+    });
+    const customImg3 = container.querySelector("img");
+    expect(customImg3).toHaveAttribute("src", customUrl);
+    fireEvent.error(customImg3!);
+
+    // Exhausted retries -> stays on built-in iconAsset, 0 pending timers
+    expect(vi.getTimerCount()).toBe(0);
+    expect(container.querySelector("img")).toHaveAttribute(
+      "src",
+      "/instrument-icons/piano_standard.webp"
+    );
+
+    // Hidden visibilitychange must NOT trigger recovery
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "hidden",
+    });
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(container.querySelector("img")).toHaveAttribute(
+      "src",
+      "/instrument-icons/piano_standard.webp"
+    );
+
+    // Visible visibilitychange resets customFailed and retries customIconUrl
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    });
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    const recoveredCustomImg = container.querySelector("img");
+    expect(recoveredCustomImg).toHaveAttribute("src", customUrl);
+    fireEvent.load(recoveredCustomImg!);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("renders category-specific SVG fallback glyphs and size classes when no icon asset is available", () => {
+    const fallbackCases = [
+      {
+        label: "null instrument (keyboard)",
+        instrument: null,
+        size: "xs" as const,
+        expectedClass: "h-5",
+      },
+      {
+        label: "drum",
+        instrument: {
+          id: "drum_custom",
+          nameZh: "自定义鼓",
+          nameEn: "",
+          archetype: "unpitched_8key_percussion" as const,
+          synthTimbre: "drum",
+        },
+        size: "sm" as const,
+        expectedClass: "h-7",
+      },
+      {
+        label: "handpan",
+        instrument: {
+          id: "handpan_steel",
+          nameZh: "钢鼓",
+          nameEn: "Handpan",
+          archetype: "pitched_8key" as const,
+          synthTimbre: "handpan",
+        },
+        size: "md" as const,
+        expectedClass: "h-9",
+      },
+      {
+        label: "bowed",
+        instrument: {
+          id: "violin_solo",
+          nameZh: "小提琴",
+          nameEn: "Violin",
+          archetype: "melody_15key_sustain" as const,
+          synthTimbre: "bowed_string",
+        },
+        size: "lg" as const,
+        expectedClass: "h-11",
+      },
+      {
+        label: "wind",
+        instrument: {
+          id: "flute_bamboo",
+          nameZh: "竹笛",
+          nameEn: "Flute",
+          archetype: "melody_15key_sustain" as const,
+          synthTimbre: "flute",
+        },
+        size: "md" as const,
+        expectedClass: "h-9",
+      },
+      {
+        label: "plucked",
+        instrument: {
+          id: "harp_angel",
+          nameZh: "竖琴",
+          nameEn: "Harp",
+          archetype: "melody_15key_nonsustain" as const,
+          synthTimbre: "plucked_harp",
+        },
+        size: "md" as const,
+        expectedClass: "h-9",
+      },
+      {
+        label: "keyboard",
+        instrument: {
+          id: "piano_grand",
+          nameZh: "大钢琴",
+          nameEn: "Grand Piano",
+          archetype: "melody_15key_nonsustain" as const,
+          synthTimbre: "piano",
+        },
+        size: "md" as const,
+        expectedClass: "h-9",
+      },
+    ];
+
+    const seenSvgs = new Set<string>();
+    for (const tc of fallbackCases) {
+      const { container, unmount } = render(
+        <InstrumentIcon
+          instrument={tc.instrument}
+          size={tc.size}
+          className="custom-extra-class"
+        />
+      );
+      expect(container.querySelector("img")).toBeNull();
+      const svg = container.querySelector("svg");
+      expect(svg, `missing fallback svg for ${tc.label}`).not.toBeNull();
+      seenSvgs.add(svg!.innerHTML);
+      const wrapper = container.firstElementChild;
+      expect(wrapper).toHaveClass(tc.expectedClass);
+      expect(wrapper).toHaveClass("custom-extra-class");
+      unmount();
+    }
+    // 6 distinct fallback categories (null and piano_grand share keyboard)
+    expect(seenSvgs.size).toBe(6);
+
+    // Verify alt falls back to nameZh when nameEn is empty
+    const { container } = render(
+      <InstrumentIcon
+        instrument={{
+          id: "zh_only_inst",
+          nameZh: "仅中文乐器",
+          nameEn: "",
+          archetype: "melody_15key_nonsustain",
+          synthTimbre: "piano",
+          iconAsset: "piano_standard.webp",
+        }}
+      />
+    );
+    expect(container.querySelector("img")).toHaveAttribute("alt", "仅中文乐器");
   });
 });

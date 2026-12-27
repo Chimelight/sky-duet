@@ -7568,4 +7568,45 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_tauri_capabilities_default_contract() {
+        let raw = include_str!("../capabilities/default.json");
+        let parsed: serde_json::Value =
+            serde_json::from_str(raw).expect("capabilities/default.json must be valid JSON");
+
+        let windows: Vec<&str> = parsed["windows"]
+            .as_array()
+            .expect("capabilities/default.json must define a 'windows' array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for required_window in ["main", "overlay"] {
+            assert!(
+                windows.contains(&required_window),
+                "capabilities/default.json must include window '{required_window}', got: {windows:?}"
+            );
+        }
+
+        let permissions: Vec<&str> = parsed["permissions"]
+            .as_array()
+            .expect("capabilities/default.json must define a 'permissions' array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for required_permission in [
+            "core:default",
+            "core:window:allow-show",
+            "core:window:allow-hide",
+            "core:window:allow-set-ignore-cursor-events",
+            "core:window:allow-set-size",
+            "core:window:allow-start-dragging",
+            "global-shortcut:default",
+        ] {
+            assert!(
+                permissions.contains(&required_permission),
+                "capabilities/default.json must include permission '{required_permission}', got: {permissions:?}"
+            );
+        }
+    }
 }

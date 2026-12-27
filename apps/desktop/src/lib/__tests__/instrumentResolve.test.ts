@@ -60,4 +60,14 @@ describe("instrumentResolve (Issue #30)", () => {
     expect(resolveInstrument(instMap, null)).toBeUndefined();
     expect(resolveInstrument(instMap, undefined)).toBeUndefined();
   });
+
+  it("handles whitespace-padded legacy aliases and missing canonical targets", () => {
+    expect(resolveCanonicalInstrumentId("  drum_large  ")).toBe("drum_fortune");
+    expect(resolveInstrument(instMap, "  drum_large  ")?.id).toBe(
+      "drum_fortune"
+    );
+
+    const partialMap = new Map([["piano_standard", instruments[3]]]);
+    expect(resolveInstrument(partialMap, "drum_large")).toBeUndefined();
+  });
 });

@@ -36,7 +36,7 @@
 
 | 编号 | 硬不变量定义 | 机器门禁 / CI 拦截落地 |
 | :--- | :--- | :--- |
-| **`INV-1`** | **`skyduet-core` 平台无关**：纯 Rust 编配、映射、移调、Highlight 与 DSP 核心严禁依赖 Windows 或 macOS 专属 API，保证任意平台独立单测。 | CI `rust-check` 在 `windows-latest` + `macos-latest` 双平台执行 `cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace`。 |
+| **`INV-1`** | **`skyduet-core` 平台无关**：纯 Rust 编配、映射、移调、Highlight 与 DSP 核心严禁依赖 Windows 或 macOS 专属 API，保证任意平台独立单测。 | CI `rust-check` 在 `windows-latest` 执行全 workspace `cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace`，并在 `ubuntu-latest` 对平台无关 crate（`skyduet-core`、`skyduet-platform`）执行 `cargo clippy -p skyduet-core -p skyduet-platform --all-targets -- -D warnings` 与 `cargo test -p skyduet-core -p skyduet-platform`。 |
 | **`INV-2`** | **`.skyduet` v1.1 无损轨道模型**：导入的原始音符必须始终保留在 `sourceNotes`，与动态映射规则（`melody_15key`、`pitched_8key`、`gm_drum_8key`、`melody_to_drum_8key`）解耦。 | `crates/skyduet-core` 编配与序列化回归单测持续验证 `sourceNotes` 无损保留与旧版结构兼容反序列化。 |
 | **`INV-3`** | **乐器延音支持为固定属性**：全部内置与自定义乐器的 `supportsSustain` 均为固定元数据属性；Auto-Sampler 不得自动探测该属性，也不得覆写 `instrument_overrides.json` 中的延音标记。 | `crates/skyduet-platform` 与 `apps/desktop/src-tauri/src/lib.rs` 采音及配置覆盖单测强制校验不探测、不覆写且清理冗余覆盖项。 |
 | **`INV-4`** | **Tauri 2 主线程零阻塞、异步建窗与退出零残留**：耗时 IPC 与悬浮窗建窗统一走 `async fn` + `spawn_blocking`（串行 `overlay_window_lock`），运行时路径零 `.lock().unwrap()`，主窗口关闭干净退出并释放资源。 | `apps/desktop/src-tauri/src/lib.rs` 源码契约单测（拦截同步重命令、`test_dispatch_toggle_overlay_does_not_build_window_synchronously`、`test_no_lock_unwrap_in_runtime_paths`）+ Windows 实机巡检（`pnpm test:desktop:win`）验证多状态退出零残留。 |

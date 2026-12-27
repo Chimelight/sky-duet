@@ -8,94 +8,15 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type {
-  AiProgressEvent,
-  AiTranscriberStatus,
-  AppSettings,
-  InstrumentProfile,
-} from "../../types";
+import type { AiProgressEvent, AiTranscriberStatus } from "../../types";
+import {
+  SAMPLE_PIANO,
+  createDeferred,
+  installMatchMediaMock,
+  makeMockSettings,
+} from "./testFixtures";
 
-interface Deferred<T> {
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-  reject: (err: unknown) => void;
-}
-
-function createDeferred<T>(): Deferred<T> {
-  let resolve!: (value: T) => void;
-  let reject!: (err: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
-const SAMPLE_SETTINGS: AppSettings = {
-  theme: "dark",
-  locale: "zh-CN",
-  overlayOpacity: 0.86,
-  keybindPresetName: "standard_right_hand",
-  keys15: [
-    "Y",
-    "U",
-    "I",
-    "O",
-    "P",
-    "H",
-    "J",
-    "K",
-    "L",
-    ";",
-    "N",
-    "M",
-    ",",
-    ".",
-    "/",
-  ],
-  keys8: ["Y", "U", "I", "O", "P", "H", "J", "K"],
-  humanize: {
-    enabled: true,
-    onsetJitterMs: 8,
-    durationJitterMs: 5,
-    chordSpreadMs: 3,
-  },
-  sync: {
-    userOffsetMs: -35,
-    sustainReleaseGapMs: 35,
-    keyAdaptMode: "local_harmonious",
-    detectedSceneKey: 0,
-    detectedSceneOctave: 4,
-  },
-  hotkeys: {
-    calibrateKey: "F7",
-    toggleOverlay: "F8",
-    playOrArm: "F9",
-    emergencyStop: "F10",
-    prevTrack: "Alt+[",
-    nextTrack: "Alt+]",
-    toggleGuide: "Alt+V",
-  },
-  targetProcessName: "Sky.exe",
-  enforceFocusGuard: true,
-  autoCheckUpdates: false,
-};
-
-const SAMPLE_PIANO: InstrumentProfile = {
-  id: "piano_standard",
-  nameZh: "常规钢琴",
-  nameEn: "Piano Keyboard",
-  archetype: "melody_15key_nonsustain",
-  keyCount: 15,
-  baseOctave: 4,
-  minMidiC: 60,
-  maxMidiC: 84,
-  supportsSustain: false,
-  recommendedRoles: ["melody", "harmony"],
-  synthTimbre: "piano",
-  verifiedOnSteam: true,
-  iconAsset: "piano_standard.webp",
-};
+const SAMPLE_SETTINGS = makeMockSettings();
 
 function makeAiStatus(
   overrides: Partial<AiTranscriberStatus> = {}
@@ -243,6 +164,8 @@ function selectAudioFile(input: HTMLInputElement, filename: string) {
 }
 
 describe("AI audio second-import lifecycle (GitHub Issue #38)", () => {
+  let restoreMatchMedia: (() => void) | null = null;
+
   beforeEach(() => {
     bridgeMocks.aiProgressListener = null;
     bridgeMocks.listInstruments.mockResolvedValue([SAMPLE_PIANO]);
@@ -254,23 +177,13 @@ describe("AI audio second-import lifecycle (GitHub Issue #38)", () => {
       return `已开始 AI 音频扒谱：${filename}`;
     });
 
-    Object.defineProperty(window, "matchMedia", {
-      writable: true,
-      value: vi.fn().mockImplementation((query: string) => ({
-        matches: true,
-        media: query,
-        onchange: null,
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
-        addListener: vi.fn(),
-        removeListener: vi.fn(),
-        dispatchEvent: vi.fn(),
-      })),
-    });
+    restoreMatchMedia = installMatchMediaMock(true);
   });
 
   afterEach(() => {
     cleanup();
+    restoreMatchMedia?.();
+    restoreMatchMedia = null;
     vi.clearAllMocks();
   });
 

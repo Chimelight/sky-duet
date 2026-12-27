@@ -1,24 +1,109 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import type {
+  AiInstallOptions,
+  AiTranscribeOptions,
+  AppSettings,
+  CustomRealmSpot,
+  DrumInstrumentProfile,
+  InstrumentProfile,
+  SkyDuetProject,
+  TrackMappingReport,
+} from "../../types";
 import {
   DEFAULT_IPC_TIMEOUT_MS,
   DesktopRuntimeRequiredError,
   EXTENDED_IPC_TIMEOUT_MS,
   IpcTimeoutError,
+  analyzeProject,
   calibrateSceneKey,
+  cancelAiTask,
+  cancelUpdateDownload,
+  checkForUpdates,
+  deleteCustomInstrumentIcon,
+  deleteSavedProject,
   downloadAndInstallUpdate,
+  duplicateTrack,
+  emergencyStop,
+  exportActiveProjectJson,
   formatIpcError,
+  getActiveAnalysis,
+  getActiveProjectPath,
+  getAiTranscriberStatus,
+  getAppVersion,
+  getCustomRealmSpots,
+  getDataDirPath,
+  getDrumProfiles,
+  getGithubTokenStatus,
+  getHotkeyStatuses,
+  getPlatformInfo,
+  getPlaybackSnapshot,
+  getSettings,
+  importAudioBase64,
+  importAudioPath,
+  importScoreBase64,
+  installAiTranscriber,
   invokeWithTimeout,
   isDesktopRuntimeRequiredError,
   isIpcTimeoutError,
+  isRunningAsAdmin,
+  isTauriRuntime,
+  listAudioDevices,
+  listCustomInstrumentIcons,
+  listInstruments,
+  listSampledInstruments,
+  listSavedProjects,
+  loadDemoProject,
+  loadInstrumentSamplePack,
+  loadSavedProject,
+  mergeTracks,
+  onAiProgress,
+  onHotkey,
+  onInstrumentIconsUpdated,
+  onInstrumentsUpdated,
+  onKeyTestDone,
+  onOverlayBanner,
+  onOverlayVisibility,
+  onPlaybackSnapshot,
+  onProjectUpdated,
+  onSamplerProgress,
+  onSettingsUpdated,
+  onUpdateProgress,
   openAiRuntimeDir,
+  openDataDir,
+  openExternalUrl,
   prepareDiagnosticIssueDraft,
   readRecentLogs,
+  readSampleWavBase64,
+  recoverOverlayWindow,
+  refreshAiTranscriberStatus,
+  registerCustomInstrument,
+  reloadActiveProjectFromDisk,
+  renameSavedProject,
   runAutoSampler,
+  saveCustomInstrumentIcon,
+  saveCustomRealmSpots,
+  saveDrumProfile,
+  saveGithubToken,
+  saveSettings,
   setIpcTimeoutOverrideForTest,
+  setOverlayClickThrough,
   setOverlayVisibility,
+  setOverlayWindowSize,
+  splitTrack,
+  startCurrentWindowDragging,
+  startPlayback,
+  submitDiagnosticIssue,
+  testKeySequence,
+  togglePause,
+  toggleProjectFavorite,
   uninstallAiTranscriber,
+  updateInstrumentSustain,
 } from "../bridge";
+
+const startDraggingMock = vi.hoisted(() => vi.fn(async () => {}));
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
@@ -28,12 +113,23 @@ vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async () => () => {}),
 }));
 
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: vi.fn(() => ({
+    startDragging: startDraggingMock,
+  })),
+}));
+
 const mockedInvoke = vi.mocked(invoke);
+const mockedListen = vi.mocked(listen);
+const mockedGetCurrentWindow = vi.mocked(getCurrentWindow);
 
 describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     mockedInvoke.mockReset();
+    mockedListen.mockReset().mockResolvedValue(() => {});
+    startDraggingMock.mockReset().mockResolvedValue(undefined);
+    mockedGetCurrentWindow.mockClear();
     setIpcTimeoutOverrideForTest(null);
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
   });
@@ -209,5 +305,401 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
         autoLaunch: true,
       })
     ).rejects.toBeInstanceOf(DesktopRuntimeRequiredError);
+  });
+
+  it("handles timeout error guards, disabled timeouts, and late invoke rejections cleanly", async () => {
+    expect(isIpcTimeoutError({ code: "IPC_TIMEOUT" })).toBe(true);
+    expect(isIpcTimeoutError(null)).toBe(false);
+    expect(isIpcTimeoutError(new Error("other"))).toBe(false);
+    expect(formatIpcError(new Error(""))).toBe("Error");
+
+    // Explicit non-positive timeoutMs and override=0 bypass timer creation
+    mockedInvoke.mockResolvedValueOnce("ok-zero");
+    expect(await invokeWithTimeout("no_timer_cmd", undefined, 0)).toBe("ok-zero");
+    expect(vi.getTimerCount()).toBe(0);
+
+    setIpcTimeoutOverrideForTest(0);
+    mockedInvoke.mockResolvedValueOnce("ok-override-off");
+    expect(await invokeWithTimeout("override_off_cmd", { a: 1 })).toBe(
+      "ok-override-off"
+    );
+    expect(vi.getTimerCount()).toBe(0);
+    setIpcTimeoutOverrideForTest(null);
+
+    // Late rejection after timeout must not cause an unhandled rejection
+    let rejectLate!: (err: unknown) => void;
+    mockedInvoke.mockReturnValueOnce(
+      new Promise((_, reject) => {
+        rejectLate = reject;
+      })
+    );
+    const p = invokeWithTimeout("late_fail", undefined, 50);
+    const expectation = expect(p).rejects.toThrow(/IPC_TIMEOUT.*late_fail/);
+    await vi.advanceTimersByTimeAsync(50);
+    await expectation;
+    rejectLate(new Error("too late"));
+    await Promise.resolve();
+  });
+
+  it("provides safe browser-preview fallbacks outside Tauri runtime", async () => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    expect(isTauriRuntime()).toBe(false);
+
+    // Preview custom instrument icon CRUD
+    expect(
+      await saveCustomInstrumentIcon({
+        instrumentId: "preview_piano",
+        fileName: "icon.png",
+        dataBase64: "data:image/png;base64,AAAA",
+      })
+    ).toBe("data:image/png;base64,AAAA");
+    expect(await listCustomInstrumentIcons()).toEqual({
+      preview_piano: "data:image/png;base64,AAAA",
+    });
+    await deleteCustomInstrumentIcon("preview_piano");
+    expect(await listCustomInstrumentIcons()).toEqual({});
+
+    // Overlay & updater no-ops
+    await setOverlayVisibility(true);
+    await setOverlayClickThrough(true);
+    await setOverlayWindowSize(320, 240);
+    await recoverOverlayWindow();
+    await startCurrentWindowDragging();
+    await cancelUpdateDownload();
+    expect(mockedInvoke).not.toHaveBeenCalled();
+    expect(startDraggingMock).not.toHaveBeenCalled();
+
+    // Preview metadata defaults
+    const hotkeys = await getHotkeyStatuses();
+    expect(hotkeys).toHaveLength(7);
+    expect(hotkeys.map((h) => h.action)).toContain("toggle_overlay");
+    expect(await isRunningAsAdmin()).toBe(false);
+    expect(await updateInstrumentSustain("piano_standard", true)).toEqual([]);
+    expect(await loadInstrumentSamplePack("piano_standard")).toBeNull();
+
+    const aiStatus = await getAiTranscriberStatus();
+    expect(aiStatus.installed).toBe(false);
+    expect(aiStatus.message).toBe("Browser preview");
+    expect((await refreshAiTranscriberStatus(true)).message).toBe(
+      "Browser preview"
+    );
+
+    expect(await getAppVersion()).toBe("0.1.0-preview");
+    const updatePreview = await checkForUpdates();
+    expect(updatePreview.hasUpdate).toBe(false);
+    expect(updatePreview.currentVersion).toBe("0.1.0-preview");
+
+    // All event listeners return callable no-op unsubscribers outside Tauri
+    const unsubscribers = await Promise.all([
+      onSamplerProgress(vi.fn()),
+      onKeyTestDone(vi.fn()),
+      onOverlayBanner(vi.fn()),
+      onHotkey(vi.fn()),
+      onProjectUpdated(vi.fn()),
+      onSettingsUpdated(vi.fn()),
+      onInstrumentsUpdated(vi.fn()),
+      onInstrumentIconsUpdated(vi.fn()),
+      onPlaybackSnapshot(vi.fn()),
+      onOverlayVisibility(vi.fn()),
+      onAiProgress(vi.fn()),
+      onUpdateProgress(vi.fn()),
+    ]);
+    for (const unsub of unsubscribers) {
+      expect(() => unsub()).not.toThrow();
+    }
+    expect(mockedListen).not.toHaveBeenCalled();
+  });
+
+  it("subscribes to Tauri event channels, forwards payloads, and degrades safely when listen rejects", async () => {
+    const channelHandlers = new Map<string, (ev: { payload: unknown }) => void>();
+    const unlistenSpies = new Map<string, ReturnType<typeof vi.fn>>();
+
+    mockedListen.mockImplementation(async (eventName, handler) => {
+      channelHandlers.set(eventName, handler as (ev: { payload: unknown }) => void);
+      const unlisten = vi.fn();
+      unlistenSpies.set(eventName, unlisten);
+      return unlisten;
+    });
+
+    const samplerCb = vi.fn();
+    const keyTestCb = vi.fn();
+    const bannerCb = vi.fn();
+    const hotkeyCb = vi.fn();
+    const projectCb = vi.fn();
+    const settingsCb = vi.fn();
+    const instCb = vi.fn();
+    const iconsCb = vi.fn();
+    const snapshotCb = vi.fn();
+    const visibilityCb = vi.fn();
+    const aiCb = vi.fn();
+    const updateCb = vi.fn();
+
+    const unsubs = await Promise.all([
+      onSamplerProgress(samplerCb),
+      onKeyTestDone(keyTestCb),
+      onOverlayBanner(bannerCb),
+      onHotkey(hotkeyCb),
+      onProjectUpdated(projectCb),
+      onSettingsUpdated(settingsCb),
+      onInstrumentsUpdated(instCb),
+      onInstrumentIconsUpdated(iconsCb),
+      onPlaybackSnapshot(snapshotCb),
+      onOverlayVisibility(visibilityCb),
+      onAiProgress(aiCb),
+      onUpdateProgress(updateCb),
+    ]);
+
+    channelHandlers.get("skyduet://sampler-progress")?.({ payload: { key: 1 } });
+    channelHandlers.get("skyduet://key-test-done")?.({ payload: { ok: true } });
+    channelHandlers.get("skyduet://overlay-banner")?.({ payload: { tone: "info" } });
+    channelHandlers.get("skyduet://hotkey")?.({ payload: "toggle_overlay" });
+    channelHandlers.get("skyduet://project-updated")?.({ payload: { bestKey: 5 } });
+    channelHandlers.get("skyduet://settings-updated")?.({ payload: { theme: "dark" } });
+    channelHandlers.get("skyduet://instruments-updated")?.({ payload: null });
+    channelHandlers.get("skyduet://instrument-icons-updated")?.({ payload: null });
+    channelHandlers.get("skyduet://playback-snapshot")?.({ payload: { state: "idle" } });
+    channelHandlers.get("skyduet://overlay-visibility")?.({ payload: 1 });
+    channelHandlers.get("skyduet://ai-progress")?.({ payload: { progress: 50 } });
+    channelHandlers.get("skyduet://update-progress")?.({ payload: { stage: "done" } });
+
+    expect(samplerCb).toHaveBeenCalledWith({ key: 1 });
+    expect(keyTestCb).toHaveBeenCalledWith({ ok: true });
+    expect(bannerCb).toHaveBeenCalledWith({ tone: "info" });
+    expect(hotkeyCb).toHaveBeenCalledWith("toggle_overlay");
+    expect(projectCb).toHaveBeenCalledWith({ bestKey: 5 });
+    expect(settingsCb).toHaveBeenCalledWith({ theme: "dark" });
+    expect(instCb).toHaveBeenCalledTimes(1);
+    expect(iconsCb).toHaveBeenCalledTimes(1);
+    expect(snapshotCb).toHaveBeenCalledWith({ state: "idle" });
+    expect(visibilityCb).toHaveBeenCalledWith(true);
+    expect(aiCb).toHaveBeenCalledWith({ progress: 50 });
+    expect(updateCb).toHaveBeenCalledWith({ stage: "done" });
+
+    unsubs.forEach((u) => u());
+    for (const spy of unlistenSpies.values()) {
+      expect(spy).toHaveBeenCalledTimes(1);
+    }
+
+    // Listen rejection degrades cleanly to callable no-op unsubscribe
+    mockedListen.mockRejectedValue(new Error("event bus unavailable"));
+    const fallbackUnsubs = await Promise.all([
+      onSamplerProgress(vi.fn()),
+      onKeyTestDone(vi.fn()),
+      onOverlayBanner(vi.fn()),
+      onHotkey(vi.fn()),
+      onProjectUpdated(vi.fn()),
+      onSettingsUpdated(vi.fn()),
+      onInstrumentsUpdated(vi.fn()),
+      onInstrumentIconsUpdated(vi.fn()),
+      onPlaybackSnapshot(vi.fn()),
+      onOverlayVisibility(vi.fn()),
+      onAiProgress(vi.fn()),
+      onUpdateProgress(vi.fn()),
+    ]);
+    for (const unsub of fallbackUnsubs) {
+      expect(() => unsub()).not.toThrow();
+    }
+  });
+
+  it("delegates Tauri runtime command wrappers with exact command names and payloads", async () => {
+    mockedInvoke.mockResolvedValue({ ok: true });
+
+    const dummyInstrument = { id: "custom_1" } as InstrumentProfile;
+    const dummySettings = { theme: "dark" } as AppSettings;
+    const dummyProject = { schemaVersion: "1.1.0" } as SkyDuetProject;
+    const dummyReport = { trackId: "t1" } as TrackMappingReport;
+    const dummyDrum = { instrumentId: "drum_1" } as DrumInstrumentProfile;
+    const dummySpots = [{ id: "spot_1" }] as CustomRealmSpot[];
+    const dummyInstallOpts = { useMirror: true } as unknown as AiInstallOptions;
+    const dummyTranscribeOpts = {
+      separateStems: true,
+    } as unknown as AiTranscribeOptions;
+
+    await listInstruments();
+    await listCustomInstrumentIcons();
+    await saveCustomInstrumentIcon({
+      instrumentId: "piano",
+      fileName: "a.png",
+      dataBase64: "AAA",
+    });
+    await deleteCustomInstrumentIcon("piano");
+    await registerCustomInstrument(dummyInstrument);
+    await listSampledInstruments();
+    await readSampleWavBase64("piano", 3);
+    await getSettings();
+    await saveSettings(dummySettings);
+    await listAudioDevices();
+    await loadDemoProject();
+    await importScoreBase64("demo.mid", "BASE64");
+    await analyzeProject(dummyProject);
+    await splitTrack(dummyProject, "t1");
+    await duplicateTrack(dummyProject, "t1");
+    await mergeTracks(dummyProject, ["t1", "t2"]);
+    await getActiveAnalysis();
+    await listSavedProjects();
+    await loadSavedProject("p1");
+    await deleteSavedProject("p1");
+    await toggleProjectFavorite("p1");
+    await renameSavedProject("p1", "New Title");
+    await exportActiveProjectJson();
+    await getActiveProjectPath();
+    await reloadActiveProjectFromDisk();
+    await getGithubTokenStatus();
+    await saveGithubToken("ghp_dummy");
+    await submitDiagnosticIssue({
+      title: "Bug",
+      category: "bug",
+      module: "UI",
+      description: "Details",
+    });
+    await openExternalUrl("https://github.com/Chimelight/sky-duet");
+    await getDrumProfiles();
+    await saveDrumProfile(dummyDrum);
+    await getCustomRealmSpots();
+    await saveCustomRealmSpots(dummySpots);
+    await getDataDirPath();
+    await openDataDir();
+    await testKeySequence("15", 2);
+    await startPlayback({
+      report: dummyReport,
+      speed: 1.0,
+      armedAudioSync: false,
+    });
+    await startPlayback({
+      report: dummyReport,
+      speed: 1.25,
+      armedAudioSync: true,
+      anchorFirstKey: 4,
+      anchorTimeMs: 1200,
+    });
+    await togglePause();
+    await emergencyStop();
+    await getPlaybackSnapshot();
+    await setOverlayClickThrough(true);
+    await setOverlayWindowSize(400, 300);
+    await recoverOverlayWindow();
+    await startCurrentWindowDragging();
+    await getHotkeyStatuses();
+    await isRunningAsAdmin();
+    await updateInstrumentSustain("piano_standard", true);
+    await loadInstrumentSamplePack("piano_standard");
+    await getPlatformInfo();
+    await getAiTranscriberStatus();
+    await refreshAiTranscriberStatus();
+    await refreshAiTranscriberStatus(true);
+    await installAiTranscriber(dummyInstallOpts);
+    await importAudioBase64("song.mp3", "DATA", dummyTranscribeOpts);
+    await importAudioPath("song.mp3", dummyTranscribeOpts);
+    await cancelAiTask();
+    await uninstallAiTranscriber();
+    await openAiRuntimeDir();
+    await getAppVersion();
+    await checkForUpdates();
+    await checkForUpdates(false);
+    await downloadAndInstallUpdate({
+      assetName: "SkyDuet.exe",
+      downloadUrl: "https://example.com/SkyDuet.exe",
+      sha256sumsUrl: "https://example.com/SHA256SUMS.txt",
+      autoLaunch: false,
+    });
+    await cancelUpdateDownload();
+
+    expect(startDraggingMock).toHaveBeenCalledTimes(1);
+    expect(mockedInvoke.mock.calls.map(([cmd]) => cmd)).toEqual([
+      "list_instruments",
+      "list_custom_instrument_icons",
+      "save_custom_instrument_icon",
+      "delete_custom_instrument_icon",
+      "register_custom_instrument",
+      "list_sampled_instruments",
+      "read_sample_wav_base64",
+      "get_settings",
+      "save_settings",
+      "list_audio_devices",
+      "load_demo_project",
+      "import_score_base64",
+      "analyze_project",
+      "split_track_cmd",
+      "duplicate_track_cmd",
+      "merge_tracks_cmd",
+      "get_active_analysis",
+      "list_saved_projects",
+      "load_saved_project",
+      "delete_saved_project",
+      "toggle_project_favorite",
+      "rename_saved_project",
+      "export_active_project_json",
+      "get_active_project_path",
+      "reload_active_project_from_disk",
+      "get_github_token_status",
+      "save_github_token_cmd",
+      "submit_diagnostic_issue",
+      "open_external_url",
+      "get_drum_profiles",
+      "save_drum_profile",
+      "get_custom_realm_spots",
+      "save_custom_realm_spots",
+      "get_data_dir_path",
+      "open_data_dir",
+      "test_key_sequence",
+      "start_playback_cmd",
+      "start_playback_cmd",
+      "toggle_pause_cmd",
+      "emergency_stop_cmd",
+      "get_playback_snapshot",
+      "set_overlay_click_through",
+      "set_overlay_window_size",
+      "recover_overlay_window",
+      "get_hotkey_statuses",
+      "is_running_as_admin",
+      "update_instrument_sustain",
+      "load_instrument_sample_pack",
+      "get_platform_info",
+      "get_ai_transcriber_status",
+      "get_ai_transcriber_status",
+      "get_ai_transcriber_status",
+      "install_ai_transcriber",
+      "import_audio_base64",
+      "import_audio_path",
+      "cancel_ai_task",
+      "uninstall_ai_transcriber",
+      "open_ai_runtime_dir",
+      "get_app_version",
+      "check_for_updates",
+      "check_for_updates",
+      "download_and_install_update",
+      "cancel_update_download",
+    ]);
+    expect(mockedInvoke).toHaveBeenCalledWith("start_playback_cmd", {
+      report: dummyReport,
+      speed: 1.0,
+      armedAudioSync: false,
+      anchorFirstKey: null,
+      anchorTimeMs: null,
+    });
+    expect(mockedInvoke).toHaveBeenCalledWith("start_playback_cmd", {
+      report: dummyReport,
+      speed: 1.25,
+      armedAudioSync: true,
+      anchorFirstKey: 4,
+      anchorTimeMs: 1200,
+    });
+    expect(mockedInvoke).toHaveBeenCalledWith("get_ai_transcriber_status", {
+      forceRefresh: false,
+    });
+    expect(mockedInvoke).toHaveBeenCalledWith("get_ai_transcriber_status", {
+      forceRefresh: true,
+    });
+    expect(mockedInvoke).toHaveBeenCalledWith("check_for_updates", {
+      includePrereleases: true,
+    });
+    expect(mockedInvoke).toHaveBeenCalledWith("check_for_updates", {
+      includePrereleases: false,
+    });
+    expect(mockedInvoke).toHaveBeenCalledWith("rename_saved_project", {
+      projectId: "p1",
+      newTitle: "New Title",
+    });
+    expect(mockedInvoke).toHaveBeenCalledWith("cancel_update_download");
   });
 });

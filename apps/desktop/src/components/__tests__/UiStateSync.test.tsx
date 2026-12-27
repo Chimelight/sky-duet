@@ -18,27 +18,19 @@ import {
   type DrumInstrumentProfile,
   type InstrumentProfile,
   type PlayMode,
-  type PlaybackSnapshot,
   type ProjectAnalysisResponse,
   type SkyDuetProject,
   type TrackMappingReport,
 } from "../../types";
-
-interface Deferred<T> {
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-  reject: (err: unknown) => void;
-}
-
-function createDeferred<T>(): Deferred<T> {
-  let resolve!: (value: T) => void;
-  let reject!: (err: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
+import {
+  SAMPLE_DRUM,
+  SAMPLE_HARP,
+  SAMPLE_PIANO,
+  createDeferred,
+  installMatchMediaMock,
+  makeMockIdleSnapshot,
+  makeMockSettings,
+} from "./testFixtures";
 
 const bridgeMocks = vi.hoisted(() => ({
   isTauri: true,
@@ -183,113 +175,14 @@ import { StudioPage } from "../StudioPage";
 import { FeedbackModal } from "../FeedbackModal";
 
 const SAMPLE_INSTRUMENTS: InstrumentProfile[] = [
-  {
-    id: "piano_standard",
-    nameZh: "常规钢琴",
-    nameEn: "Piano Keyboard",
-    archetype: "melody_15key_nonsustain",
-    keyCount: 15,
-    baseOctave: 4,
-    minMidiC: 60,
-    maxMidiC: 84,
-    supportsSustain: false,
-    recommendedRoles: ["melody", "harmony"],
-    synthTimbre: "piano",
-    verifiedOnSteam: true,
-    iconAsset: "piano_standard.webp",
-  },
-  {
-    id: "harp_standard",
-    nameZh: "竖琴",
-    nameEn: "Harp",
-    archetype: "melody_15key_nonsustain",
-    keyCount: 15,
-    baseOctave: 4,
-    minMidiC: 60,
-    maxMidiC: 84,
-    supportsSustain: false,
-    recommendedRoles: ["harmony"],
-    synthTimbre: "harp",
-    verifiedOnSteam: true,
-    iconAsset: "harp_standard.webp",
-  },
-  {
-    id: "drum_standard",
-    nameZh: "常规手鼓",
-    nameEn: "Drum",
-    archetype: "unpitched_8key_percussion",
-    keyCount: 8,
-    baseOctave: 0,
-    minMidiC: 0,
-    maxMidiC: 0,
-    supportsSustain: false,
-    recommendedRoles: ["percussion"],
-    synthTimbre: "drum_kit",
-    verifiedOnSteam: true,
-    iconAsset: "drum_standard.webp",
-  },
+  SAMPLE_PIANO,
+  SAMPLE_HARP,
+  SAMPLE_DRUM,
 ];
 
-const SAMPLE_SETTINGS: AppSettings = {
-  theme: "dark",
-  locale: "zh-CN",
-  overlayOpacity: 0.86,
-  keybindPresetName: "standard_right_hand",
-  keys15: [
-    "Y",
-    "U",
-    "I",
-    "O",
-    "P",
-    "H",
-    "J",
-    "K",
-    "L",
-    ";",
-    "N",
-    "M",
-    ",",
-    ".",
-    "/",
-  ],
-  keys8: ["Y", "U", "I", "O", "P", "H", "J", "K"],
-  humanize: {
-    enabled: true,
-    onsetJitterMs: 8,
-    durationJitterMs: 5,
-    chordSpreadMs: 3,
-  },
-  sync: {
-    userOffsetMs: -35,
-    sustainReleaseGapMs: 35,
-    keyAdaptMode: "local_harmonious",
-    detectedSceneKey: 0,
-    detectedSceneOctave: 4,
-  },
-  hotkeys: {
-    calibrateKey: "F7",
-    toggleOverlay: "F8",
-    playOrArm: "F9",
-    emergencyStop: "F10",
-    prevTrack: "Alt+[",
-    nextTrack: "Alt+]",
-    toggleGuide: "Alt+V",
-  },
-  targetProcessName: "Sky.exe",
-  enforceFocusGuard: true,
-  autoCheckUpdates: false,
-};
+const SAMPLE_SETTINGS = makeMockSettings();
 
-const IDLE_SNAPSHOT: PlaybackSnapshot = {
-  state: "idle",
-  trackName: "",
-  instrumentName: "",
-  currentMs: 0,
-  totalMs: 120_000,
-  speed: 1.0,
-  activeKeys: [],
-  statusMessage: "",
-};
+const IDLE_SNAPSHOT = makeMockIdleSnapshot({ totalMs: 120_000 });
 
 function makeReport(
   trackId: string,
@@ -430,7 +323,7 @@ function makeProjectAnalysis(options?: {
 }
 
 describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () => {
-  const originalMatchMedia = window.matchMedia;
+  let restoreMatchMedia: (() => void) | null = null;
 
   beforeEach(() => {
     bridgeMocks.isTauri = true;
@@ -448,31 +341,15 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
     bridgeMocks.saveCustomInstrumentIcon.mockReset();
     bridgeMocks.runAutoSampler.mockReset();
 
-    Object.defineProperty(window, "matchMedia", {
-      writable: true,
-      configurable: true,
-      value: vi.fn().mockImplementation((query: string) => ({
-        matches: true,
-        media: query,
-        onchange: null,
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
-        addListener: vi.fn(),
-        removeListener: vi.fn(),
-        dispatchEvent: vi.fn(),
-      })),
-    });
+    restoreMatchMedia = installMatchMediaMock(true);
   });
 
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
     vi.restoreAllMocks();
-    Object.defineProperty(window, "matchMedia", {
-      writable: true,
-      configurable: true,
-      value: originalMatchMedia,
-    });
+    restoreMatchMedia?.();
+    restoreMatchMedia = null;
   });
 
   describe("1. No success side-effects on backend failure / timeout", () => {
