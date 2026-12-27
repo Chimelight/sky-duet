@@ -156,6 +156,10 @@ jobs:
         working-directory: apps/desktop
         run: pnpm test:e2e
 
+      - name: Run Windows desktop audit script self-test
+        working-directory: apps/desktop
+        run: pnpm test:desktop:win:self-test
+
   python-plugin-test:
     name: AI Audio Plugin Unit Tests (${{ matrix.os }})
     strategy:
