@@ -2,7 +2,7 @@ use base64::Engine;
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
 use serde::{Deserialize, Serialize};
 use skyduet_core::dsp::{
-    detect_pitch_yin_robust, midi_to_freq, AudioSyncTrigger, CalibrationError,
+    detect_pitch_yin_robust, midi_to_freq, AudioSyncTrigger, CalibrationError, SyncTriggerHit,
 };
 use skyduet_core::highlight::recommend_highlights;
 use skyduet_core::importer::{MidiImporter, ScoreImporter, SkyJsonImporter};
@@ -33,7 +33,7 @@ use skyduet_platform::sampler::{
     run_auto_sampler_with_options, AutoSampleResult, AutoSamplerOptions,
 };
 use skyduet_platform::scheduler::{
-    build_action_timeline, run_timeline_blocking, PlaybackSnapshot, PlaybackState,
+    build_action_timeline, run_timeline_blocking, PlaybackSnapshot, PlaybackState, ScheduledAction,
 };
 use skyduet_platform::storage::{
     AppLogger, CustomRealmSpot, DrumInstrumentProfile, DrumProfileStore, InstrumentIconStore,
@@ -50,9 +50,10 @@ use skyduet_platform::updater::{
     UpdateProgressEvent,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -343,6 +344,201 @@ fn load_instrument_sample_pack_from_dir(
     }))
 }
 
+fn log_warn_nonblocking(logger: &Arc<AppLogger>, message: impl Into<String>) {
+    let logger = Arc::clone(logger);
+    let msg = message.into();
+    let _ = thread::Builder::new()
+        .name("skyduet-log".to_string())
+        .spawn(move || {
+            logger.warn(&msg);
+        });
+}
+
+fn resolve_app_data_dir(env_override: Option<OsString>, default_dir: PathBuf) -> PathBuf {
+    if let Some(raw) = env_override {
+        match raw.to_str() {
+            Some(s) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return PathBuf::from(trimmed);
+                }
+            }
+            None => {
+                if !raw.is_empty() {
+                    return PathBuf::from(raw);
+                }
+            }
+        }
+    }
+    default_dir
+}
+
+#[derive(Debug, Clone)]
+struct AudioSyncMatch {
+    #[allow(dead_code)]
+    hit: SyncTriggerHit,
+    sample_rate: u32,
+    chunk_end_instant: Instant,
+    alignment_delta_ms: i64,
+}
+
+/// Computes the signed offset (in milliseconds) from the end of the scanned PCM window
+/// (`chunk_end_instant`) to the desired timeline origin `t = 0`:
+/// - Positive: timeline `t = 0` is still in the future -> delay before starting playback.
+/// - Negative: timeline `t = 0` already passed -> skip/shift timeline forward by `-delta`.
+fn compute_sync_alignment_delta_ms(
+    hit: &SyncTriggerHit,
+    window_samples: usize,
+    sample_rate: u32,
+) -> i64 {
+    if sample_rate == 0 {
+        return hit.clock_origin_ms;
+    }
+    let window_dur_ms = ((window_samples as f64) * 1000.0 / (sample_rate as f64)).round() as i64;
+    hit.clock_origin_ms - window_dur_ms
+}
+
+/// Stateful streaming audio-sync trigger wrapper that adapts lazily to the real WASAPI
+/// capture sample rate (44.1kHz / 48kHz / 96kHz / etc.) and maintains a ~40ms overlap tail
+/// across chunk boundaries so onsets straddling two chunks are never missed.
+struct StreamingAudioSyncScanner {
+    target_freq_hz: f64,
+    anchor_time_ms: u64,
+    user_offset_ms: i64,
+    overlap_ms: u64,
+    trigger: Option<AudioSyncTrigger>,
+    overlap_tail: Vec<f32>,
+}
+
+impl StreamingAudioSyncScanner {
+    fn new(target_freq_hz: f64, anchor_time_ms: u64, user_offset_ms: i64) -> Self {
+        Self {
+            target_freq_hz,
+            anchor_time_ms,
+            user_offset_ms,
+            overlap_ms: 40,
+            trigger: None,
+            overlap_tail: Vec::new(),
+        }
+    }
+
+    fn push_chunk(
+        &mut self,
+        chunk: &[f32],
+        actual_sr: u32,
+        chunk_end_instant: Instant,
+    ) -> Option<AudioSyncMatch> {
+        if actual_sr == 0 || chunk.is_empty() {
+            return None;
+        }
+        if self.trigger.as_ref().map(|t| t.sample_rate) != Some(actual_sr) {
+            self.trigger = Some(AudioSyncTrigger::new(
+                self.target_freq_hz,
+                self.anchor_time_ms,
+                self.user_offset_ms,
+                actual_sr,
+            ));
+            self.overlap_tail.clear();
+        }
+
+        let mut window = Vec::with_capacity(self.overlap_tail.len() + chunk.len());
+        window.extend_from_slice(&self.overlap_tail);
+        window.extend_from_slice(chunk);
+
+        let hit_opt = self.trigger.as_ref().and_then(|t| t.scan_stream(&window));
+
+        let overlap_samples = ((actual_sr as usize) * (self.overlap_ms as usize)) / 1000;
+        if overlap_samples == 0 {
+            self.overlap_tail.clear();
+        } else if window.len() > overlap_samples {
+            self.overlap_tail.clear();
+            self.overlap_tail
+                .extend_from_slice(&window[window.len() - overlap_samples..]);
+        } else {
+            self.overlap_tail.clear();
+            self.overlap_tail.extend_from_slice(&window);
+        }
+
+        hit_opt.map(|hit| {
+            let alignment_delta_ms = compute_sync_alignment_delta_ms(&hit, window.len(), actual_sr);
+            AudioSyncMatch {
+                hit,
+                sample_rate: actual_sr,
+                chunk_end_instant,
+                alignment_delta_ms,
+            }
+        })
+    }
+}
+
+/// Shifts a scheduled action timeline backward by `skip_ms` when audio-sync alignment detects
+/// that timeline `t = 0` already passed.
+///
+/// Guarantees:
+/// - Notes with `KeyDown` at `>= skip_ms` are shifted cleanly to `time_ms - skip_ms`.
+/// - Barely-late downbeats (`skip_ms - time_ms <= 60ms`) whose matching `KeyUp` still has
+///   `>= 25ms` remaining are clamped to `t = 0` so chunk detection latency doesn't drop the
+///   first beat.
+/// - Earlier notes are dropped together with their matching `KeyUp` so zero orphan presses
+///   or orphan releases are produced.
+fn shift_actions_for_skip(actions: &[ScheduledAction], skip_ms: u64) -> Vec<ScheduledAction> {
+    if skip_ms == 0 {
+        return actions.to_vec();
+    }
+    const LATE_DOWNBEAT_GRACE_MS: u64 = 60;
+    const MIN_REMAINING_HOLD_MS: u64 = 25;
+
+    let mut out = Vec::with_capacity(actions.len());
+    let mut emitted_downs: BTreeMap<u8, usize> = BTreeMap::new();
+
+    for (idx, act) in actions.iter().enumerate() {
+        if act.is_down {
+            if act.time_ms >= skip_ms {
+                let mut shifted = act.clone();
+                shifted.time_ms -= skip_ms;
+                out.push(shifted);
+                *emitted_downs.entry(act.key_index).or_insert(0) += 1;
+            } else if skip_ms - act.time_ms <= LATE_DOWNBEAT_GRACE_MS {
+                let has_remaining_body = actions[idx + 1..]
+                    .iter()
+                    .find(|next| !next.is_down && next.key_index == act.key_index)
+                    .is_some_and(|up| up.time_ms >= skip_ms.saturating_add(MIN_REMAINING_HOLD_MS));
+                if has_remaining_body {
+                    let mut clamped = act.clone();
+                    clamped.time_ms = 0;
+                    out.push(clamped);
+                    *emitted_downs.entry(act.key_index).or_insert(0) += 1;
+                }
+            }
+        } else if let Some(count) = emitted_downs.get_mut(&act.key_index) {
+            if *count > 0 {
+                *count -= 1;
+                let mut shifted = act.clone();
+                shifted.time_ms = act.time_ms.saturating_sub(skip_ms);
+                out.push(shifted);
+            }
+        }
+    }
+
+    out.sort_by_key(|a| (a.time_ms, a.is_down, a.key_index));
+    out
+}
+
+/// Interruptibly waits until `deadline` in short `<= 10ms` slices, returning `false`
+/// immediately if `stop_flag` is set.
+fn wait_interruptible_until(deadline: Instant, stop_flag: &AtomicBool) -> bool {
+    const SLICE: Duration = Duration::from_millis(10);
+    while !stop_flag.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        let remaining = deadline - now;
+        thread::sleep(remaining.min(SLICE));
+    }
+    false
+}
+
 #[derive(Clone)]
 pub struct SharedAppState {
     pub registry: Arc<Mutex<InstrumentRegistry>>,
@@ -359,6 +555,8 @@ pub struct SharedAppState {
     pub live_speed: Arc<Mutex<f64>>,
     pub live_status_msg: Arc<Mutex<String>>,
     pub stop_flag: Arc<AtomicBool>,
+    pub active_run_stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    pub playback_run_id: Arc<AtomicU64>,
     pub pause_flag: Arc<AtomicBool>,
     pub ai_installing: Arc<AtomicBool>,
     pub ai_busy: Arc<AtomicBool>,
@@ -463,6 +661,8 @@ impl SharedAppState {
             live_speed: Arc::new(Mutex::new(1.0)),
             live_status_msg: Arc::new(Mutex::new("待机中".to_string())),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            active_run_stop: Arc::new(Mutex::new(None)),
+            playback_run_id: Arc::new(AtomicU64::new(0)),
             pause_flag: Arc::new(AtomicBool::new(false)),
             ai_installing: Arc::new(AtomicBool::new(false)),
             ai_busy: Arc::new(AtomicBool::new(false)),
@@ -487,7 +687,66 @@ impl SharedAppState {
         self.data_dir.join("user_samples")
     }
 
+    fn begin_new_playback_run(&self) -> (u64, Arc<AtomicBool>) {
+        let new_stop = Arc::new(AtomicBool::new(false));
+        let (run_id, prev_stop) = if let Ok(mut guard) = self.active_run_stop.lock() {
+            let next_id = self
+                .playback_run_id
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
+            let prev = guard.replace(Arc::clone(&new_stop));
+            (next_id, prev)
+        } else {
+            let next_id = self
+                .playback_run_id
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
+            (next_id, None)
+        };
+        if let Some(prev) = prev_stop {
+            prev.store(true, Ordering::SeqCst);
+        }
+        self.stop_flag.store(false, Ordering::SeqCst);
+        self.pause_flag.store(false, Ordering::SeqCst);
+        (run_id, new_stop)
+    }
+
+    fn is_playback_run_current(&self, run_id: u64) -> bool {
+        self.playback_run_id.load(Ordering::SeqCst) == run_id
+    }
+
+    fn finish_playback_run_if_current(&self, run_id: u64, status_message: &str) -> bool {
+        if self.playback_run_id.load(Ordering::SeqCst) != run_id {
+            return false;
+        }
+        let Ok(mut active_stop) = self.active_run_stop.lock() else {
+            return false;
+        };
+        if self.playback_run_id.load(Ordering::SeqCst) != run_id {
+            return false;
+        }
+        *active_stop = None;
+        if let Ok(mut st) = self.playback_state.lock() {
+            *st = PlaybackState::Idle;
+        }
+        if let Ok(mut keys) = self.live_active_keys.lock() {
+            keys.clear();
+        }
+        if let Ok(mut msg) = self.live_status_msg.lock() {
+            *msg = status_message.to_string();
+        }
+        true
+    }
+
     fn trigger_emergency_stop(&self, reason: &str) {
+        let active_token = self
+            .active_run_stop
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().cloned());
+        if let Some(token) = active_token {
+            token.store(true, Ordering::SeqCst);
+        }
         self.stop_flag.store(true, Ordering::SeqCst);
         self.pause_flag.store(false, Ordering::SeqCst);
         if let Ok(mut st) = self.playback_state.lock() {
@@ -499,7 +758,7 @@ impl SharedAppState {
         if let Ok(mut msg) = self.live_status_msg.lock() {
             *msg = "已急停并释放全部按键".to_string();
         }
-        self.logger.warn(reason);
+        log_warn_nonblocking(&self.logger, reason);
     }
 }
 
@@ -541,74 +800,121 @@ fn list_instruments(state: State<'_, SharedAppState>) -> Result<Vec<InstrumentPr
     Ok(reg.list().into_iter().cloned().collect())
 }
 
-#[tauri::command]
-fn register_custom_instrument(
-    app: AppHandle,
+fn register_custom_instrument_in_state(
+    state: &SharedAppState,
     profile: InstrumentProfile,
-    state: State<'_, SharedAppState>,
 ) -> Result<Vec<InstrumentProfile>, String> {
     let inst_id = profile.id.clone();
-    let (all, custom_only) = {
-        let mut reg = state.registry.lock().map_err(|e| e.to_string())?;
-        reg.register_custom(profile);
-        (
-            reg.list().into_iter().cloned().collect::<Vec<_>>(),
-            reg.list_custom_only(),
-        )
+    let custom_only = {
+        let reg = state.registry.lock().map_err(|e| e.to_string())?;
+        let mut staged = reg.clone();
+        staged.register_custom(profile.clone());
+        staged.list_custom_only()
     };
 
     let custom_path = state.data_dir.join("custom_instruments.json");
-    if let Ok(json) = serde_json::to_string_pretty(&custom_only) {
-        let _ = fs::write(custom_path, json);
-    }
+    let json = serde_json::to_string_pretty(&custom_only)
+        .map_err(|e| format!("序列化自定义乐器配置失败: {}", e))?;
+    fs::write(&custom_path, json)
+        .map_err(|e| format!("写入 custom_instruments.json 失败: {}", e))?;
+
+    let all = {
+        let mut reg = state.registry.lock().map_err(|e| e.to_string())?;
+        reg.register_custom(profile);
+        reg.list().into_iter().cloned().collect::<Vec<_>>()
+    };
+
     state
         .logger
         .info(&format!("Registered custom instrument: {}", inst_id));
-    let _ = app.emit("skyduet://instruments-updated", ());
     Ok(all)
 }
 
 #[tauri::command]
-fn update_instrument_sustain(
+async fn register_custom_instrument(
     app: AppHandle,
+    profile: InstrumentProfile,
     state: State<'_, SharedAppState>,
-    instrument_id: String,
+) -> Result<Vec<InstrumentProfile>, String> {
+    let st = state.inner().clone();
+    let all = tauri::async_runtime::spawn_blocking(move || {
+        register_custom_instrument_in_state(&st, profile)
+    })
+    .await
+    .map_err(|e| format!("注册自定义乐器任务异常: {}", e))??;
+    let _ = app.emit("skyduet://instruments-updated", ());
+    Ok(all)
+}
+
+fn update_instrument_sustain_in_state(
+    state: &SharedAppState,
+    instrument_id: &str,
     supports_sustain: bool,
 ) -> Result<Vec<InstrumentProfile>, String> {
-    let (resolved_id, is_builtin, all, custom_only, reg_snapshot) = {
-        let mut reg = state.registry.lock().map_err(|e| e.to_string())?;
+    let (resolved_id, is_builtin, updated_profile, custom_only, staged_reg) = {
+        let reg = state.registry.lock().map_err(|e| e.to_string())?;
         let mut inst = reg
-            .get(&instrument_id)
+            .get(instrument_id)
             .cloned()
             .ok_or_else(|| format!("未找到乐器: {}", instrument_id))?;
         let resolved_id = inst.id.clone();
         let is_builtin = reg.is_builtin(&resolved_id);
         apply_sustain_to_profile(&mut inst, supports_sustain);
-        reg.register_custom(inst);
-        let all: Vec<InstrumentProfile> = reg.list().into_iter().cloned().collect();
-        let custom_only = reg.list_custom_only();
-        (resolved_id, is_builtin, all, custom_only, reg.clone())
+        let mut staged = reg.clone();
+        staged.register_custom(inst.clone());
+        let custom_only = staged.list_custom_only();
+        (resolved_id, is_builtin, inst, custom_only, staged)
     };
 
-    if is_builtin && builtin_default_sustain(&resolved_id) == Some(supports_sustain) {
-        remove_instrument_sustain_override(&state.data_dir, &resolved_id, &reg_snapshot)?;
+    let reverted_to_default =
+        is_builtin && builtin_default_sustain(&resolved_id) == Some(supports_sustain);
+
+    if reverted_to_default {
+        remove_instrument_sustain_override(&state.data_dir, &resolved_id, &staged_reg)?;
+    } else {
+        save_instrument_sustain_override(&state.data_dir, &resolved_id, supports_sustain)?;
+        if !is_builtin {
+            let custom_path = state.data_dir.join("custom_instruments.json");
+            let json = serde_json::to_string_pretty(&custom_only)
+                .map_err(|e| format!("序列化自定义乐器配置失败: {}", e))?;
+            fs::write(&custom_path, json)
+                .map_err(|e| format!("写入 custom_instruments.json 失败: {}", e))?;
+        }
+    }
+
+    let all = {
+        let mut reg = state.registry.lock().map_err(|e| e.to_string())?;
+        reg.register_custom(updated_profile);
+        reg.list().into_iter().cloned().collect::<Vec<_>>()
+    };
+
+    if reverted_to_default {
         state.logger.info(&format!(
             "Cleared instrument sustain override (reverted to built-in default): {} -> {}",
             resolved_id, supports_sustain
         ));
     } else {
-        save_instrument_sustain_override(&state.data_dir, &resolved_id, supports_sustain)?;
-        if !is_builtin {
-            let custom_path = state.data_dir.join("custom_instruments.json");
-            if let Ok(json) = serde_json::to_string_pretty(&custom_only) {
-                let _ = fs::write(custom_path, json);
-            }
-        }
         state.logger.info(&format!(
             "Updated instrument sustain override: {} -> {}",
             resolved_id, supports_sustain
         ));
     }
+    Ok(all)
+}
+
+#[tauri::command]
+async fn update_instrument_sustain(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+    instrument_id: String,
+    supports_sustain: bool,
+) -> Result<Vec<InstrumentProfile>, String> {
+    let st = state.inner().clone();
+    let all = tauri::async_runtime::spawn_blocking(move || {
+        update_instrument_sustain_in_state(&st, &instrument_id, supports_sustain)
+    })
+    .await
+    .map_err(|e| format!("更新乐器延音属性任务异常: {}", e))??;
     let _ = app.emit("skyduet://instruments-updated", ());
     Ok(all)
 }
@@ -757,22 +1063,34 @@ fn get_settings(state: State<'_, SharedAppState>) -> Result<AppSettings, String>
     Ok(s.clone())
 }
 
+fn save_settings_in_state(
+    state: &SharedAppState,
+    settings: AppSettings,
+) -> Result<AppSettings, String> {
+    let path = state.data_dir.join("settings.json");
+    let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    fs::write(path, json).map_err(|e| e.to_string())?;
+
+    {
+        let mut guard = state.settings.lock().map_err(|e| e.to_string())?;
+        *guard = settings.clone();
+    }
+    state.logger.info("Saved user settings");
+    Ok(settings)
+}
+
 #[tauri::command]
-fn save_settings(
+async fn save_settings(
     app: AppHandle,
     settings: AppSettings,
     state: State<'_, SharedAppState>,
 ) -> Result<AppSettings, String> {
-    let mut guard = state.settings.lock().map_err(|e| e.to_string())?;
-    *guard = settings.clone();
-    drop(guard);
-
-    let path = state.data_dir.join("settings.json");
-    let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())?;
-    state.logger.info("Saved user settings");
-    let _ = app.emit("skyduet://settings-updated", &settings);
-    Ok(settings)
+    let st = state.inner().clone();
+    let saved = tauri::async_runtime::spawn_blocking(move || save_settings_in_state(&st, settings))
+        .await
+        .map_err(|e| format!("保存用户配置任务异常: {}", e))??;
+    let _ = app.emit("skyduet://settings-updated", &saved);
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -959,11 +1277,13 @@ fn get_active_analysis(
 }
 
 #[tauri::command]
-fn list_saved_projects(state: State<'_, SharedAppState>) -> Result<Vec<SavedProjectMeta>, String> {
-    state
-        .project_store
-        .list_projects()
-        .map_err(|e| e.to_string())
+async fn list_saved_projects(
+    state: State<'_, SharedAppState>,
+) -> Result<Vec<SavedProjectMeta>, String> {
+    let store = Arc::clone(&state.project_store);
+    tauri::async_runtime::spawn_blocking(move || store.list_projects().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| format!("读取已保存工程列表任务异常: {}", e))?
 }
 
 #[tauri::command]
@@ -987,34 +1307,42 @@ async fn load_saved_project(
 }
 
 #[tauri::command]
-fn delete_saved_project(
+async fn delete_saved_project(
     project_id: String,
     state: State<'_, SharedAppState>,
 ) -> Result<Vec<SavedProjectMeta>, String> {
-    let remaining = state
-        .project_store
-        .delete_project(&project_id)
-        .map_err(|e| e.to_string())?;
-    if let Ok(mut active_id) = state.active_project_id.lock() {
-        if active_id.as_deref() == Some(project_id.as_str()) {
-            *active_id = None;
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let remaining = st
+            .project_store
+            .delete_project(&project_id)
+            .map_err(|e| e.to_string())?;
+        if let Ok(mut active_id) = st.active_project_id.lock() {
+            if active_id.as_deref() == Some(project_id.as_str()) {
+                *active_id = None;
+            }
         }
-    }
-    state
-        .logger
-        .info(&format!("Deleted saved project: {}", project_id));
-    Ok(remaining)
+        st.logger
+            .info(&format!("Deleted saved project: {}", project_id));
+        Ok(remaining)
+    })
+    .await
+    .map_err(|e| format!("删除已保存工程任务异常: {}", e))?
 }
 
 #[tauri::command]
-fn toggle_project_favorite(
+async fn toggle_project_favorite(
     project_id: String,
     state: State<'_, SharedAppState>,
 ) -> Result<Vec<SavedProjectMeta>, String> {
-    state
-        .project_store
-        .toggle_favorite(&project_id)
-        .map_err(|e| e.to_string())
+    let store = Arc::clone(&state.project_store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .toggle_favorite(&project_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("切换工程收藏状态任务异常: {}", e))?
 }
 
 fn rename_saved_project_in_state(
@@ -1090,15 +1418,22 @@ async fn rename_saved_project(
 }
 
 #[tauri::command]
-fn export_active_project_json(state: State<'_, SharedAppState>) -> Result<String, String> {
-    let guard = state.active_project.lock().map_err(|e| e.to_string())?;
-    let project = guard
-        .as_ref()
-        .ok_or_else(|| "当前没有打开的编配工程".to_string())?;
-    state
-        .project_store
-        .export_project_json(project)
-        .map_err(|e| e.to_string())
+async fn export_active_project_json(state: State<'_, SharedAppState>) -> Result<String, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let project = {
+            let guard = st.active_project.lock().map_err(|e| e.to_string())?;
+            guard
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| "当前没有打开的编配工程".to_string())?
+        };
+        st.project_store
+            .export_project_json(&project)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("导出工程 JSON 任务异常: {}", e))?
 }
 
 fn parse_and_validate_skyduet_json(raw: &str) -> Result<SkyDuetProject, String> {
@@ -1151,19 +1486,26 @@ fn load_validated_active_project_from_disk(
 }
 
 #[tauri::command]
-fn get_active_project_path(state: State<'_, SharedAppState>) -> Result<Option<String>, String> {
-    let active_id = state
-        .active_project_id
-        .lock()
-        .map_err(|e| e.to_string())?
-        .clone();
-    let Some(project_id) = active_id else {
-        return Ok(None);
-    };
-    Ok(state
-        .project_store
-        .project_file_path(&project_id)
-        .map(|p| p.to_string_lossy().to_string()))
+async fn get_active_project_path(
+    state: State<'_, SharedAppState>,
+) -> Result<Option<String>, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let active_id = st
+            .active_project_id
+            .lock()
+            .map_err(|e| e.to_string())?
+            .clone();
+        let Some(project_id) = active_id else {
+            return Ok(None);
+        };
+        Ok(st
+            .project_store
+            .project_file_path(&project_id)
+            .map(|p| p.to_string_lossy().to_string()))
+    })
+    .await
+    .map_err(|e| format!("获取当前工程路径任务异常: {}", e))?
 }
 
 #[tauri::command]
@@ -1222,21 +1564,31 @@ fn validate_external_github_url(url: &str) -> Result<&str, String> {
 }
 
 #[tauri::command]
-fn get_github_token_status(state: State<'_, SharedAppState>) -> Result<GithubTokenStatus, String> {
-    Ok(load_github_token_status(&state.data_dir))
+async fn get_github_token_status(
+    state: State<'_, SharedAppState>,
+) -> Result<GithubTokenStatus, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || Ok(load_github_token_status(&data_dir)))
+        .await
+        .map_err(|e| format!("读取 GitHub Token 状态任务异常: {}", e))?
 }
 
 #[tauri::command]
-fn save_github_token_cmd(
+async fn save_github_token_cmd(
     token: String,
     state: State<'_, SharedAppState>,
 ) -> Result<GithubTokenStatus, String> {
-    let status = save_github_token(&state.data_dir, &token).map_err(|e| e.to_string())?;
-    state.logger.info(&format!(
-        "Updated GitHub token configuration (configured={})",
-        status.configured
-    ));
-    Ok(status)
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let status = save_github_token(&st.data_dir, &token).map_err(|e| e.to_string())?;
+        st.logger.info(&format!(
+            "Updated GitHub token configuration (configured={})",
+            status.configured
+        ));
+        Ok(status)
+    })
+    .await
+    .map_err(|e| format!("保存 GitHub Token 任务异常: {}", e))?
 }
 
 #[tauri::command]
@@ -1323,54 +1675,62 @@ async fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_drum_profiles(
+async fn get_drum_profiles(
     state: State<'_, SharedAppState>,
 ) -> Result<BTreeMap<String, DrumInstrumentProfile>, String> {
-    state
-        .drum_profile_store
-        .load_profiles()
-        .map_err(|e| e.to_string())
+    let store = Arc::clone(&state.drum_profile_store);
+    tauri::async_runtime::spawn_blocking(move || store.load_profiles().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| format!("读取打击乐映射配置任务异常: {}", e))?
 }
 
 #[tauri::command]
-fn save_drum_profile(
+async fn save_drum_profile(
     profile: DrumInstrumentProfile,
     state: State<'_, SharedAppState>,
 ) -> Result<BTreeMap<String, DrumInstrumentProfile>, String> {
-    let inst_id = profile.instrument_id.clone();
-    let updated = state
-        .drum_profile_store
-        .save_profile(profile)
-        .map_err(|e| e.to_string())?;
-    state
-        .logger
-        .info(&format!("Saved drum profile for instrument: {}", inst_id));
-    Ok(updated)
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let inst_id = profile.instrument_id.clone();
+        let updated = st
+            .drum_profile_store
+            .save_profile(profile)
+            .map_err(|e| e.to_string())?;
+        st.logger
+            .info(&format!("Saved drum profile for instrument: {}", inst_id));
+        Ok(updated)
+    })
+    .await
+    .map_err(|e| format!("保存打击乐映射配置任务异常: {}", e))?
 }
 
 #[tauri::command]
-fn get_custom_realm_spots(
+async fn get_custom_realm_spots(
     state: State<'_, SharedAppState>,
 ) -> Result<Vec<CustomRealmSpot>, String> {
-    state
-        .realm_spot_store
-        .load_spots()
-        .map_err(|e| e.to_string())
+    let store = Arc::clone(&state.realm_spot_store);
+    tauri::async_runtime::spawn_blocking(move || store.load_spots().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| format!("读取自定义地图点位任务异常: {}", e))?
 }
 
 #[tauri::command]
-fn save_custom_realm_spots(
+async fn save_custom_realm_spots(
     spots: Vec<CustomRealmSpot>,
     state: State<'_, SharedAppState>,
 ) -> Result<Vec<CustomRealmSpot>, String> {
-    let saved = state
-        .realm_spot_store
-        .save_spots(spots)
-        .map_err(|e| e.to_string())?;
-    state
-        .logger
-        .info(&format!("Saved {} custom realm spot(s)", saved.len()));
-    Ok(saved)
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let saved = st
+            .realm_spot_store
+            .save_spots(spots)
+            .map_err(|e| e.to_string())?;
+        st.logger
+            .info(&format!("Saved {} custom realm spot(s)", saved.len()));
+        Ok(saved)
+    })
+    .await
+    .map_err(|e| format!("保存自定义地图点位任务异常: {}", e))?
 }
 
 #[tauri::command]
@@ -1457,17 +1817,13 @@ async fn test_key_sequence(
         let clamped_delay = delay_sec.min(1);
         let key_count = key_labels.len();
 
-        // Stop any previous playback / test sequence first
-        st.stop_flag.store(true, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(25));
-        st.stop_flag.store(false, Ordering::SeqCst);
-        st.pause_flag.store(false, Ordering::SeqCst);
+        // Issue #45: assign an isolated per-run stop token + monotonic run ID
+        // (stops any previous run immediately without racy 25ms flag toggling).
+        let (my_run_id, run_stop) = st.begin_new_playback_run();
 
-        let playback_state = Arc::clone(&st.playback_state);
         let active_keys = Arc::clone(&st.live_active_keys);
         let progress_ms = Arc::clone(&st.live_progress_ms);
         let status_msg = Arc::clone(&st.live_status_msg);
-        let stop_flag = Arc::clone(&st.stop_flag);
 
         if let Ok(mut name) = st.live_track_name.lock() {
             *name = "键位逐键自检".to_string();
@@ -1481,45 +1837,45 @@ async fn test_key_sequence(
         if let Ok(mut prog) = st.live_progress_ms.lock() {
             *prog = 0;
         }
+        if let Ok(mut ak) = st.live_active_keys.lock() {
+            ak.clear();
+        }
         if let Ok(mut pst) = st.playback_state.lock() {
             *pst = PlaybackState::Playing;
         }
         emit_playback_snapshot(&app, &st);
 
         st.logger.info(&format!(
-            "Starting {}key sequence test (delay={}s)",
-            key_count, clamped_delay
+            "Starting {}key sequence test (delay={}s, run_id={})",
+            key_count, clamped_delay, my_run_id
         ));
 
+        let st_for_thread = st.clone();
         let app_for_thread = app.clone();
         thread::spawn(move || {
             // Short interruptible countdown
             for remaining in (1..=clamped_delay).rev() {
-                if let Ok(mut msg) = status_msg.lock() {
-                    *msg = format!("键位自检倒计时 {}s，即将逐键测试...", remaining);
+                if st_for_thread.is_playback_run_current(my_run_id) {
+                    if let Ok(mut msg) = status_msg.lock() {
+                        *msg = format!("键位自检倒计时 {}s，即将逐键测试...", remaining);
+                    }
                 }
                 for _ in 0..20 {
-                    if stop_flag.load(Ordering::SeqCst) {
-                        if let Ok(mut st_guard) = playback_state.lock() {
-                            *st_guard = PlaybackState::Idle;
-                        }
+                    if run_stop.load(Ordering::SeqCst) {
                         let cancel_msg = "已取消键位逐键测试".to_string();
-                        if let Ok(mut msg) = status_msg.lock() {
-                            *msg = cancel_msg.clone();
+                        if st_for_thread.finish_playback_run_if_current(my_run_id, &cancel_msg) {
+                            emit_playback_snapshot(&app_for_thread, &st_for_thread);
+                            let _ = app_for_thread.emit(
+                                "skyduet://key-test-done",
+                                &KeyTestDoneEvent {
+                                    grid: normalized_grid.clone(),
+                                    key_count,
+                                    completed: false,
+                                    message: cancel_msg.clone(),
+                                },
+                            );
+                            emit_overlay_banner(&app_for_thread, cancel_msg, "danger");
                         }
-                        if let Some(st_ref) = app_for_thread.try_state::<SharedAppState>() {
-                            emit_playback_snapshot(&app_for_thread, &st_ref);
-                        }
-                        let _ = app_for_thread.emit(
-                            "skyduet://key-test-done",
-                            &KeyTestDoneEvent {
-                                grid: normalized_grid.clone(),
-                                key_count,
-                                completed: false,
-                                message: cancel_msg.clone(),
-                            },
-                        );
-                        emit_overlay_banner(&app_for_thread, cancel_msg, "danger");
                         return;
                     }
                     thread::sleep(Duration::from_millis(50));
@@ -1528,60 +1884,57 @@ async fn test_key_sequence(
 
             let driver = SafeKeyGuard::new(BoxedKeyDriver(create_default_key_driver()));
             for (idx, label) in key_labels.iter().enumerate() {
-                if stop_flag.load(Ordering::SeqCst) {
+                if run_stop.load(Ordering::SeqCst) {
                     driver.release_all_pressed();
-                    if let Ok(mut ak) = active_keys.lock() {
-                        ak.clear();
-                    }
-                    if let Ok(mut st_guard) = playback_state.lock() {
-                        *st_guard = PlaybackState::Idle;
-                    }
                     let stop_msg = "已急停并中止键位测试".to_string();
-                    if let Ok(mut msg) = status_msg.lock() {
-                        *msg = stop_msg.clone();
+                    if st_for_thread.finish_playback_run_if_current(my_run_id, &stop_msg) {
+                        emit_playback_snapshot(&app_for_thread, &st_for_thread);
+                        let _ = app_for_thread.emit(
+                            "skyduet://key-test-done",
+                            &KeyTestDoneEvent {
+                                grid: normalized_grid.clone(),
+                                key_count,
+                                completed: false,
+                                message: stop_msg.clone(),
+                            },
+                        );
+                        emit_overlay_banner(&app_for_thread, stop_msg, "danger");
                     }
-                    if let Some(st_ref) = app_for_thread.try_state::<SharedAppState>() {
-                        emit_playback_snapshot(&app_for_thread, &st_ref);
-                    }
-                    let _ = app_for_thread.emit(
-                        "skyduet://key-test-done",
-                        &KeyTestDoneEvent {
-                            grid: normalized_grid.clone(),
-                            key_count,
-                            completed: false,
-                            message: stop_msg.clone(),
-                        },
-                    );
-                    emit_overlay_banner(&app_for_thread, stop_msg, "danger");
                     return;
                 }
-                if let Ok(mut msg) = status_msg.lock() {
-                    *msg = format!(
-                        "键位测试 {}/{}：轻按 [{}]",
-                        idx + 1,
-                        key_labels.len(),
-                        label
-                    );
+                if st_for_thread.is_playback_run_current(my_run_id) {
+                    if let Ok(mut msg) = status_msg.lock() {
+                        *msg = format!(
+                            "键位测试 {}/{}：轻按 [{}]",
+                            idx + 1,
+                            key_labels.len(),
+                            label
+                        );
+                    }
                 }
                 let _ = driver.press(label);
-                if let Ok(mut ak) = active_keys.lock() {
-                    ak.insert(idx as u8);
-                }
-                if let Ok(mut prog) = progress_ms.lock() {
-                    *prog = ((idx + 1) as u64) * 224;
+                if st_for_thread.is_playback_run_current(my_run_id) {
+                    if let Ok(mut ak) = active_keys.lock() {
+                        ak.insert(idx as u8);
+                    }
+                    if let Ok(mut prog) = progress_ms.lock() {
+                        *prog = ((idx + 1) as u64) * 224;
+                    }
                 }
                 for _ in 0..4 {
-                    if stop_flag.load(Ordering::SeqCst) {
+                    if run_stop.load(Ordering::SeqCst) {
                         break;
                     }
                     thread::sleep(Duration::from_millis(28));
                 }
                 let _ = driver.release(label);
-                if let Ok(mut ak) = active_keys.lock() {
-                    ak.remove(&(idx as u8));
+                if st_for_thread.is_playback_run_current(my_run_id) {
+                    if let Ok(mut ak) = active_keys.lock() {
+                        ak.remove(&(idx as u8));
+                    }
                 }
                 for _ in 0..4 {
-                    if stop_flag.load(Ordering::SeqCst) {
+                    if run_stop.load(Ordering::SeqCst) {
                         break;
                     }
                     thread::sleep(Duration::from_millis(28));
@@ -1589,29 +1942,20 @@ async fn test_key_sequence(
             }
 
             driver.release_all_pressed();
-            if let Ok(mut ak) = active_keys.lock() {
-                ak.clear();
-            }
-            if let Ok(mut st_guard) = playback_state.lock() {
-                *st_guard = PlaybackState::Idle;
-            }
             let done_msg = format!("{} 键逐键测试完成", key_labels.len());
-            if let Ok(mut msg) = status_msg.lock() {
-                *msg = done_msg.clone();
+            if st_for_thread.finish_playback_run_if_current(my_run_id, &done_msg) {
+                emit_playback_snapshot(&app_for_thread, &st_for_thread);
+                let _ = app_for_thread.emit(
+                    "skyduet://key-test-done",
+                    &KeyTestDoneEvent {
+                        grid: normalized_grid,
+                        key_count,
+                        completed: true,
+                        message: done_msg.clone(),
+                    },
+                );
+                emit_overlay_banner(&app_for_thread, done_msg, "success");
             }
-            if let Some(st_ref) = app_for_thread.try_state::<SharedAppState>() {
-                emit_playback_snapshot(&app_for_thread, &st_ref);
-            }
-            let _ = app_for_thread.emit(
-                "skyduet://key-test-done",
-                &KeyTestDoneEvent {
-                    grid: normalized_grid,
-                    key_count,
-                    completed: true,
-                    message: done_msg.clone(),
-                },
-            );
-            emit_overlay_banner(&app_for_thread, done_msg, "success");
         });
 
         Ok(if clamped_delay == 0 {
@@ -1792,29 +2136,32 @@ async fn calibrate_scene_key(
     app: AppHandle,
     state: State<'_, SharedAppState>,
 ) -> Result<CalibrationResponse, String> {
-    let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
-    let playback_state = Arc::clone(&state.playback_state);
-    let settings_for_task = settings.clone();
+    let st = state.inner().clone();
     let app_for_task = app.clone();
 
-    let capture_outcome = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = st.settings.lock().map_err(|e| e.to_string())?.clone();
         let key_driver = SafeKeyGuard::new(BoxedKeyDriver(create_default_key_driver()));
-        if let Err(err) = key_driver.focus_target_window(&settings_for_task.target_process_name) {
-            return Err(("focus", format_platform_error(err)));
+        if let Err(err) = key_driver.focus_target_window(&settings.target_process_name) {
+            let msg = format_platform_error(err);
+            st.logger.warn(&format!(
+                "calibrate_scene_key: failed to focus target window '{}': {}",
+                settings.target_process_name, msg
+            ));
+            emit_overlay_banner(&app_for_task, msg.clone(), "danger");
+            return Err(msg);
         }
         thread::sleep(Duration::from_millis(150));
 
-        if let Ok(mut st) = playback_state.lock() {
-            *st = PlaybackState::Calibrating;
+        if let Ok(mut pst) = st.playback_state.lock() {
+            *pst = PlaybackState::Calibrating;
         }
-        if let Some(st_ref) = app_for_task.try_state::<SharedAppState>() {
-            emit_playback_snapshot(&app_for_task, &st_ref);
-        }
+        emit_playback_snapshot(&app_for_task, &st);
 
         let audio_source = create_default_audio_source();
-        let key0 = settings_for_task.keys_15[0].clone();
+        let key0 = settings.keys_15[0].clone();
         let capture_res = audio_source.capture_mono_pcm_with_action(
-            settings_for_task.sync.audio_device_id.as_deref(),
+            settings.sync.audio_device_id.as_deref(),
             750,
             80,
             &mut || key_driver.press(&key0),
@@ -1822,110 +2169,89 @@ async fn calibrate_scene_key(
         let _ = key_driver.release(&key0);
         key_driver.release_all_pressed();
 
-        if let Ok(mut st) = playback_state.lock() {
-            *st = PlaybackState::Idle;
+        if let Ok(mut pst) = st.playback_state.lock() {
+            *pst = PlaybackState::Idle;
         }
-        if let Some(st_ref) = app_for_task.try_state::<SharedAppState>() {
-            emit_playback_snapshot(&app_for_task, &st_ref);
-        }
+        emit_playback_snapshot(&app_for_task, &st);
 
-        capture_res.map_err(|e| ("capture", format_platform_error(e)))
+        let (pcm, sr) = match capture_res {
+            Ok(res) => res,
+            Err(err) => {
+                let err_msg = format!("系统音频回环采集失败：{}", format_platform_error(err));
+                st.logger
+                    .warn(&format!("calibrate_scene_key: {}", err_msg));
+                emit_overlay_banner(&app_for_task, err_msg.clone(), "danger");
+                return Err(err_msg);
+            }
+        };
+
+        let det = match detect_pitch_yin_robust(&pcm, sr) {
+            Ok(pitch) => pitch,
+            Err(CalibrationError::SilentAudio { peak, rms }) => {
+                let msg = format!(
+                    "未检测到游戏音频（峰值 {:.4}），请确认系统输出设备选择正确且《光·遇》未静音",
+                    peak
+                );
+                st.logger.warn(&format!(
+                    "calibrate_scene_key: silent audio (peak={:.5}, rms={:.5}, sr={})",
+                    peak, rms, sr
+                ));
+                emit_overlay_banner(&app_for_task, msg.clone(), "danger");
+                return Err(msg);
+            }
+            Err(CalibrationError::TooNoisyOrUnstable {
+                peak,
+                rms,
+                best_confidence,
+            }) => {
+                let msg = format!(
+                    "环境噪音偏大或琴声不够稳定（置信度 {:.0}%），建议前往安静区域再试",
+                    best_confidence * 100.0
+                );
+                st.logger.warn(&format!(
+                    "calibrate_scene_key: noisy/unstable pitch (peak={:.4}, rms={:.4}, best_conf={:.3}, sr={})",
+                    peak, rms, best_confidence, sr
+                ));
+                emit_overlay_banner(&app_for_task, msg.clone(), "danger");
+                return Err(msg);
+            }
+        };
+
+        // Persist calibrated scene key to disk BEFORE committing in-memory settings.
+        let mut next_settings = st.settings.lock().map_err(|e| e.to_string())?.clone();
+        next_settings.sync.detected_scene_key = det.key_index;
+        next_settings.sync.detected_scene_octave = det.octave;
+        let saved_settings = save_settings_in_state(&st, next_settings)
+            .map_err(|e| format!("保存校 Key 配置 settings.json 失败: {}", e))?;
+        let _ = app_for_task.emit("skyduet://settings-updated", &saved_settings);
+
+        emit_overlay_banner(
+            &app_for_task,
+            format!(
+                "校 Key 成功：{} 大调（八度 {} · {:.1}Hz · 置信度 {:.0}%）",
+                det.key_name,
+                det.octave,
+                det.f0_hz,
+                det.confidence * 100.0
+            ),
+            "success",
+        );
+
+        st.logger.info(&format!(
+            "Scene key calibrated: {} (octave {}, f0={:.2}Hz, conf={:.3}, sr={})",
+            det.key_name, det.octave, det.f0_hz, det.confidence, sr
+        ));
+
+        Ok(CalibrationResponse {
+            f0_hz: (det.f0_hz * 100.0).round() / 100.0,
+            confidence: (det.confidence * 1000.0).round() / 1000.0,
+            key_index: det.key_index,
+            key_name: det.key_name.to_string(),
+            octave: det.octave,
+        })
     })
     .await
-    .map_err(|e| format!("校 Key 任务执行异常: {}", e))?;
-
-    let (pcm, sr) = match capture_outcome {
-        Ok(res) => res,
-        Err(("focus", msg)) => {
-            state.logger.warn(&format!(
-                "calibrate_scene_key: failed to focus target window '{}': {}",
-                settings.target_process_name, msg
-            ));
-            emit_overlay_banner(&app, msg.clone(), "danger");
-            return Err(msg);
-        }
-        Err((_, msg)) => {
-            let err_msg = format!("系统音频回环采集失败：{}", msg);
-            state
-                .logger
-                .warn(&format!("calibrate_scene_key: {}", err_msg));
-            emit_overlay_banner(&app, err_msg.clone(), "danger");
-            return Err(err_msg);
-        }
-    };
-
-    let det = match detect_pitch_yin_robust(&pcm, sr) {
-        Ok(pitch) => pitch,
-        Err(CalibrationError::SilentAudio { peak, rms }) => {
-            let msg = format!(
-                "未检测到游戏音频（峰值 {:.4}），请确认系统输出设备选择正确且《光·遇》未静音",
-                peak
-            );
-            state.logger.warn(&format!(
-                "calibrate_scene_key: silent audio (peak={:.5}, rms={:.5}, sr={})",
-                peak, rms, sr
-            ));
-            emit_overlay_banner(&app, msg.clone(), "danger");
-            return Err(msg);
-        }
-        Err(CalibrationError::TooNoisyOrUnstable {
-            peak,
-            rms,
-            best_confidence,
-        }) => {
-            let msg = format!(
-                "环境噪音偏大或琴声不够稳定（置信度 {:.0}%），建议前往安静区域再试",
-                best_confidence * 100.0
-            );
-            state.logger.warn(&format!(
-                "calibrate_scene_key: noisy/unstable pitch (peak={:.4}, rms={:.4}, best_conf={:.3}, sr={})",
-                peak, rms, best_confidence, sr
-            ));
-            emit_overlay_banner(&app, msg.clone(), "danger");
-            return Err(msg);
-        }
-    };
-
-    let updated_settings = if let Ok(mut s) = state.settings.lock() {
-        s.sync.detected_scene_key = det.key_index;
-        s.sync.detected_scene_octave = det.octave;
-        Some(s.clone())
-    } else {
-        None
-    };
-
-    if let Some(s) = updated_settings {
-        let path = state.data_dir.join("settings.json");
-        if let Ok(json) = serde_json::to_string_pretty(&s) {
-            let _ = fs::write(path, json);
-        }
-        let _ = app.emit("skyduet://settings-updated", &s);
-    }
-
-    emit_overlay_banner(
-        &app,
-        format!(
-            "校 Key 成功：{} 大调（八度 {} · {:.1}Hz · 置信度 {:.0}%）",
-            det.key_name,
-            det.octave,
-            det.f0_hz,
-            det.confidence * 100.0
-        ),
-        "success",
-    );
-
-    state.logger.info(&format!(
-        "Scene key calibrated: {} (octave {}, f0={:.2}Hz, conf={:.3}, sr={})",
-        det.key_name, det.octave, det.f0_hz, det.confidence, sr
-    ));
-
-    Ok(CalibrationResponse {
-        f0_hz: (det.f0_hz * 100.0).round() / 100.0,
-        confidence: (det.confidence * 1000.0).round() / 1000.0,
-        key_index: det.key_index,
-        key_name: det.key_name.to_string(),
-        octave: det.octave,
-    })
+    .map_err(|e| format!("校 Key 任务执行异常: {}", e))?
 }
 
 /// Post-processes an auto-sampler run against the in-memory instrument registry.
@@ -1971,98 +2297,94 @@ async fn run_auto_sampler_cmd(
     key_count: u8,
     state: State<'_, SharedAppState>,
 ) -> Result<AutoSampleResult, String> {
-    let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
-    let known_supports_sustain = state
-        .registry
-        .lock()
-        .map_err(|e| e.to_string())?
-        .get(&instrument_id)
-        .map(|inst| inst.supports_sustain)
-        .unwrap_or(false);
-    let sampler_options = AutoSamplerOptions {
-        known_supports_sustain: Some(known_supports_sustain),
-    };
-    let key_labels: Vec<String> = if key_count == 8 {
-        settings.keys_8.to_vec()
-    } else {
-        settings.keys_15.to_vec()
-    };
-    let samples_dir = state.samples_dir();
+    let st = state.inner().clone();
     let app_for_task = app.clone();
-    let inst_id_for_task = instrument_id.clone();
-    let target_process = settings.target_process_name.clone();
-    let audio_device_id = settings.sync.audio_device_id.clone();
 
-    let sampler_outcome = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = st.settings.lock().map_err(|e| e.to_string())?.clone();
+        let known_supports_sustain = st
+            .registry
+            .lock()
+            .map_err(|e| e.to_string())?
+            .get(&instrument_id)
+            .map(|inst| inst.supports_sustain)
+            .unwrap_or(false);
+        let sampler_options = AutoSamplerOptions {
+            known_supports_sustain: Some(known_supports_sustain),
+        };
+        let key_labels: Vec<String> = if key_count == 8 {
+            settings.keys_8.to_vec()
+        } else {
+            settings.keys_15.to_vec()
+        };
+        let samples_dir = st.samples_dir();
+
         let driver = SafeKeyGuard::new(BoxedKeyDriver(create_default_key_driver()));
-        if let Err(err) = driver.focus_target_window(&target_process) {
-            return Err(("focus", format_platform_error(err)));
+        if let Err(err) = driver.focus_target_window(&settings.target_process_name) {
+            let msg = format_platform_error(err);
+            st.logger.warn(&format!(
+                "run_auto_sampler_cmd: failed to focus target window '{}': {}",
+                settings.target_process_name, msg
+            ));
+            emit_overlay_banner(&app_for_task, msg.clone(), "danger");
+            return Err(msg);
         }
         thread::sleep(Duration::from_millis(150));
 
         let audio = create_default_audio_source();
         let fast_mode = !cfg!(target_os = "windows");
 
-        run_auto_sampler_with_options(
-            &inst_id_for_task,
+        let res = match run_auto_sampler_with_options(
+            &instrument_id,
             &key_labels,
             &driver,
             &*audio,
-            audio_device_id.as_deref(),
+            settings.sync.audio_device_id.as_deref(),
             &samples_dir,
             fast_mode,
             sampler_options,
             |ev| {
                 let _ = app_for_task.emit("skyduet://sampler-progress", &ev);
             },
-        )
-        .map_err(|e| ("sample", format_platform_error(e)))
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                let msg = format_platform_error(err);
+                st.logger.warn(&format!(
+                    "run_auto_sampler_cmd failed for '{}': {}",
+                    instrument_id, msg
+                ));
+                emit_overlay_banner(&app_for_task, format!("自动采音失败：{}", msg), "danger");
+                return Err(msg);
+            }
+        };
+
+        let (resolved_id, effective_sustain) =
+            apply_auto_sampler_outcome(&st, &instrument_id, &res);
+
+        let sustain_desc = if effective_sustain {
+            "支持延音"
+        } else {
+            "单音衰减"
+        };
+        emit_overlay_banner(
+            &app_for_task,
+            format!(
+                "采音完成：{} 键 · {}Hz（{}）",
+                res.key_count, res.sample_rate, sustain_desc
+            ),
+            "success",
+        );
+
+        st.logger.info(&format!(
+            "Auto-sampler completed for {} ({} keys, {}Hz, sustain={}, {} bytes)",
+            resolved_id, res.key_count, res.sample_rate, effective_sustain, res.total_bytes
+        ));
+
+        Ok(res)
     })
     .await
-    .map_err(|e| format!("自动采音任务执行异常: {}", e))?;
-
-    let res = match sampler_outcome {
-        Ok(r) => r,
-        Err(("focus", msg)) => {
-            state.logger.warn(&format!(
-                "run_auto_sampler_cmd: failed to focus target window '{}': {}",
-                settings.target_process_name, msg
-            ));
-            emit_overlay_banner(&app, msg.clone(), "danger");
-            return Err(msg);
-        }
-        Err((_, msg)) => {
-            state.logger.warn(&format!(
-                "run_auto_sampler_cmd failed for '{}': {}",
-                instrument_id, msg
-            ));
-            emit_overlay_banner(&app, format!("自动采音失败：{}", msg), "danger");
-            return Err(msg);
-        }
-    };
-
-    let (resolved_id, effective_sustain) = apply_auto_sampler_outcome(&state, &instrument_id, &res);
-
-    let sustain_desc = if effective_sustain {
-        "支持延音"
-    } else {
-        "单音衰减"
-    };
-    emit_overlay_banner(
-        &app,
-        format!(
-            "采音完成：{} 键 · {}Hz（{}）",
-            res.key_count, res.sample_rate, sustain_desc
-        ),
-        "success",
-    );
-
-    state.logger.info(&format!(
-        "Auto-sampler completed for {} ({} keys, {}Hz, sustain={}, {} bytes)",
-        resolved_id, res.key_count, res.sample_rate, effective_sustain, res.total_bytes
-    ));
-
-    Ok(res)
+    .map_err(|e| format!("自动采音任务执行异常: {}", e))?
 }
 
 #[tauri::command]
@@ -2091,11 +2413,9 @@ async fn start_playback_cmd(
             return Err(err);
         }
 
-        // Stop any previous run first
-        st.stop_flag.store(true, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(25));
-        st.stop_flag.store(false, Ordering::SeqCst);
-        st.pause_flag.store(false, Ordering::SeqCst);
+        // Issue #45: assign an isolated per-run stop token + monotonic run ID
+        // (stops any previous run immediately without racy 25ms flag toggling).
+        let (my_run_id, run_stop) = st.begin_new_playback_run();
 
         let inst_name = {
             let reg = st.registry.lock().map_err(|e| e.to_string())?;
@@ -2129,6 +2449,9 @@ async fn start_playback_cmd(
         if let Ok(mut g) = st.live_progress_ms.lock() {
             *g = 0;
         }
+        if let Ok(mut ak) = st.live_active_keys.lock() {
+            ak.clear();
+        }
         if let Ok(mut g) = st.live_speed.lock() {
             *g = speed;
         }
@@ -2150,21 +2473,19 @@ async fn start_playback_cmd(
         emit_playback_snapshot(&app, &st);
 
         st.logger.info(&format!(
-            "Playback started: track='{}', instrument='{}', armed_sync={}, speed={:.2}",
-            report.track_name, report.instrument_id, armed_audio_sync, speed
+            "Playback started: track='{}', instrument='{}', armed_sync={}, speed={:.2}, run_id={}",
+            report.track_name, report.instrument_id, armed_audio_sync, speed, my_run_id
         ));
 
-        let playback_state = Arc::clone(&st.playback_state);
         let active_keys = Arc::clone(&st.live_active_keys);
         let progress_ms = Arc::clone(&st.live_progress_ms);
-        let status_msg = Arc::clone(&st.live_status_msg);
-        let stop_flag = Arc::clone(&st.stop_flag);
         let pause_flag = Arc::clone(&st.pause_flag);
 
-        let actions =
+        let mut actions =
             build_action_timeline(&report.events, &key_labels, speed, &settings.humanize, 2026);
         let enforce_focus = settings.enforce_focus_guard && cfg!(target_os = "windows");
         let target_proc = settings.target_process_name.clone();
+        let st_for_thread = st.clone();
         let app_for_thread = app.clone();
 
         thread::spawn(move || {
@@ -2175,86 +2496,119 @@ async fn start_playback_cmd(
                 let target_midi = scene_base.saturating_add(MAJOR_SCALE_OFFSETS_15[key_idx]);
                 let target_freq = midi_to_freq(target_midi);
                 let t_anchor = anchor_time_ms.unwrap_or(0);
+                let scaled_anchor_ms = ((t_anchor as f64) / speed.clamp(0.25, 2.0)).round() as u64;
 
                 let audio = create_default_audio_source();
-                let trigger = AudioSyncTrigger::new(
+                let mut scanner = StreamingAudioSyncScanner::new(
                     target_freq,
-                    t_anchor,
+                    scaled_anchor_ms,
                     settings.sync.user_offset_ms,
-                    48_000,
+                );
+                let mut sync_match: Option<AudioSyncMatch> = None;
+
+                // Issue #46: continuously monitor a single WASAPI stream in 80ms chunks
+                // with real sample-rate adaptation and ~40ms cross-chunk overlap window.
+                let monitor_res = audio.monitor_mono_pcm_stream(
+                    settings.sync.audio_device_id.as_deref(),
+                    15_000,
+                    80,
+                    &run_stop,
+                    &mut |chunk, actual_sr| {
+                        if let Some(m) = scanner.push_chunk(chunk, actual_sr, Instant::now()) {
+                            sync_match = Some(m);
+                            true
+                        } else {
+                            false
+                        }
+                    },
                 );
 
-                // Listen in short chunks up to 15s waiting for anchor onset
-                let mut hit_found = false;
-                for _ in 0..45 {
-                    if stop_flag.load(Ordering::SeqCst) {
-                        if let Ok(mut pst) = playback_state.lock() {
-                            *pst = PlaybackState::Idle;
-                        }
-                        if let Ok(mut msg) = status_msg.lock() {
-                            *msg = "已取消待命".to_string();
-                        }
-                        if let Some(st_ref) = app_for_thread.try_state::<SharedAppState>() {
-                            emit_playback_snapshot(&app_for_thread, &st_ref);
-                        }
-                        return;
-                    }
-                    if let Ok((pcm, _sr)) =
-                        audio.capture_mono_pcm(settings.sync.audio_device_id.as_deref(), 320)
-                    {
-                        if trigger.scan_stream(&pcm).is_some() {
-                            hit_found = true;
-                            break;
-                        }
-                    }
-                }
-                if !hit_found {
-                    if let Ok(mut pst) = playback_state.lock() {
-                        *pst = PlaybackState::Idle;
-                    }
-                    if let Ok(mut msg) = status_msg.lock() {
-                        *msg = "待命超时（15s 未命中基准音），请重试或切手动起拍".to_string();
-                    }
-                    if let Some(st_ref) = app_for_thread.try_state::<SharedAppState>() {
-                        emit_playback_snapshot(&app_for_thread, &st_ref);
+                if run_stop.load(Ordering::SeqCst) || !st_for_thread.is_playback_run_current(my_run_id) {
+                    if st_for_thread.finish_playback_run_if_current(my_run_id, "已取消待命") {
+                        emit_playback_snapshot(&app_for_thread, &st_for_thread);
                     }
                     return;
                 }
 
-                if let Ok(mut pst) = playback_state.lock() {
+                if let Err(err) = monitor_res {
+                    let msg = format!("音频对拍流启动失败：{}", format_platform_error(err));
+                    st_for_thread.logger.warn(&format!("armed_audio_sync: {}", msg));
+                    if st_for_thread.finish_playback_run_if_current(my_run_id, &msg) {
+                        emit_playback_snapshot(&app_for_thread, &st_for_thread);
+                        emit_overlay_banner(&app_for_thread, msg, "danger");
+                    }
+                    return;
+                }
+
+                let Some(matched) = sync_match else {
+                    if st_for_thread.finish_playback_run_if_current(
+                        my_run_id,
+                        "待命超时（15s 未命中基准音），请重试或切手动起拍",
+                    ) {
+                        emit_playback_snapshot(&app_for_thread, &st_for_thread);
+                    }
+                    return;
+                };
+
+                st_for_thread.logger.info(&format!(
+                    "Audio-sync anchor hit: sr={}Hz, clock_hit={}ms, clock_origin={}ms, alignment_delta={}ms",
+                    matched.sample_rate,
+                    matched.hit.clock_hit_ms,
+                    matched.hit.clock_origin_ms,
+                    matched.alignment_delta_ms
+                ));
+
+                if matched.alignment_delta_ms > 0 {
+                    let target_start = matched.chunk_end_instant
+                        + Duration::from_millis(matched.alignment_delta_ms as u64);
+                    if !wait_interruptible_until(target_start, &run_stop) {
+                        if st_for_thread.finish_playback_run_if_current(my_run_id, "已取消待命") {
+                            emit_playback_snapshot(&app_for_thread, &st_for_thread);
+                        }
+                        return;
+                    }
+                } else if matched.alignment_delta_ms < 0 {
+                    let elapsed_ms = matched.chunk_end_instant.elapsed().as_millis() as i64;
+                    let skip_ms = (-matched.alignment_delta_ms + elapsed_ms).max(0) as u64;
+                    actions = shift_actions_for_skip(&actions, skip_ms);
+                }
+
+                if run_stop.load(Ordering::SeqCst)
+                    || !st_for_thread.is_playback_run_current(my_run_id)
+                {
+                    if st_for_thread.finish_playback_run_if_current(my_run_id, "已取消待命") {
+                        emit_playback_snapshot(&app_for_thread, &st_for_thread);
+                    }
+                    return;
+                }
+
+                if let Ok(mut pst) = st_for_thread.playback_state.lock() {
                     *pst = PlaybackState::Playing;
                 }
-                if let Ok(mut msg) = status_msg.lock() {
+                if let Ok(mut msg) = st_for_thread.live_status_msg.lock() {
                     *msg = "演奏中".to_string();
                 }
-                if let Some(st_ref) = app_for_thread.try_state::<SharedAppState>() {
-                    emit_playback_snapshot(&app_for_thread, &st_ref);
-                }
+                emit_playback_snapshot(&app_for_thread, &st_for_thread);
             }
 
             let driver = SafeKeyGuard::new(BoxedKeyDriver(create_default_key_driver()));
             let finished = run_timeline_blocking(
                 &actions,
                 &driver,
-                &stop_flag,
+                &run_stop,
                 &pause_flag,
                 enforce_focus,
                 &target_proc,
                 Some(&active_keys),
                 Some(&progress_ms),
             );
-            if let Ok(mut pst) = playback_state.lock() {
-                *pst = PlaybackState::Idle;
-            }
-            if let Ok(mut msg) = status_msg.lock() {
-                *msg = if finished {
-                    "本轨演奏完成".to_string()
-                } else {
-                    "已急停并释放全部按键".to_string()
-                };
-            }
-            if let Some(st_ref) = app_for_thread.try_state::<SharedAppState>() {
-                emit_playback_snapshot(&app_for_thread, &st_ref);
+            let final_msg = if finished {
+                "本轨演奏完成"
+            } else {
+                "已急停并释放全部按键"
+            };
+            if st_for_thread.finish_playback_run_if_current(my_run_id, final_msg) {
+                emit_playback_snapshot(&app_for_thread, &st_for_thread);
             }
         });
 
@@ -2362,16 +2716,34 @@ async fn set_overlay_visibility(
 }
 
 #[tauri::command]
-fn set_overlay_click_through(app: AppHandle, ignore: bool) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window("overlay") {
-        win.set_ignore_cursor_events(ignore)
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+async fn set_overlay_click_through(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+    ignore: bool,
+) -> Result<(), String> {
+    let lock = Arc::clone(&state.overlay_window_lock);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = lock
+            .lock()
+            .map_err(|e| format!("overlay window lock poisoned: {}", e))?;
+        if let Some(win) = app.get_webview_window("overlay") {
+            win.set_ignore_cursor_events(ignore)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("切换悬浮窗点击穿透任务异常: {}", e))?
 }
 
 #[tauri::command]
-fn set_overlay_window_size(app: AppHandle, width: f64, height: f64) -> Result<(), String> {
+async fn set_overlay_window_size(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    let lock = Arc::clone(&state.overlay_window_lock);
     let clamped_w = if width.is_finite() {
         width.clamp(240.0, 960.0)
     } else {
@@ -2382,11 +2754,18 @@ fn set_overlay_window_size(app: AppHandle, width: f64, height: f64) -> Result<()
     } else {
         68.0
     };
-    if let Some(win) = app.get_webview_window("overlay") {
-        win.set_size(tauri::LogicalSize::new(clamped_w, clamped_h))
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = lock
+            .lock()
+            .map_err(|e| format!("overlay window lock poisoned: {}", e))?;
+        if let Some(win) = app.get_webview_window("overlay") {
+            win.set_size(tauri::LogicalSize::new(clamped_w, clamped_h))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("调整悬浮窗尺寸任务异常: {}", e))?
 }
 
 #[tauri::command]
@@ -2407,7 +2786,7 @@ async fn recover_overlay_window(
             win.show().map_err(|e| e.to_string())?;
         }
         let _ = app.emit("skyduet://overlay-visibility", true);
-        let _ = app.emit("skyduet://hotkey", "toggle_overlay");
+        let _ = app.emit("skyduet://hotkey", "recover_overlay");
         emit_overlay_banner(&app, "悬浮窗已恢复并解除点击穿透", "success");
         logger.info("Recovered overlay window (click-through disabled and shown)");
         Ok(())
@@ -2478,32 +2857,32 @@ async fn check_for_updates(
             .map(|s| s.include_prereleases)
             .unwrap_or(true),
     };
+    let logger = Arc::clone(&state.logger);
 
-    state.logger.info(&format!(
-        "Checking for updates (current_version={}, include_prereleases={})",
-        current_version, include
-    ));
+    tauri::async_runtime::spawn_blocking(move || {
+        logger.info(&format!(
+            "Checking for updates (current_version={}, include_prereleases={})",
+            current_version, include
+        ));
 
-    let version_for_task = current_version.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        fetch_latest_release(&version_for_task, include)
+        let result = fetch_latest_release(&current_version, include);
+
+        match &result {
+            Ok(info) => {
+                logger.info(&format!(
+                    "Update check finished: current={}, latest={}, has_update={}, prerelease={}",
+                    info.current_version, info.latest_version, info.has_update, info.is_prerelease
+                ));
+            }
+            Err(err) => {
+                logger.warn(&format!("Update check failed: {}", err));
+            }
+        }
+
+        result
     })
     .await
-    .map_err(|e| format!("检查更新任务执行异常: {}", e))?;
-
-    match &result {
-        Ok(info) => {
-            state.logger.info(&format!(
-                "Update check finished: current={}, latest={}, has_update={}, prerelease={}",
-                info.current_version, info.latest_version, info.has_update, info.is_prerelease
-            ));
-        }
-        Err(err) => {
-            state.logger.warn(&format!("Update check failed: {}", err));
-        }
-    }
-
-    result
+    .map_err(|e| format!("检查更新任务执行异常: {}", e))?
 }
 
 /// Arguments passed to the Tauri 2 NSIS installer for passive in-place upgrade and auto-restart:
@@ -2534,15 +2913,16 @@ async fn download_and_install_update(
 
     let data_dir = state.data_dir.clone();
     let cancel_flag = Arc::clone(&state.update_cancel);
+    let logger = Arc::clone(&state.logger);
     let app_for_task = app.clone();
 
-    state.logger.info(&format!(
-        "Starting update download: asset='{}', auto_launch={}",
-        asset_name, auto_launch
-    ));
+    tauri::async_runtime::spawn_blocking(move || {
+        logger.info(&format!(
+            "Starting update download: asset='{}', auto_launch={}",
+            asset_name, auto_launch
+        ));
 
-    let download_res = tauri::async_runtime::spawn_blocking(move || {
-        download_and_verify_update(
+        let download_res = download_and_verify_update(
             &data_dir,
             &asset_name,
             &download_url,
@@ -2551,114 +2931,113 @@ async fn download_and_install_update(
             |ev| {
                 let _ = app_for_task.emit("skyduet://update-progress", &ev);
             },
-        )
-    })
-    .await
-    .map_err(|e| format!("更新下载任务执行异常: {}", e))?;
-
-    let verified_path = match download_res {
-        Ok(path) => path,
-        Err(err) => {
-            let stage = if state.update_cancel.load(Ordering::Relaxed) {
-                "cancelled"
-            } else {
-                "failed"
-            };
-            state
-                .logger
-                .warn(&format!("Update download ended (stage={}): {}", stage, err));
-            let _ = app.emit(
-                "skyduet://update-progress",
-                &UpdateProgressEvent {
-                    stage: stage.to_string(),
-                    percent: 0,
-                    downloaded_bytes: 0,
-                    total_bytes: 0,
-                    message: err.clone(),
-                    saved_path: None,
-                },
-            );
-            return Err(err);
-        }
-    };
-
-    let saved_path_str = verified_path.to_string_lossy().to_string();
-    let file_size = fs::metadata(&verified_path).map(|m| m.len()).unwrap_or(0);
-    let is_exe = verified_path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| ext.eq_ignore_ascii_case("exe"))
-        .unwrap_or(false);
-
-    if cfg!(target_os = "windows") && auto_launch && is_exe {
-        state.logger.info(&format!(
-            "SHA-256 verified, launching Windows installer: {}",
-            saved_path_str
-        ));
-        let _ = app.emit(
-            "skyduet://update-progress",
-            &UpdateProgressEvent {
-                stage: "launching".to_string(),
-                percent: 100,
-                downloaded_bytes: file_size,
-                total_bytes: file_size,
-                message: "SHA-256 校验通过，正在启动安装程序并退出当前版本...".to_string(),
-                saved_path: Some(saved_path_str.clone()),
-            },
         );
 
-        std::process::Command::new(&verified_path)
-            .args(build_nsis_update_args())
-            .spawn()
-            .map_err(|e| {
-                let err_msg = format!("拉起安装程序失败: {}", e);
-                let _ = app.emit(
+        let verified_path = match download_res {
+            Ok(path) => path,
+            Err(err) => {
+                let stage = if cancel_flag.load(Ordering::Relaxed) {
+                    "cancelled"
+                } else {
+                    "failed"
+                };
+                logger.warn(&format!("Update download ended (stage={}): {}", stage, err));
+                let _ = app_for_task.emit(
                     "skyduet://update-progress",
                     &UpdateProgressEvent {
-                        stage: "failed".to_string(),
+                        stage: stage.to_string(),
                         percent: 0,
-                        downloaded_bytes: file_size,
-                        total_bytes: file_size,
-                        message: err_msg.clone(),
-                        saved_path: Some(saved_path_str.clone()),
+                        downloaded_bytes: 0,
+                        total_bytes: 0,
+                        message: err.clone(),
+                        saved_path: None,
                     },
                 );
-                err_msg
-            })?;
+                return Err(err);
+            }
+        };
 
-        let app_for_exit = app.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(150));
-            app_for_exit.exit(0);
-        });
-    } else {
-        state.logger.info(&format!(
-            "SHA-256 verified, update package saved at: {}",
-            saved_path_str
-        ));
-        let _ = app.emit(
-            "skyduet://update-progress",
-            &UpdateProgressEvent {
-                stage: "completed".to_string(),
-                percent: 100,
-                downloaded_bytes: file_size,
-                total_bytes: file_size,
-                message: "更新包已下载并通过 SHA-256 校验，已打开所在目录".to_string(),
-                saved_path: Some(saved_path_str.clone()),
-            },
-        );
-        reveal_in_file_manager(&verified_path);
-    }
+        let saved_path_str = verified_path.to_string_lossy().to_string();
+        let file_size = fs::metadata(&verified_path).map(|m| m.len()).unwrap_or(0);
+        let is_exe = verified_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false);
 
-    Ok(saved_path_str)
+        if cfg!(target_os = "windows") && auto_launch && is_exe {
+            logger.info(&format!(
+                "SHA-256 verified, launching Windows installer: {}",
+                saved_path_str
+            ));
+            let _ = app_for_task.emit(
+                "skyduet://update-progress",
+                &UpdateProgressEvent {
+                    stage: "launching".to_string(),
+                    percent: 100,
+                    downloaded_bytes: file_size,
+                    total_bytes: file_size,
+                    message: "SHA-256 校验通过，正在启动安装程序并退出当前版本...".to_string(),
+                    saved_path: Some(saved_path_str.clone()),
+                },
+            );
+
+            std::process::Command::new(&verified_path)
+                .args(build_nsis_update_args())
+                .spawn()
+                .map_err(|e| {
+                    let err_msg = format!("拉起安装程序失败: {}", e);
+                    let _ = app_for_task.emit(
+                        "skyduet://update-progress",
+                        &UpdateProgressEvent {
+                            stage: "failed".to_string(),
+                            percent: 0,
+                            downloaded_bytes: file_size,
+                            total_bytes: file_size,
+                            message: err_msg.clone(),
+                            saved_path: Some(saved_path_str.clone()),
+                        },
+                    );
+                    err_msg
+                })?;
+
+            let app_for_exit = app_for_task.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(150));
+                app_for_exit.exit(0);
+            });
+        } else {
+            logger.info(&format!(
+                "SHA-256 verified, update package saved at: {}",
+                saved_path_str
+            ));
+            let _ = app_for_task.emit(
+                "skyduet://update-progress",
+                &UpdateProgressEvent {
+                    stage: "completed".to_string(),
+                    percent: 100,
+                    downloaded_bytes: file_size,
+                    total_bytes: file_size,
+                    message: "更新包已下载并通过 SHA-256 校验，已打开所在目录".to_string(),
+                    saved_path: Some(saved_path_str.clone()),
+                },
+            );
+            reveal_in_file_manager(&verified_path);
+        }
+
+        Ok(saved_path_str)
+    })
+    .await
+    .map_err(|e| format!("更新下载任务执行异常: {}", e))?
 }
 
 #[tauri::command]
 fn cancel_update_download(state: State<'_, SharedAppState>) -> Result<(), String> {
     state.update_cancel.store(true, Ordering::Relaxed);
-    state
-        .logger
-        .warn("IPC cancel_update_download triggered: cancelling active update download");
+    log_warn_nonblocking(
+        &state.logger,
+        "IPC cancel_update_download triggered: cancelling active update download",
+    );
     Ok(())
 }
 
@@ -2745,7 +3124,7 @@ async fn get_ai_transcriber_status(
 }
 
 #[tauri::command]
-fn install_ai_transcriber(
+async fn install_ai_transcriber(
     app: AppHandle,
     options: AiInstallOptions,
     state: State<'_, SharedAppState>,
@@ -2766,14 +3145,14 @@ fn install_ai_transcriber(
     let ai_shared_dir = state.ai_shared_dir.clone();
     let installing_flag = Arc::clone(&state.ai_installing);
     let cancel_flag = Arc::clone(&state.ai_cancel_flag);
-
-    state.logger.info(&format!(
-        "Starting AI transcriber runtime install (china_mirror={}, enable_cuda={}, ai_shared_dir={:?})",
-        options.use_china_mirror, options.enable_cuda, ai_shared_dir
-    ));
+    let logger = Arc::clone(&state.logger);
 
     let installing_guard = AtomicFlagGuard(installing_flag);
     thread::spawn(move || {
+        logger.info(&format!(
+            "Starting AI transcriber runtime install (china_mirror={}, enable_cuda={}, ai_shared_dir={:?})",
+            options.use_china_mirror, options.enable_cuda, ai_shared_dir
+        ));
         let emit_app = app.clone();
         run_guarded_ai_task(
             installing_guard,
@@ -3063,52 +3442,58 @@ async fn import_audio_base64(
 }
 
 #[tauri::command]
-fn import_audio_path(
+async fn import_audio_path(
     app: AppHandle,
     file_path: String,
     options: AiTranscribeOptions,
     state: State<'_, SharedAppState>,
 ) -> Result<String, String> {
-    let path = PathBuf::from(&file_path);
-    if !path.is_file() {
-        return Err(format!("音频文件不存在: {}", file_path));
-    }
-    if !is_supported_audio_ext(&file_path) {
-        return Err(format!(
-            "不支持的音频格式: {}（支持 .mp3 / .wav / .flac / .m4a / .ogg）",
-            file_path
-        ));
-    }
-    if state.ai_installing.load(Ordering::SeqCst) {
-        return Err("AI 扒谱插件正在安装中，请等待安装完成后再导入音频".to_string());
-    }
-    if state
-        .ai_busy
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err("已有 AI 音频扒谱任务正在运行，请等待完成或先取消".to_string());
-    }
-    let busy_guard = AtomicFlagGuard(Arc::clone(&state.ai_busy));
-    state.ai_cancel_flag.store(false, Ordering::SeqCst);
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = PathBuf::from(&file_path);
+        if !path.is_file() {
+            return Err(format!("音频文件不存在: {}", file_path));
+        }
+        if !is_supported_audio_ext(&file_path) {
+            return Err(format!(
+                "不支持的音频格式: {}（支持 .mp3 / .wav / .flac / .m4a / .ogg）",
+                file_path
+            ));
+        }
+        if st.ai_installing.load(Ordering::SeqCst) {
+            return Err("AI 扒谱插件正在安装中，请等待安装完成后再导入音频".to_string());
+        }
+        if st
+            .ai_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("已有 AI 音频扒谱任务正在运行，请等待完成或先取消".to_string());
+        }
+        let busy_guard = AtomicFlagGuard(Arc::clone(&st.ai_busy));
+        st.ai_cancel_flag.store(false, Ordering::SeqCst);
 
-    let title = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_string())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "AI 扒谱音频".to_string());
+        let title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "AI 扒谱音频".to_string());
 
-    spawn_audio_transcribe_task(app, path, title.clone(), options, busy_guard);
-    Ok(format!("已开始 AI 音频扒谱：{}", title))
+        spawn_audio_transcribe_task(app, path, title.clone(), options, busy_guard);
+        Ok(format!("已开始 AI 音频扒谱：{}", title))
+    })
+    .await
+    .map_err(|e| format!("导入音频路径任务执行异常: {}", e))?
 }
 
 #[tauri::command]
 fn cancel_ai_task(state: State<'_, SharedAppState>) -> Result<(), String> {
     state.ai_cancel_flag.store(true, Ordering::SeqCst);
-    state
-        .logger
-        .warn("IPC cancel_ai_task triggered: cancelling active AI task");
+    log_warn_nonblocking(
+        &state.logger,
+        "IPC cancel_ai_task triggered: cancelling active AI task",
+    );
     Ok(())
 }
 
@@ -3128,24 +3513,24 @@ async fn uninstall_ai_transcriber(
 
     let data_dir = state.data_dir.clone();
     let ai_shared_dir = state.ai_shared_dir.clone();
-    state.logger.info(&format!(
-        "Uninstalling offline AI runtime (data_dir={}, ai_shared_dir={:?})",
-        data_dir.display(),
-        ai_shared_dir
-    ));
+    let logger = Arc::clone(&state.logger);
 
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        uninstall_runtime_with_shared(&data_dir, ai_shared_dir.as_deref())
-            .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        logger.info(&format!(
+            "Uninstalling offline AI runtime (data_dir={}, ai_shared_dir={:?})",
+            data_dir.display(),
+            ai_shared_dir
+        ));
+        let result = uninstall_runtime_with_shared(&data_dir, ai_shared_dir.as_deref())
+            .map_err(|e| e.to_string())?;
+        logger.info(&format!(
+            "Uninstalled offline AI runtime (freed_bytes={}, runtime_dir={})",
+            result.freed_bytes, result.status.runtime_dir
+        ));
+        Ok(result)
     })
     .await
-    .map_err(|e| format!("卸载离线 AI 运行环境任务执行异常: {}", e))??;
-
-    state.logger.info(&format!(
-        "Uninstalled offline AI runtime (freed_bytes={}, runtime_dir={})",
-        result.freed_bytes, result.status.runtime_dir
-    ));
-    Ok(result)
+    .map_err(|e| format!("卸载离线 AI 运行环境任务执行异常: {}", e))?
 }
 
 #[tauri::command]
@@ -3485,6 +3870,8 @@ pub fn run() {
                 let app = window.app_handle();
                 if let Some(state) = app.try_state::<SharedAppState>() {
                     state.hotkey_shutdown.store(true, Ordering::SeqCst);
+                    state.ai_cancel_flag.store(true, Ordering::SeqCst);
+                    state.update_cancel.store(true, Ordering::SeqCst);
                     state.trigger_emergency_stop("Main window closing");
                 }
                 if let Some(overlay) = app.get_webview_window("overlay") {
@@ -3495,6 +3882,7 @@ pub fn run() {
                 let app = window.app_handle();
                 if let Some(state) = app.try_state::<SharedAppState>() {
                     state.hotkey_shutdown.store(true, Ordering::SeqCst);
+                    state.ai_cancel_flag.store(true, Ordering::SeqCst);
                 }
                 app.exit(0);
             }
@@ -3516,10 +3904,12 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
-            let data_dir = app
+            let default_data_dir = app
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| PathBuf::from("./skyduet_data"));
+            let data_dir =
+                resolve_app_data_dir(std::env::var_os("SKYDUET_DATA_DIR"), default_data_dir);
             let state = SharedAppState::with_ai_shared_dir(data_dir, default_shared_ai_root());
 
             let mut registered_count = 0usize;
@@ -4082,56 +4472,94 @@ mod tests {
             .next()
             .expect("lib.rs must contain #[cfg(test)]");
 
-        let required_async_commands = [
-            "set_overlay_visibility",
-            "recover_overlay_window",
-            "prepare_diagnostic_issue_draft",
-            "submit_diagnostic_issue",
-            "read_recent_logs",
-            "get_ai_transcriber_status",
-            "list_audio_devices",
-            "test_key_sequence",
-            "start_playback_cmd",
-            "import_audio_base64",
-            "load_instrument_sample_pack",
-            "list_custom_instrument_icons",
-            "save_custom_instrument_icon",
-            "delete_custom_instrument_icon",
-            "list_sampled_instruments",
-            "read_sample_wav_base64",
-            "load_demo_project",
-            "import_score_base64",
-            "analyze_project",
-            "split_track_cmd",
-            "duplicate_track_cmd",
-            "merge_tracks_cmd",
-            "load_saved_project",
-            "rename_saved_project",
-            "reload_active_project_from_disk",
-            "open_external_url",
-            "open_data_dir",
-            "open_ai_runtime_dir",
-            "calibrate_scene_key",
-            "run_auto_sampler_cmd",
-            "check_for_updates",
-            "download_and_install_update",
-            "uninstall_ai_transcriber",
-        ];
+        // Explicitly audited, minimal allowlist of purely in-memory / instant-atomic
+        // commands that perform zero disk I/O, zero subprocess calls, and zero window ops.
+        // Any command NOT in this allowlist MUST be `async fn` + `spawn_blocking`.
+        let sync_pure_memory_allowlist: BTreeSet<&str> = [
+            "list_instruments",       // pure in-memory registry read
+            "get_settings",           // pure in-memory settings clone
+            "get_active_analysis",    // pure in-memory active analysis clone
+            "get_playback_snapshot",  // pure in-memory playback snapshot
+            "get_hotkey_statuses",    // pure in-memory hotkey registration snapshot
+            "get_data_dir_path",      // pure in-memory PathBuf string conversion
+            "get_platform_info",      // pure compile-time platform constants
+            "get_app_version",        // pure in-memory package version string
+            "is_running_as_admin",    // instant process elevation token query
+            "toggle_pause_cmd",       // instant atomic pause toggle + short memory lock
+            "emergency_stop_cmd",     // instant atomic stop + memory reset + non-blocking log
+            "cancel_update_download", // instant atomic cancel flag + non-blocking log
+            "cancel_ai_task",         // instant atomic cancel flag + non-blocking log
+        ]
+        .into_iter()
+        .collect();
 
-        for cmd in required_async_commands {
-            let async_sig = format!("async fn {}(", cmd);
-            let sync_sig = format!("\nfn {}(", cmd);
+        let lines: Vec<&str> = runtime_src.lines().collect();
+        let mut parsed_commands: Vec<(String, bool)> = Vec::new();
+        let mut i = 0usize;
+        while i < lines.len() {
+            let trimmed = lines[i].trim();
+            if trimmed == "#[tauri::command]" || trimmed.starts_with("#[tauri::command(") {
+                let mut j = i + 1;
+                while j < lines.len() {
+                    let cand = lines[j].trim();
+                    if cand.is_empty() || cand.starts_with("//") || cand.starts_with("#[") {
+                        j += 1;
+                        continue;
+                    }
+                    let is_async = cand.starts_with("async fn ") || cand.contains(" async fn ");
+                    let fn_pos = cand.find("fn ").unwrap_or_else(|| {
+                        panic!(
+                            "Expected `fn` signature after #[tauri::command] at line {}, found: {}",
+                            j + 1,
+                            cand
+                        )
+                    });
+                    let after_fn = &cand[fn_pos + 3..];
+                    let name: String = after_fn
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    assert!(
+                        !name.is_empty(),
+                        "Failed to parse command name at line {}: {}",
+                        j + 1,
+                        cand
+                    );
+                    parsed_commands.push((name, is_async));
+                    i = j;
+                    break;
+                }
+            }
+            i += 1;
+        }
+
+        assert!(
+            parsed_commands.len() >= 60,
+            "Reverse audit parser expected >= 60 #[tauri::command] items, found {}",
+            parsed_commands.len()
+        );
+
+        let all_cmd_names: BTreeSet<&str> =
+            parsed_commands.iter().map(|(n, _)| n.as_str()).collect();
+        for allowed in &sync_pure_memory_allowlist {
             assert!(
-                runtime_src.contains(&async_sig),
-                "Expected command `{}` to be `async fn`",
-                cmd
-            );
-            assert!(
-                !runtime_src.contains(&sync_sig),
-                "Command `{}` must not be synchronous `fn`",
-                cmd
+                all_cmd_names.contains(allowed),
+                "Stale entry `{}` in sync_pure_memory_allowlist is no longer a #[tauri::command]",
+                allowed
             );
         }
+
+        let mut violations = Vec::new();
+        for (name, is_async) in &parsed_commands {
+            if !is_async && !sync_pure_memory_allowlist.contains(name.as_str()) {
+                violations.push(name.clone());
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "Found synchronous #[tauri::command](s) outside the pure-memory allowlist (must be `async fn` + `spawn_blocking`): {:?}",
+            violations
+        );
     }
 
     #[test]
@@ -4170,16 +4598,62 @@ mod tests {
 
     #[test]
     fn test_no_lock_unwrap_in_runtime_paths() {
-        let src = include_str!("lib.rs");
-        let runtime_src = src
-            .split("#[cfg(test)]")
-            .next()
-            .expect("lib.rs must contain #[cfg(test)]");
-        let compact: String = runtime_src.chars().filter(|c| !c.is_whitespace()).collect();
+        fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+            let entries = fs::read_dir(dir)
+                .unwrap_or_else(|e| panic!("failed to read {}: {}", dir.display(), e));
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    collect_rs_files(&p, out);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+
+        let forbidden_patterns = [
+            ".lock().unwrap()",
+            ".lock().expect(",
+            ".read().unwrap()",
+            ".read().expect(",
+            ".write().unwrap()",
+            ".write().expect(",
+        ];
+
+        let mut sources: Vec<(String, String)> = vec![(
+            "apps/desktop/src-tauri/src/lib.rs".to_string(),
+            include_str!("lib.rs").to_string(),
+        )];
+
+        let platform_src_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../crates/skyduet-platform/src");
+        let mut platform_files = Vec::new();
+        collect_rs_files(&platform_src_dir, &mut platform_files);
+        platform_files.sort();
         assert!(
-            !compact.contains(".lock().unwrap()"),
-            "Runtime paths in lib.rs must not contain `.lock().unwrap()`"
+            platform_files.len() >= 8,
+            "Expected >= 8 .rs files under {}, found {}",
+            platform_src_dir.display(),
+            platform_files.len()
         );
+        for file in platform_files {
+            let content = fs::read_to_string(&file)
+                .unwrap_or_else(|e| panic!("failed to read {}: {}", file.display(), e));
+            sources.push((file.display().to_string(), content));
+        }
+
+        for (label, src) in sources {
+            let runtime_src = src.split("#[cfg(test)]").next().unwrap_or(&src);
+            let compact: String = runtime_src.chars().filter(|c| !c.is_whitespace()).collect();
+            for pat in &forbidden_patterns {
+                assert!(
+                    !compact.contains(pat),
+                    "Runtime path in `{}` must not contain `{}`",
+                    label,
+                    pat
+                );
+            }
+        }
     }
 
     #[test]
@@ -4879,6 +5353,418 @@ mod tests {
         assert!(
             !transcribe_src.contains("let _guard = busy_guard;"),
             "spawn_audio_transcribe_task must not hold _guard across done:true emit"
+        );
+    }
+
+    #[test]
+    fn test_playback_run_token_isolation_prevents_old_run_clobbering_new_run() {
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_run_token_test_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+
+        // Start Run 1
+        let (run1_id, token1) = state.begin_new_playback_run();
+        assert_eq!(run1_id, 1);
+        assert!(!token1.load(Ordering::SeqCst));
+        assert!(state.is_playback_run_current(run1_id));
+        *state.playback_state.lock().unwrap() = PlaybackState::Playing;
+        state.live_active_keys.lock().unwrap().insert(1);
+        *state.live_status_msg.lock().unwrap() = "Run 1 playing".to_string();
+
+        // Immediately start Run 2 without any sleep -> Run 1's token is signalled while Run 2 stays false
+        let (run2_id, token2) = state.begin_new_playback_run();
+        assert_eq!(run2_id, 2);
+        assert!(
+            token1.load(Ordering::SeqCst),
+            "starting Run 2 must immediately stop Run 1's isolated stop token"
+        );
+        assert!(
+            !token2.load(Ordering::SeqCst),
+            "Run 2's fresh stop token must remain false"
+        );
+        assert!(!state.is_playback_run_current(run1_id));
+        assert!(state.is_playback_run_current(run2_id));
+        *state.playback_state.lock().unwrap() = PlaybackState::Playing;
+        state.live_active_keys.lock().unwrap().clear();
+        state.live_active_keys.lock().unwrap().insert(7);
+        *state.live_status_msg.lock().unwrap() = "Run 2 playing".to_string();
+
+        // Late exit of Run 1 MUST NOT clobber Run 2's PlaybackState, active keys, or status
+        let run1_finished = state.finish_playback_run_if_current(run1_id, "Run 1 exited late");
+        assert!(
+            !run1_finished,
+            "stale Run 1 finish must be ignored once Run 2 is active"
+        );
+        assert_eq!(
+            *state.playback_state.lock().unwrap(),
+            PlaybackState::Playing
+        );
+        assert!(state.live_active_keys.lock().unwrap().contains(&7));
+        assert_eq!(*state.live_status_msg.lock().unwrap(), "Run 2 playing");
+
+        // Emergency stop must flip Run 2's active token as well as global stop_flag
+        state.trigger_emergency_stop("unit test emergency stop");
+        assert!(token2.load(Ordering::SeqCst));
+        assert!(state.stop_flag.load(Ordering::SeqCst));
+        assert_eq!(*state.playback_state.lock().unwrap(), PlaybackState::Idle);
+        assert!(state.live_active_keys.lock().unwrap().is_empty());
+
+        // Start Run 3 and finish normally while still current -> resets state cleanly
+        let (run3_id, token3) = state.begin_new_playback_run();
+        assert_eq!(run3_id, 3);
+        assert!(!token3.load(Ordering::SeqCst));
+        *state.playback_state.lock().unwrap() = PlaybackState::Playing;
+        state.live_active_keys.lock().unwrap().insert(4);
+        assert!(state.finish_playback_run_if_current(run3_id, "本轨演奏完成"));
+        assert_eq!(*state.playback_state.lock().unwrap(), PlaybackState::Idle);
+        assert!(state.live_active_keys.lock().unwrap().is_empty());
+        assert_eq!(*state.live_status_msg.lock().unwrap(), "本轨演奏完成");
+
+        // Contract check: the racy 25ms sleep after stop_flag.store(true) must be gone
+        let src = include_str!("lib.rs");
+        let runtime_src = src.split("#[cfg(test)]").next().unwrap();
+        assert!(
+            !runtime_src.contains("Duration::from_millis(25)\n        st.stop_flag.store(false"),
+            "legacy 25ms stop_flag reset race must not exist"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_streaming_audio_sync_scanner_multi_sample_rates() {
+        let target_freq = 349.23_f64; // F4
+        for &sr in &[44_100u32, 48_000u32, 96_000u32] {
+            let mut scanner = StreamingAudioSyncScanner::new(target_freq, 0, 0);
+            let chunk_samples = ((sr as usize) * 80) / 1000;
+
+            // Chunk 1: pure silence -> no hit
+            let silent_chunk = vec![0.0f32; chunk_samples];
+            let t0 = Instant::now();
+            assert!(
+                scanner.push_chunk(&silent_chunk, sr, t0).is_none(),
+                "silent chunk at {}Hz must not trigger",
+                sr
+            );
+
+            // Chunk 2: onset starts 10ms before end of chunk 1/boundary and continues into chunk 2
+            // Build a 160ms signal where silence is first 70ms and F4 tone starts at 70ms,
+            // so the onset straddles the 80ms chunk boundary!
+            let total_samples = chunk_samples * 2;
+            let onset_sample = ((sr as usize) * 70) / 1000;
+            let mut signal = vec![0.0f32; total_samples];
+            for (i, sample) in signal.iter_mut().enumerate().skip(onset_sample) {
+                let t = ((i - onset_sample) as f64) / (sr as f64);
+                *sample = (0.55 * (2.0 * std::f64::consts::PI * target_freq * t).sin()
+                    + 0.20 * (2.0 * std::f64::consts::PI * 2.0 * target_freq * t).sin())
+                    as f32;
+            }
+
+            let mut boundary_scanner = StreamingAudioSyncScanner::new(target_freq, 0, 0);
+            let t1 = Instant::now();
+            let first = boundary_scanner.push_chunk(&signal[..chunk_samples], sr, t1);
+            let matched = first.or_else(|| {
+                boundary_scanner.push_chunk(
+                    &signal[chunk_samples..],
+                    sr,
+                    t1 + Duration::from_millis(80),
+                )
+            });
+
+            let matched = matched.unwrap_or_else(|| {
+                panic!(
+                    "expected StreamingAudioSyncScanner to detect F4 onset at {}Hz",
+                    sr
+                )
+            });
+            assert_eq!(matched.sample_rate, sr);
+            assert!(
+                matched.alignment_delta_ms <= 0 && matched.alignment_delta_ms >= -120,
+                "expected alignment_delta_ms in [-120, 0] for zero anchor/offset at {}Hz, got {}",
+                sr,
+                matched.alignment_delta_ms
+            );
+        }
+
+        // Dynamic sample rate change mid-stream (44.1kHz -> 96kHz) must rebuild trigger cleanly
+        let mut adaptive = StreamingAudioSyncScanner::new(target_freq, 0, 50);
+        let silence_44k = vec![0.0f32; 3528];
+        assert!(adaptive
+            .push_chunk(&silence_44k, 44_100, Instant::now())
+            .is_none());
+
+        let sr_96k = 96_000u32;
+        let tone_96k: Vec<f32> = (0..7680)
+            .map(|i| {
+                if i < 1920 {
+                    0.0
+                } else {
+                    let t = ((i - 1920) as f64) / (sr_96k as f64);
+                    (0.6 * (2.0 * std::f64::consts::PI * target_freq * t).sin()) as f32
+                }
+            })
+            .collect();
+        let matched = adaptive
+            .push_chunk(&tone_96k, sr_96k, Instant::now())
+            .expect("adaptive scanner must trigger after sample-rate switch to 96kHz");
+        assert_eq!(matched.sample_rate, 96_000);
+    }
+
+    #[test]
+    fn test_sync_alignment_delta_and_action_skip_compensation() {
+        // Window = 120ms (5760 samples @ 48kHz), hit at 90ms inside window
+        let hit_delay = SyncTriggerHit {
+            clock_hit_ms: 90,
+            clock_origin_ms: 90 + 200, // +200ms user offset, anchor=0 -> origin at 290ms
+            snr_ratio: 10.0,
+        };
+        assert_eq!(
+            compute_sync_alignment_delta_ms(&hit_delay, 5760, 48_000),
+            170
+        );
+
+        // Anchor at 500ms, hit at 90ms inside 120ms window -> origin at -410ms -> delta = -530ms
+        let hit_skip = SyncTriggerHit {
+            clock_hit_ms: 90,
+            clock_origin_ms: 90 - 500,
+            snr_ratio: 10.0,
+        };
+        assert_eq!(
+            compute_sync_alignment_delta_ms(&hit_skip, 5760, 48_000),
+            -530
+        );
+
+        // Build 3 notes:
+        // Note 0: 0..300ms (key 0)
+        // Note 1: 480..800ms (key 1)
+        // Note 2: 1000..1400ms (key 2)
+        let actions = vec![
+            ScheduledAction {
+                time_ms: 0,
+                key_index: 0,
+                key_label: "Y".to_string(),
+                is_down: true,
+            },
+            ScheduledAction {
+                time_ms: 300,
+                key_index: 0,
+                key_label: "Y".to_string(),
+                is_down: false,
+            },
+            ScheduledAction {
+                time_ms: 480,
+                key_index: 1,
+                key_label: "U".to_string(),
+                is_down: true,
+            },
+            ScheduledAction {
+                time_ms: 800,
+                key_index: 1,
+                key_label: "U".to_string(),
+                is_down: false,
+            },
+            ScheduledAction {
+                time_ms: 1000,
+                key_index: 2,
+                key_label: "I".to_string(),
+                is_down: true,
+            },
+            ScheduledAction {
+                time_ms: 1400,
+                key_index: 2,
+                key_label: "I".to_string(),
+                is_down: false,
+            },
+        ];
+
+        // Case 1: skip_ms = 530ms ->
+        // - Note 0 (0..300) completely passed -> dropped (both down and up)
+        // - Note 1 (480..800) is 50ms late (<= 60ms grace) with 270ms remaining -> clamped to 0..270
+        // - Note 2 (1000..1400) shifted to 470..870
+        let shifted = shift_actions_for_skip(&actions, 530);
+        assert_eq!(shifted.len(), 4);
+        assert_eq!(
+            (shifted[0].key_index, shifted[0].is_down, shifted[0].time_ms),
+            (1, true, 0)
+        );
+        assert_eq!(
+            (shifted[1].key_index, shifted[1].is_down, shifted[1].time_ms),
+            (1, false, 270)
+        );
+        assert_eq!(
+            (shifted[2].key_index, shifted[2].is_down, shifted[2].time_ms),
+            (2, true, 470)
+        );
+        assert_eq!(
+            (shifted[3].key_index, shifted[3].is_down, shifted[3].time_ms),
+            (2, false, 870)
+        );
+
+        // Case 2: skip_ms = 600ms -> Note 0 and Note 1 (>60ms late) both dropped cleanly with no orphan KeyUp
+        let shifted_far = shift_actions_for_skip(&actions, 600);
+        assert_eq!(shifted_far.len(), 2);
+        assert_eq!(
+            (
+                shifted_far[0].key_index,
+                shifted_far[0].is_down,
+                shifted_far[0].time_ms
+            ),
+            (2, true, 400)
+        );
+        assert_eq!(
+            (
+                shifted_far[1].key_index,
+                shifted_far[1].is_down,
+                shifted_far[1].time_ms
+            ),
+            (2, false, 800)
+        );
+    }
+
+    #[test]
+    fn test_disk_first_commit_does_not_pollute_memory_on_write_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_disk_first_test_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+
+        // 1. Block settings.json with a directory so fs::write fails -> memory settings must stay intact
+        fs::create_dir_all(dir.join("settings.json")).unwrap();
+        let mut modified = state.settings.lock().unwrap().clone();
+        let orig_proc = modified.target_process_name.clone();
+        modified.target_process_name = "CorruptedWrite.exe".to_string();
+        assert!(save_settings_in_state(&state, modified).is_err());
+        assert_eq!(
+            state.settings.lock().unwrap().target_process_name,
+            orig_proc
+        );
+
+        // 2. Block custom_instruments.json with a directory -> register_custom_instrument must not pollute memory
+        fs::create_dir_all(dir.join("custom_instruments.json")).unwrap();
+        let custom = InstrumentProfile {
+            id: "custom_fail_write_test".to_string(),
+            name_zh: "写盘失败测试琴".to_string(),
+            name_en: "Write Fail Test".to_string(),
+            archetype: InstrumentArchetype::Melody15KeyNonsustain,
+            key_count: 15,
+            base_octave: 3,
+            min_midi_c: 48,
+            max_midi_c: 72,
+            supports_sustain: false,
+            recommended_roles: vec!["melody".to_string()],
+            synth_timbre: "plucked_warm".to_string(),
+            verified_on_steam: false,
+            icon_asset: None,
+            custom_pitches_c: None,
+        };
+        assert!(register_custom_instrument_in_state(&state, custom).is_err());
+        assert!(state
+            .registry
+            .lock()
+            .unwrap()
+            .get("custom_fail_write_test")
+            .is_none());
+
+        // 3. Block instrument_overrides.json with a directory -> update_instrument_sustain must not pollute memory
+        fs::create_dir_all(dir.join(INSTRUMENT_OVERRIDES_FILENAME)).unwrap();
+        let orig_sustain = state
+            .registry
+            .lock()
+            .unwrap()
+            .get("ocarina")
+            .unwrap()
+            .supports_sustain;
+        assert!(update_instrument_sustain_in_state(&state, "ocarina", !orig_sustain).is_err());
+        assert_eq!(
+            state
+                .registry
+                .lock()
+                .unwrap()
+                .get("ocarina")
+                .unwrap()
+                .supports_sustain,
+            orig_sustain
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_main_window_close_and_overlay_recovery_contracts() {
+        let src = include_str!("lib.rs");
+        let runtime_src = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("lib.rs must contain #[cfg(test)]");
+
+        // Issue #49: recover_overlay_window must emit "recover_overlay", never "toggle_overlay"
+        let rec_start = runtime_src
+            .find("async fn recover_overlay_window(")
+            .expect("recover_overlay_window must exist");
+        let rec_end = runtime_src[rec_start..]
+            .find("#[tauri::command]")
+            .map(|off| rec_start + off)
+            .unwrap_or(runtime_src.len());
+        let rec_src = &runtime_src[rec_start..rec_end];
+        assert!(
+            rec_src.contains("\"recover_overlay\""),
+            "recover_overlay_window must emit `recover_overlay` event"
+        );
+        assert!(
+            !rec_src.contains("\"toggle_overlay\""),
+            "recover_overlay_window must not emit `toggle_overlay`"
+        );
+
+        // Issue #47: CloseRequested on main window must cancel AI tasks and never call logger synchronously
+        let close_start = runtime_src
+            .find("(\"main\", tauri::WindowEvent::CloseRequested")
+            .expect("main CloseRequested handler must exist");
+        let close_end = runtime_src[close_start..]
+            .find("(\"main\", tauri::WindowEvent::Destroyed)")
+            .map(|off| close_start + off)
+            .expect("main Destroyed handler must follow CloseRequested");
+        let close_src = &runtime_src[close_start..close_end];
+        assert!(
+            close_src.contains("ai_cancel_flag.store(true, Ordering::SeqCst)"),
+            "main CloseRequested must synchronously set ai_cancel_flag=true"
+        );
+        assert!(
+            !close_src.contains(".logger.warn(") && !close_src.contains(".logger.info("),
+            "main CloseRequested must not synchronously block on AppLogger"
+        );
+    }
+
+    #[test]
+    fn test_resolve_app_data_dir_respects_env_override_and_fallback() {
+        let default_dir = PathBuf::from("/default/appdata/skyduet");
+
+        assert_eq!(resolve_app_data_dir(None, default_dir.clone()), default_dir);
+        assert_eq!(
+            resolve_app_data_dir(Some(OsString::from("")), default_dir.clone()),
+            default_dir
+        );
+        assert_eq!(
+            resolve_app_data_dir(Some(OsString::from("   \t\n  ")), default_dir.clone()),
+            default_dir
+        );
+        assert_eq!(
+            resolve_app_data_dir(
+                Some(OsString::from("  /tmp/skyduet_smoke_isolated  ")),
+                default_dir.clone()
+            ),
+            PathBuf::from("/tmp/skyduet_smoke_isolated")
+        );
+        assert_eq!(
+            resolve_app_data_dir(
+                Some(OsString::from(r"C:\Temp\skyduet-smoke-data")),
+                default_dir
+            ),
+            PathBuf::from(r"C:\Temp\skyduet-smoke-data")
         );
     }
 }
