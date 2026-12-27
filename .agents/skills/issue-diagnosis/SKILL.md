@@ -135,7 +135,7 @@ description: Standardized GitHub Issue workflow for SkyDuet covering complexity 
    - **格式**：`<type>(<scope>): <简体中文描述>` 或 `<type>: <简体中文描述>`（英文半角冒号后保留单空格；核心描述 `4..=100` 字符、整行 `<= 120` 字符、句末不带 `.` 或 `。`）；允许自然夹带英文技术术语、专有名词、平台/按键名或代码标识符（如 `fix(ui): 修复弹窗按 Esc 无法关闭`、`docs: 更新说明`），**禁止纯英文描述**；支持 `!`、`fixup!` / `squash!` / `amend!`、`Merge`、`Revert` 及 PR Squash Merge 末尾 `(#编号)`。
    - **Type（10 个）**：`feat|fix|perf|refactor|docs|test|ci|chore|build|style`。
    - **Scope 白名单（8 个纯模块，仅单个，可省略）**：`core|tauri|ui|ai|audio|i18n|deps|release`（`docs:` / `test:` / `ci:` 直接省略 scope）。
-   - **Author 署名与 Hook**：统一使用 GitHub noreply 邮箱（`43011884+Chimelight@users.noreply.github.com`），不另造 AI 专用假邮箱；AI 协助参与统一附标准 `Co-authored-by:` trailer；严禁泄露本机绝对用户路径。`cd apps/desktop && pnpm install` 会通过 `prepare` 运行 `scripts/setup-githooks.mjs` 自动配置 `core.hooksPath .githooks`；日常优先走「分支 + PR Squash Merge」，云端 CI 在 PR 校验 `--title`、合入 `main` 校验最终提交。
+   - **Author 署名与 Hook**：统一使用 GitHub noreply 邮箱（`<id>+<username>@users.noreply.github.com`），不另造 AI 专用假邮箱；AI 协助参与统一附标准 trailer：`Co-authored-by: <模型名>[-<档位>]@<工具名> <noreply@<提供方域名>>`（如 `Co-authored-by: Gemini-Neon-High@Antigravity <noreply@google.com>`，据实填写不编造）；严禁泄露本机绝对用户路径。`cd apps/desktop && pnpm install` 会通过 `prepare` 运行 `scripts/setup-githooks.mjs` 自动配置 `core.hooksPath .githooks`；日常优先走「分支 + PR Squash Merge」，云端 CI 在 PR 校验 `--title`、合入 `main` 校验最终提交。
 3. **干净上下文独立审校（Gemini Helium）**：凡涉及面向用户的双语文案（`zh-CN.json` / `en-US.json`）、仓库文档（含 `README*`、`CONTRIBUTING*`、`AGENTS.md`、`CHANGELOG.md` 与 Skill）或关键 UX / 回归测试变更，提交前必须启动干净上下文的只读 **Gemini Helium** Reviewer，仅喂入「原 Issue + PR Diff + 测试结果」，整改复验通过后再提交。
 4. **4 层自动化测试与云端 CI**：按改动范围执行对应校验（全量交付全跑）：
    - `node scripts/check-commit-msg.mjs --self-test`

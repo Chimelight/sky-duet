@@ -72,7 +72,7 @@ cd apps/desktop && pnpm test:desktop:win
     - `feat(tauri): 新增 Windows 悬浮窗串行创建保护` *(add serialized Windows overlay creation guard)*
     - `docs: 更新说明` *(update documentation)*
 - **Author attribution & privacy rules**:
-  - Use a GitHub noreply email (`<id>+<username>@users.noreply.github.com`) and do not invent fake AI-only author emails; record AI assistance with a standard `Co-authored-by:` trailer. Maintainers enforce email privacy at the GitHub account level, and CI does not hard-block external contributors' author emails.
+  - Use a GitHub noreply email (`<id>+<username>@users.noreply.github.com`) and do not invent fake AI-only author emails; record AI assistance with a standard trailer: `Co-authored-by: <Model>[-<Tier>]@<Tool> <noreply@<provider-domain>>` (e.g., `Co-authored-by: Gemini-Neon-High@Antigravity <noreply@google.com>`; state only the known model/tool without guessing). Maintainers enforce email privacy at the GitHub account level, and CI does not hard-block external contributors' author emails.
   - **No local absolute user paths**: Never include local absolute user home paths containing real usernames (on macOS, Linux, or Windows) in commit messages, code, tests, or documentation. Always use repository-relative paths, `$HOME`, or `%USERPROFILE%`.
 - **Automatic Git hooks & branch workflow**:
   - Running `pnpm install` in `apps/desktop` triggers `prepare` (`scripts/setup-githooks.mjs`) to configure `core.hooksPath .githooks`, enabling `.githooks/commit-msg` (`node scripts/check-commit-msg.mjs --file "$1"`).

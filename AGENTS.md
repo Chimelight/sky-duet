@@ -52,7 +52,7 @@ sky-duet/
 ### 3.2 署名隐私、Hook 与分支协作
 
 - **Author 署名与邮箱隐私**：
-  - 统一使用 GitHub noreply 邮箱（维护者为 `43011884+Chimelight@users.noreply.github.com`），不另造 AI 专用假邮箱；AI 协助参与统一使用标准 `Co-authored-by:` trailer。
+  - 统一使用 GitHub noreply 邮箱（`<id>+<username>@users.noreply.github.com`），不另造 AI 专用假邮箱；AI 协助参与统一附标准 trailer：`Co-authored-by: <模型名>[-<档位>]@<工具名> <noreply@<提供方域名>>`（如 `Co-authored-by: Gemini-Neon-High@Antigravity <noreply@google.com>`，未知档位时据实写已知模型或工具名，不编造）。
   - 维护者在 GitHub 账号设置开启服务端防邮箱泄露，CI 不硬卡外部贡献者邮箱。
 - **严禁本机绝对路径泄露**：禁止在提交信息、源码、测试或文档中写入包含真实用户名的 macOS / Linux / Windows 本机绝对用户路径，统一使用仓库相对路径、`$HOME` 或 `%USERPROFILE%`。
 - **Hook 自动生效与 PR 流程**：

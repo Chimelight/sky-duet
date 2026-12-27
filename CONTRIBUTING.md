@@ -69,7 +69,7 @@ cd apps/desktop && pnpm test:desktop:win
   - **纯模块 Scope 白名单（8 个，仅单个，可省略）**：`core`、`tauri`、`ui`、`ai`、`audio`、`i18n`、`deps`、`release`（`docs:`、`test:`、`ci:` 直接省略 scope，不与 type 重叠）。
   - **示例**：`fix(ui): 修复弹窗按 Esc 无法关闭`、`feat(tauri): 新增 Windows 悬浮窗串行创建保护`、`docs: 更新说明`。
 - **Author 署名与隐私红线**：
-  - 统一推荐使用 GitHub noreply 邮箱（`<id>+<username>@users.noreply.github.com`），不另造 AI 专用假邮箱；AI 协助参与时统一使用标准 `Co-authored-by:` trailer；维护者已在 GitHub 账号端开启防邮箱泄露，CI 不硬卡外部贡献者邮箱。
+  - 统一推荐使用 GitHub noreply 邮箱（`<id>+<username>@users.noreply.github.com`），不另造 AI 专用假邮箱；AI 协助参与时统一附标准 trailer：`Co-authored-by: <模型名>[-<档位>]@<工具名> <noreply@<提供方域名>>`（如 `Co-authored-by: Gemini-Neon-High@Antigravity <noreply@google.com>`，未知档位时据实填写，不编造）；维护者已在 GitHub 账号端开启防邮箱泄露，CI 不硬卡外部贡献者邮箱。
   - **严禁本机绝对路径泄露**：禁止在提交信息、代码、测试或文档中写入包含真实用户名的 macOS / Linux / Windows 本机绝对用户路径，统一使用仓库相对路径、`$HOME` 或 `%USERPROFILE%`。
 - **Hook 自动生效与分支协作**：
   - `apps/desktop/package.json` 的 `prepare` 脚本会在 `pnpm install` 时自动运行 `scripts/setup-githooks.mjs` 配置 `core.hooksPath .githooks`，通过 `.githooks/commit-msg` 调用 `node scripts/check-commit-msg.mjs --file "$1"` 进行本地提醒与拦截。
