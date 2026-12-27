@@ -127,6 +127,7 @@
   "toast.diagCopied": "Copied redacted diagnostic summary to clipboard",
   "toast.diagCopyFailed": "Failed to copy diagnostic summary: {{error}}",
   "toast.overlayOpenFailed": "Failed to open overlay: {{error}}",
+  "toast.overlayCloseFailed": "Failed to close overlay: {{error}}",
   "toast.saveSettingsFailed": "Failed to save settings: {{error}}",
   "toast.updateProjectFailed": "Failed to update project: {{error}}",
   "toast.trackSplitFailed": "Failed to split track: {{error}}",
@@ -607,5 +608,6 @@
   "overlay.miniPlayTooltip": "Play / Pause ({{hotkey}})",
   "overlay.miniStopTooltip": "Emergency Stop ({{hotkey}})",
   "overlay.unknownInstrument": "Unknown Instrument",
-  "overlay.notice.playbackFailed": "Playback action failed: {{error}}"
+  "overlay.notice.playbackFailed": "Playback action failed: {{error}}",
+  "overlay.notice.emergencyStopFailed": "Emergency stop failed: {{error}}"
 }

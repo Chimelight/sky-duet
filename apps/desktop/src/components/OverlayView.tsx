@@ -28,6 +28,7 @@ import {
   formatIpcError,
   onHotkey,
   onOverlayBanner,
+  onOverlayVisibility,
   onSamplerProgress,
   setOverlayClickThrough,
   setOverlayWindowSize,
@@ -96,6 +97,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   const [samplerProgress, setSamplerProgress] =
     useState<SamplerProgressEvent | null>(null);
 
+  const isMountedRef = useRef(true);
   const noticeTimerRef = useRef<number | null>(null);
   const samplerClearTimerRef = useRef<number | null>(null);
   const lastProjectSignatureRef = useRef<string | null>(null);
@@ -105,6 +107,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 
   const flashNotice = useCallback(
     (text: string, tone: BannerTone = "info", durationMs = 3600) => {
+      if (!isMountedRef.current) return;
       setBannerNotice({ text, tone });
       if (noticeTimerRef.current !== null) {
         window.clearTimeout(noticeTimerRef.current);
@@ -118,12 +121,16 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   );
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       if (noticeTimerRef.current !== null) {
         window.clearTimeout(noticeTimerRef.current);
+        noticeTimerRef.current = null;
       }
       if (samplerClearTimerRef.current !== null) {
         window.clearTimeout(samplerClearTimerRef.current);
+        samplerClearTimerRef.current = null;
       }
     };
   }, []);
@@ -246,6 +253,18 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
         uBanner();
       } else {
         unlisteners.push(uBanner);
+      }
+
+      const uVisibility = await onOverlayVisibility((visible) => {
+        if (cancelled) return;
+        if (!visible) {
+          setClickThroughLocked(false);
+        }
+      });
+      if (cancelled) {
+        uVisibility();
+      } else {
+        unlisteners.push(uVisibility);
       }
     })();
 
@@ -403,6 +422,39 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     }
   };
 
+  const handleEmergencyStop = async () => {
+    try {
+      await onEmergencyStop();
+      flashNotice(t("overlay.notice.stoppedManual"), "success");
+    } catch (err) {
+      flashNotice(
+        t("overlay.notice.emergencyStopFailed", {
+          error: formatIpcError(err, (command, seconds) =>
+            t("common.ipcTimeout", { command, seconds })
+          ),
+        }),
+        "danger",
+        4000
+      );
+    }
+  };
+
+  const handleChangeOffset = async (deltaMs: number) => {
+    try {
+      await onChangeOffset(deltaMs);
+    } catch (err) {
+      flashNotice(
+        t("toast.saveSettingsFailed", {
+          error: formatIpcError(err, (command, seconds) =>
+            t("common.ipcTimeout", { command, seconds })
+          ),
+        }),
+        "danger",
+        4000
+      );
+    }
+  };
+
   // Ref always holds latest state & handlers so global hotkey callbacks never read stale closures
   const latestRef = useRef({
     selectableItems,
@@ -435,6 +487,10 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       switch (action) {
         case "calibrate_key":
           void cur.handleCalibrate();
+          break;
+        case "recover_overlay":
+          setClickThroughLocked(false);
+          setExpanded(true);
           break;
         case "toggle_overlay":
           if (cur.clickThroughLocked) {
@@ -616,20 +672,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 
             <button
               type="button"
-              onClick={() => {
-                void onEmergencyStop().catch((err) => {
-                  flashNotice(
-                    t("overlay.notice.playbackFailed", {
-                      error: formatIpcError(err, (command, seconds) =>
-                        t("common.ipcTimeout", { command, seconds })
-                      ),
-                    }),
-                    "danger",
-                    4000
-                  );
-                });
-                flashNotice(t("overlay.notice.stoppedManual"), "danger");
-              }}
+              onClick={() => void handleEmergencyStop()}
               className="p-1.5 rounded-md bg-red-500/20 hover:bg-red-500/35 text-red-300 cursor-pointer transition"
               title={t("overlay.miniStopTooltip", {
                 hotkey: settings.hotkeys.emergencyStop,
@@ -684,6 +727,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
               onClick={onCloseOverlay}
               className="p-1.5 rounded-md hover:bg-white/10 text-slate-300 hover:text-white cursor-pointer transition"
               title={t("overlay.closeTooltip")}
+              data-testid="overlay-close-btn"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -702,6 +746,8 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       {/* Live Sampler Progress / Non-intrusive Result Banner */}
       {(samplerProgress || bannerNotice) && (
         <div
+          data-testid="overlay-banner"
+          data-tone={samplerProgress ? "info" : bannerNotice?.tone}
           className={`mt-1 px-2.5 py-1 rounded-md border text-[11px] backdrop-blur-md shadow flex items-center justify-between gap-2 ${
             samplerProgress
               ? "bg-slate-900/90 border-blue-400/40 text-blue-200"
@@ -901,18 +947,23 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
               <span className="text-slate-400">{t("overlay.offsetLabel")}</span>
               <button
                 type="button"
-                onClick={() => void onChangeOffset(-5)}
+                data-testid="overlay-offset-minus-btn"
+                onClick={() => void handleChangeOffset(-5)}
                 className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 cursor-pointer"
               >
                 -5
               </button>
-              <span className="w-11 text-center">
+              <span
+                data-testid="overlay-offset-value"
+                className="w-11 text-center"
+              >
                 {settings.sync.userOffsetMs > 0 ? "+" : ""}
                 {settings.sync.userOffsetMs}ms
               </span>
               <button
                 type="button"
-                onClick={() => void onChangeOffset(5)}
+                data-testid="overlay-offset-plus-btn"
+                onClick={() => void handleChangeOffset(5)}
                 className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 cursor-pointer"
               >
                 +5
@@ -959,10 +1010,8 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => {
-                    void onEmergencyStop();
-                    flashNotice(t("overlay.notice.stoppedManual"), "danger");
-                  }}
+                  data-testid="overlay-expanded-stop-btn"
+                  onClick={() => void handleEmergencyStop()}
                   className="inline-flex items-center gap-1 rounded-md bg-red-500/20 hover:bg-red-500/30 border border-red-500/40 text-red-300 px-2 py-1 font-medium cursor-pointer"
                 >
                   <Square className="w-3 h-3" />

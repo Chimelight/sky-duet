@@ -21,6 +21,7 @@ vi.mock("../../lib/bridge", () => ({
     err instanceof Error ? err.message : String(err),
   onHotkey: vi.fn(async () => () => {}),
   onOverlayBanner: vi.fn(async () => () => {}),
+  onOverlayVisibility: vi.fn(async () => () => {}),
   onSamplerProgress: vi.fn(async () => () => {}),
   setOverlayClickThrough: (ignore: boolean) =>
     mockSetOverlayClickThrough(ignore),

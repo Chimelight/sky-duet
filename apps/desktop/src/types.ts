@@ -18,6 +18,7 @@ export type PlaybackState = "idle" | "calibrating" | "armed" | "playing" | "paus
 export type HotkeyAction =
   | "calibrate_key"
   | "toggle_overlay"
+  | "recover_overlay"
   | "play_or_arm"
   | "emergency_stop"
   | "prev_track"

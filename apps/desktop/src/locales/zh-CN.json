@@ -127,6 +127,7 @@
   "toast.diagCopied": "已复制脱敏诊断摘要到剪贴板",
   "toast.diagCopyFailed": "复制诊断摘要失败：{{error}}",
   "toast.overlayOpenFailed": "打开悬浮窗失败：{{error}}",
+  "toast.overlayCloseFailed": "关闭悬浮窗失败：{{error}}",
   "toast.saveSettingsFailed": "保存设置失败：{{error}}",
   "toast.updateProjectFailed": "更新工程编配失败：{{error}}",
   "toast.trackSplitFailed": "拆分轨道失败：{{error}}",
@@ -607,5 +608,6 @@
   "overlay.miniPlayTooltip": "开始 / 暂停 ({{hotkey}})",
   "overlay.miniStopTooltip": "急停 ({{hotkey}})",
   "overlay.unknownInstrument": "未知乐器",
-  "overlay.notice.playbackFailed": "演奏控制失败：{{error}}"
+  "overlay.notice.playbackFailed": "演奏控制失败：{{error}}",
+  "overlay.notice.emergencyStopFailed": "急停失败：{{error}}"
 }

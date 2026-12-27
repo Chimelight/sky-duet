@@ -1,0 +1,697 @@
+import "@testing-library/jest-dom/vitest";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { I18nProvider } from "../../lib/i18n";
+import type {
+  AppSettings,
+  HotkeyAction,
+  InstrumentProfile,
+  PlaybackSnapshot,
+  ProjectAnalysisResponse,
+} from "../../types";
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (err: unknown) => void;
+}
+
+function createDeferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const bridgeMocks = vi.hoisted(() => ({
+  hotkeyListeners: new Set<(action: HotkeyAction) => void>(),
+  visibilityListeners: new Set<(visible: boolean) => void>(),
+  listInstruments: vi.fn(),
+  getSettings: vi.fn(),
+  saveSettings: vi.fn(),
+  getActiveAnalysis: vi.fn(),
+  getActiveProjectPath: vi.fn(),
+  emergencyStop: vi.fn(),
+  setOverlayVisibility: vi.fn(),
+  setOverlayClickThrough: vi.fn(),
+  setOverlayWindowSize: vi.fn(),
+  startCurrentWindowDragging: vi.fn(),
+  recoverOverlayWindow: vi.fn(),
+}));
+
+vi.mock("../../lib/bridge", () => ({
+  isTauriRuntime: () => true,
+  formatIpcError: (
+    err: unknown,
+    formatTimeout?: (command: string, seconds: number) => string
+  ) => {
+    if (
+      typeof err === "object" &&
+      err !== null &&
+      "code" in err &&
+      (err as { code?: unknown }).code === "IPC_TIMEOUT" &&
+      "command" in err &&
+      "timeoutMs" in err
+    ) {
+      const e = err as { command: string; timeoutMs: number };
+      const seconds = Math.max(1, Math.round(e.timeoutMs / 1000));
+      return formatTimeout
+        ? formatTimeout(e.command, seconds)
+        : `IPC_TIMEOUT: ${e.command}`;
+    }
+    return err instanceof Error ? err.message : String(err);
+  },
+  listInstruments: (...args: unknown[]) => bridgeMocks.listInstruments(...args),
+  listSampledInstruments: vi.fn().mockResolvedValue([]),
+  getSettings: (...args: unknown[]) => bridgeMocks.getSettings(...args),
+  saveSettings: (...args: unknown[]) => bridgeMocks.saveSettings(...args),
+  listSavedProjects: vi.fn().mockResolvedValue([]),
+  getDrumProfiles: vi.fn().mockResolvedValue({}),
+  getCustomRealmSpots: vi.fn().mockResolvedValue([]),
+  getActiveAnalysis: (...args: unknown[]) =>
+    bridgeMocks.getActiveAnalysis(...args),
+  getActiveProjectPath: (...args: unknown[]) =>
+    bridgeMocks.getActiveProjectPath(...args),
+  getGithubTokenStatus: vi
+    .fn()
+    .mockResolvedValue({ configured: false, maskedPreview: null }),
+  getAppVersion: vi.fn().mockResolvedValue("0.1.9"),
+  listCustomInstrumentIcons: vi.fn().mockResolvedValue({}),
+  listAudioDevices: vi.fn().mockResolvedValue([]),
+  getPlaybackSnapshot: vi.fn().mockResolvedValue({
+    state: "idle",
+    trackName: "",
+    instrumentName: "",
+    currentMs: 0,
+    totalMs: 0,
+    speed: 1,
+    activeKeys: [],
+    statusMessage: "",
+  }),
+  getAiTranscriberStatus: vi.fn().mockResolvedValue(null),
+  refreshAiTranscriberStatus: vi.fn().mockResolvedValue(null),
+  importAudioBase64: vi.fn(),
+  installAiTranscriber: vi.fn(),
+  cancelAiTask: vi.fn().mockResolvedValue(undefined),
+  uninstallAiTranscriber: vi.fn(),
+  openAiRuntimeDir: vi.fn().mockResolvedValue(undefined),
+  importScoreBase64: vi.fn(),
+  loadDemoProject: vi.fn(),
+  loadSavedProject: vi.fn(),
+  analyzeProject: vi.fn(),
+  splitTrack: vi.fn(),
+  duplicateTrack: vi.fn(),
+  mergeTracks: vi.fn(),
+  toggleProjectFavorite: vi.fn(),
+  renameSavedProject: vi.fn(),
+  deleteSavedProject: vi.fn(),
+  reloadActiveProjectFromDisk: vi.fn(),
+  exportActiveProjectJson: vi.fn(),
+  saveDrumProfile: vi.fn(),
+  saveCustomRealmSpots: vi.fn(),
+  saveGithubToken: vi.fn(),
+  registerCustomInstrument: vi.fn(),
+  saveCustomInstrumentIcon: vi.fn(),
+  deleteCustomInstrumentIcon: vi.fn(),
+  updateInstrumentSustain: vi.fn(),
+  calibrateSceneKey: vi.fn(),
+  runAutoSampler: vi.fn(),
+  startPlayback: vi.fn().mockResolvedValue(undefined),
+  togglePause: vi.fn().mockResolvedValue(undefined),
+  emergencyStop: (...args: unknown[]) => bridgeMocks.emergencyStop(...args),
+  setOverlayVisibility: (...args: unknown[]) =>
+    bridgeMocks.setOverlayVisibility(...args),
+  setOverlayClickThrough: (...args: unknown[]) =>
+    bridgeMocks.setOverlayClickThrough(...args),
+  setOverlayWindowSize: (...args: unknown[]) =>
+    bridgeMocks.setOverlayWindowSize(...args),
+  startCurrentWindowDragging: (...args: unknown[]) =>
+    bridgeMocks.startCurrentWindowDragging(...args),
+  recoverOverlayWindow: (...args: unknown[]) =>
+    bridgeMocks.recoverOverlayWindow(...args),
+  checkForUpdates: vi.fn().mockResolvedValue({ hasUpdate: false }),
+  downloadAndInstallUpdate: vi.fn(),
+  cancelUpdateDownload: vi.fn(),
+  prepareDiagnosticIssueDraft: vi.fn(),
+  openExternalUrl: vi.fn(),
+  onProjectUpdated: vi.fn().mockResolvedValue(() => {}),
+  onSettingsUpdated: vi.fn().mockResolvedValue(() => {}),
+  onInstrumentsUpdated: vi.fn().mockResolvedValue(() => {}),
+  onInstrumentIconsUpdated: vi.fn().mockResolvedValue(() => {}),
+  onPlaybackSnapshot: vi.fn().mockResolvedValue(() => {}),
+  onOverlayBanner: vi.fn().mockResolvedValue(() => {}),
+  onSamplerProgress: vi.fn().mockResolvedValue(() => {}),
+  onUpdateProgress: vi.fn().mockResolvedValue(() => {}),
+  onAiProgress: vi.fn().mockResolvedValue(() => {}),
+  onOverlayVisibility: vi
+    .fn()
+    .mockImplementation(async (cb: (visible: boolean) => void) => {
+      bridgeMocks.visibilityListeners.add(cb);
+      return () => {
+        bridgeMocks.visibilityListeners.delete(cb);
+      };
+    }),
+  onHotkey: vi
+    .fn()
+    .mockImplementation(async (cb: (action: HotkeyAction) => void) => {
+      bridgeMocks.hotkeyListeners.add(cb);
+      return () => {
+        bridgeMocks.hotkeyListeners.delete(cb);
+      };
+    }),
+}));
+
+import { App } from "../../App";
+import { OverlayView } from "../OverlayView";
+
+const SAMPLE_PIANO: InstrumentProfile = {
+  id: "piano_standard",
+  nameZh: "常规钢琴",
+  nameEn: "Piano Keyboard",
+  archetype: "melody_15key_nonsustain",
+  keyCount: 15,
+  baseOctave: 4,
+  minMidiC: 60,
+  maxMidiC: 84,
+  supportsSustain: false,
+  recommendedRoles: ["melody", "harmony"],
+  synthTimbre: "piano",
+  verifiedOnSteam: true,
+  iconAsset: "piano_standard.webp",
+};
+
+const SAMPLE_SETTINGS: AppSettings = {
+  theme: "dark",
+  locale: "zh-CN",
+  overlayOpacity: 0.86,
+  keybindPresetName: "standard_right_hand",
+  keys15: [
+    "Y",
+    "U",
+    "I",
+    "O",
+    "P",
+    "H",
+    "J",
+    "K",
+    "L",
+    ";",
+    "N",
+    "M",
+    ",",
+    ".",
+    "/",
+  ],
+  keys8: ["Y", "U", "I", "O", "P", "H", "J", "K"],
+  humanize: {
+    enabled: true,
+    onsetJitterMs: 8,
+    durationJitterMs: 5,
+    chordSpreadMs: 3,
+  },
+  sync: {
+    userOffsetMs: -35,
+    sustainReleaseGapMs: 35,
+    keyAdaptMode: "local_harmonious",
+    detectedSceneKey: 0,
+    detectedSceneOctave: 4,
+  },
+  hotkeys: {
+    calibrateKey: "F7",
+    toggleOverlay: "F8",
+    playOrArm: "F9",
+    emergencyStop: "F10",
+    prevTrack: "Alt+[",
+    nextTrack: "Alt+]",
+    toggleGuide: "Alt+V",
+  },
+  targetProcessName: "Sky.exe",
+  enforceFocusGuard: true,
+  autoCheckUpdates: false,
+};
+
+const SAMPLE_ANALYSIS: ProjectAnalysisResponse = {
+  project: {
+    schemaVersion: "1.1.0",
+    meta: {
+      title: "云野状态同步测试曲",
+      sourceType: "midi",
+      bpm: 120,
+      durationMs: 30_000,
+    },
+    playMode: "duet",
+    tuning: {
+      targetKey: 5,
+      accidentalPolicy: "nearest_diatonic",
+    },
+    duetClip: {
+      maxLimitMs: 60_000,
+      leadBufferMs: 1_000,
+      tailBufferMs: 1_000,
+      startMs: 0,
+      endMs: 30_000,
+    },
+    tracks: [
+      {
+        id: "track_1",
+        name: "主旋律",
+        sourceKind: "pitched",
+        role: "melody",
+        recordOrder: 1,
+        isAnchorTrack: true,
+        muted: false,
+        mapping: {
+          mode: "melody_15key",
+          targetInstrumentId: "piano_standard",
+          octaveShift: 0,
+        },
+        sourceNotes: [
+          { timeMs: 0, durationMs: 500, midi: 60, velocity: 100 },
+        ],
+      },
+    ],
+  },
+  bestKey: 5,
+  bestKeyName: "F",
+  bestHitRate: 0.98,
+  highlights: [],
+  trimmedLeadingSilenceMs: 0,
+  anchorTrackId: "track_1",
+  anchorTimeMs: 0,
+  mappedTracks: [],
+};
+
+const IDLE_SNAPSHOT: PlaybackSnapshot = {
+  state: "idle",
+  trackName: "",
+  instrumentName: "",
+  currentMs: 0,
+  totalMs: 30_000,
+  speed: 1.0,
+  activeKeys: [],
+  statusMessage: "",
+};
+
+function trackUnhandledRejections() {
+  const unhandled: unknown[] = [];
+  const onNodeUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  const onWindowUnhandled = (ev: PromiseRejectionEvent) => {
+    unhandled.push(ev.reason);
+  };
+  const nodeProc = (
+    globalThis as {
+      process?: {
+        on?: (event: string, listener: (reason: unknown) => void) => void;
+        off?: (event: string, listener: (reason: unknown) => void) => void;
+      };
+    }
+  ).process;
+
+  nodeProc?.on?.("unhandledRejection", onNodeUnhandled);
+  window.addEventListener("unhandledrejection", onWindowUnhandled);
+
+  return {
+    unhandled,
+    dispose() {
+      nodeProc?.off?.("unhandledRejection", onNodeUnhandled);
+      window.removeEventListener("unhandledrejection", onWindowUnhandled);
+    },
+  };
+}
+
+function emitOverlayVisibility(visible: boolean) {
+  for (const cb of bridgeMocks.visibilityListeners) {
+    cb(visible);
+  }
+}
+
+function emitHotkey(action: HotkeyAction) {
+  for (const cb of bridgeMocks.hotkeyListeners) {
+    cb(action);
+  }
+}
+
+function renderStandaloneOverlayView(overrides?: {
+  enableGlobalHotkeys?: boolean;
+  onEmergencyStop?: () => Promise<void>;
+}) {
+  const onEmergencyStop =
+    overrides?.onEmergencyStop ?? vi.fn().mockResolvedValue(undefined);
+  const view = render(
+    <I18nProvider localeMode="zh-CN">
+      <OverlayView
+        analysis={SAMPLE_ANALYSIS}
+        activeProjectId="proj_sync"
+        instruments={[SAMPLE_PIANO]}
+        settings={SAMPLE_SETTINGS}
+        snapshot={IDLE_SNAPSHOT}
+        isStandaloneWindow={true}
+        enableGlobalHotkeys={overrides?.enableGlobalHotkeys ?? true}
+        onCloseOverlay={vi.fn()}
+        onCalibrateKey={vi.fn().mockResolvedValue({
+          f0Hz: 261.63,
+          confidence: 0.99,
+          keyIndex: 0,
+          keyName: "C",
+          octave: 4,
+        })}
+        onStartTrack={vi.fn().mockResolvedValue(undefined)}
+        onTogglePause={vi.fn().mockResolvedValue(undefined)}
+        onEmergencyStop={onEmergencyStop}
+        onChangeOffset={vi.fn().mockResolvedValue(undefined)}
+      />
+    </I18nProvider>
+  );
+  return { ...view, onEmergencyStop };
+}
+
+describe("Overlay cross-window state sync & error handling (GitHub Issue #49)", () => {
+  beforeEach(() => {
+    window.history.pushState({}, "", "/");
+    bridgeMocks.hotkeyListeners.clear();
+    bridgeMocks.visibilityListeners.clear();
+    bridgeMocks.listInstruments.mockReset().mockResolvedValue([SAMPLE_PIANO]);
+    bridgeMocks.getSettings.mockReset().mockResolvedValue(SAMPLE_SETTINGS);
+    bridgeMocks.saveSettings
+      .mockReset()
+      .mockImplementation(async (next: AppSettings) => next);
+    bridgeMocks.getActiveAnalysis
+      .mockReset()
+      .mockResolvedValue(SAMPLE_ANALYSIS);
+    bridgeMocks.getActiveProjectPath
+      .mockReset()
+      .mockResolvedValue("/mock/proj_sync.skyduet");
+    bridgeMocks.emergencyStop.mockReset().mockResolvedValue(undefined);
+    bridgeMocks.setOverlayVisibility.mockReset().mockResolvedValue(undefined);
+    bridgeMocks.setOverlayClickThrough.mockReset().mockResolvedValue(undefined);
+    bridgeMocks.setOverlayWindowSize.mockReset().mockResolvedValue(undefined);
+    bridgeMocks.startCurrentWindowDragging
+      .mockReset()
+      .mockResolvedValue(undefined);
+    bridgeMocks.recoverOverlayWindow.mockReset().mockResolvedValue(undefined);
+
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: true,
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    window.history.pushState({}, "", "/");
+    vi.restoreAllMocks();
+  });
+
+  it("resets clickThroughLocked on overlay-visibility(false) so reopening restores dragging immediately (#40)", async () => {
+    renderStandaloneOverlayView();
+
+    await waitFor(() => {
+      expect(bridgeMocks.visibilityListeners.size).toBeGreaterThan(0);
+    });
+
+    const dragRegion = screen.getByTestId("overlay-drag-region");
+    expect(dragRegion).toHaveAttribute("data-tauri-drag-region");
+
+    // Lock click-through: dragging is disabled
+    fireEvent.click(screen.getByTestId("overlay-lock-btn"));
+    expect(screen.getByTestId("overlay-lock-hint")).toBeInTheDocument();
+    expect(dragRegion).not.toHaveAttribute("data-tauri-drag-region");
+    expect(bridgeMocks.setOverlayClickThrough).toHaveBeenLastCalledWith(true);
+
+    fireEvent.mouseDown(dragRegion, { button: 0, detail: 1 });
+    expect(bridgeMocks.startCurrentWindowDragging).not.toHaveBeenCalled();
+
+    // Backend hides/closes overlay and emits overlay-visibility(false)
+    act(() => {
+      emitOverlayVisibility(false);
+    });
+
+    expect(screen.queryByTestId("overlay-lock-hint")).not.toBeInTheDocument();
+    expect(dragRegion).toHaveAttribute("data-tauri-drag-region");
+    expect(dragRegion).toHaveClass("cursor-grab");
+    expect(bridgeMocks.setOverlayClickThrough).toHaveBeenLastCalledWith(false);
+
+    // Reopen overlay: drag works immediately without needing to unlock again
+    act(() => {
+      emitOverlayVisibility(true);
+    });
+
+    fireEvent.mouseDown(dragRegion, { button: 0, detail: 1 });
+    expect(bridgeMocks.startCurrentWindowDragging).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps expanded console open and unlocks click-through on recover_overlay without collapsing", async () => {
+    renderStandaloneOverlayView({ enableGlobalHotkeys: true });
+
+    await waitFor(() => {
+      expect(bridgeMocks.hotkeyListeners.size).toBeGreaterThan(0);
+    });
+
+    // Already expanded & unlocked: recover_overlay must NOT collapse it
+    expect(screen.getByTestId("overlay-expanded-console")).toBeInTheDocument();
+    act(() => {
+      emitHotkey("recover_overlay");
+    });
+    expect(screen.getByTestId("overlay-expanded-console")).toBeInTheDocument();
+
+    // Expanded & locked: recover_overlay unlocks and keeps expanded
+    fireEvent.click(screen.getByTestId("overlay-lock-btn"));
+    expect(screen.getByTestId("overlay-lock-hint")).toBeInTheDocument();
+    act(() => {
+      emitHotkey("recover_overlay");
+    });
+    expect(screen.getByTestId("overlay-expanded-console")).toBeInTheDocument();
+    expect(screen.queryByTestId("overlay-lock-hint")).not.toBeInTheDocument();
+
+    // Collapsed & locked: recover_overlay expands and unlocks
+    fireEvent.click(screen.getByTestId("overlay-expand-btn"));
+    expect(
+      screen.queryByTestId("overlay-expanded-console")
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("overlay-lock-btn"));
+    expect(screen.getByTestId("overlay-lock-hint")).toBeInTheDocument();
+
+    act(() => {
+      emitHotkey("recover_overlay");
+    });
+    expect(screen.getByTestId("overlay-expanded-console")).toBeInTheDocument();
+    expect(screen.queryByTestId("overlay-lock-hint")).not.toBeInTheDocument();
+
+    // Normal toggle_overlay while unlocked still folds and unfolds
+    act(() => {
+      emitHotkey("toggle_overlay");
+    });
+    expect(
+      screen.queryByTestId("overlay-expanded-console")
+    ).not.toBeInTheDocument();
+    act(() => {
+      emitHotkey("toggle_overlay");
+    });
+    expect(screen.getByTestId("overlay-expanded-console")).toBeInTheDocument();
+  });
+
+  it("keeps main window standaloneOverlayOpen synced to overlay-visibility and never inverts it on toggle_overlay", async () => {
+    render(<App />);
+
+    const navOverlayBtn = await screen.findByTestId("nav-overlay-btn");
+    await waitFor(() => {
+      expect(bridgeMocks.hotkeyListeners.size).toBeGreaterThan(0);
+      expect(bridgeMocks.visibilityListeners.size).toBeGreaterThan(0);
+    });
+
+    // Initially closed
+    expect(navOverlayBtn).not.toHaveClass("font-medium");
+
+    // Backend reports overlay opened
+    act(() => {
+      emitOverlayVisibility(true);
+    });
+    expect(navOverlayBtn).toHaveClass("font-medium");
+
+    // Pressing F8 (toggle_overlay) collapses/expands inside overlay; main window must NOT invert standaloneOverlayOpen
+    act(() => {
+      emitHotkey("toggle_overlay");
+    });
+    expect(navOverlayBtn).toHaveClass("font-medium");
+
+    // Backend reports overlay hidden
+    act(() => {
+      emitOverlayVisibility(false);
+    });
+    expect(navOverlayBtn).not.toHaveClass("font-medium");
+
+    // toggle_overlay while closed must NOT blindly invert standaloneOverlayOpen to true
+    act(() => {
+      emitHotkey("toggle_overlay");
+    });
+    expect(navOverlayBtn).not.toHaveClass("font-medium");
+
+    // recover_overlay ensures standaloneOverlayOpen = true
+    act(() => {
+      emitHotkey("recover_overlay");
+    });
+    expect(navOverlayBtn).toHaveClass("font-medium");
+  });
+
+  it("does not optimistically show success banner or leak unhandled rejections when emergency stop rejects (expanded & mini bar)", async () => {
+    const tracker = trackUnhandledRejections();
+
+    try {
+      const expandedDeferred = createDeferred<void>();
+      const miniDeferred = createDeferred<void>();
+      const successDeferred = createDeferred<void>();
+
+      const onEmergencyStop = vi
+        .fn<() => Promise<void>>()
+        .mockReturnValueOnce(expandedDeferred.promise)
+        .mockReturnValueOnce(miniDeferred.promise)
+        .mockReturnValueOnce(successDeferred.promise);
+
+      renderStandaloneOverlayView({ onEmergencyStop });
+
+      // 1) Expanded console stop button: rejects
+      fireEvent.click(screen.getByTestId("overlay-expanded-stop-btn"));
+      // Must NOT optimistically show "已急停" before IPC resolves
+      expect(screen.queryByTestId("overlay-banner")).not.toBeInTheDocument();
+
+      await act(async () => {
+        expandedDeferred.reject(new Error("stop IPC failed"));
+        await Promise.resolve();
+      });
+
+      const expandedErrBanner = await screen.findByTestId("overlay-banner");
+      expect(expandedErrBanner).toHaveAttribute("data-tone", "danger");
+      expect(expandedErrBanner).toHaveTextContent("急停失败");
+      expect(expandedErrBanner).toHaveTextContent("stop IPC failed");
+      expect(expandedErrBanner).not.toHaveTextContent("已急停");
+
+      // 2) Mini bar stop button: rejects with timeout error
+      fireEvent.click(screen.getByTestId("overlay-expand-btn"));
+      expect(
+        screen.queryByTestId("overlay-expanded-console")
+      ).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId("overlay-mini-stop-btn"));
+      // Banner should NOT switch to "已急停" while pending
+      expect(screen.getByTestId("overlay-banner")).not.toHaveTextContent(
+        "已急停"
+      );
+
+      await act(async () => {
+        miniDeferred.reject({
+          code: "IPC_TIMEOUT",
+          command: "emergency_stop_cmd",
+          timeoutMs: 12000,
+        });
+        await Promise.resolve();
+      });
+
+      const miniErrBanner = await screen.findByTestId("overlay-banner");
+      expect(miniErrBanner).toHaveAttribute("data-tone", "danger");
+      expect(miniErrBanner).toHaveTextContent("急停失败");
+      expect(miniErrBanner).toHaveTextContent("emergency_stop_cmd");
+      expect(miniErrBanner).not.toHaveTextContent("已急停");
+
+      // 3) Succeeding emergency stop only shows success banner AFTER IPC resolves
+      fireEvent.click(screen.getByTestId("overlay-mini-stop-btn"));
+      expect(screen.getByTestId("overlay-banner")).not.toHaveTextContent(
+        "已急停"
+      );
+
+      await act(async () => {
+        successDeferred.resolve(undefined);
+        await Promise.resolve();
+      });
+
+      const successBanner = await screen.findByTestId("overlay-banner");
+      expect(successBanner).toHaveAttribute("data-tone", "success");
+      expect(successBanner).toHaveTextContent("已急停并释放全部按键 (F10)");
+
+      // Flush microtasks/macrotask tick to confirm zero unhandled rejections
+      await new Promise((r) => setTimeout(r, 10));
+      expect(tracker.unhandled).toEqual([]);
+    } finally {
+      tracker.dispose();
+    }
+  });
+
+  it("shows visible non-blocking error toast and rolls back offset in standalone overlay window when saveSettings or close fails", async () => {
+    const tracker = trackUnhandledRejections();
+
+    try {
+      window.history.pushState({}, "", "/?window=overlay");
+      bridgeMocks.saveSettings.mockRejectedValueOnce(new Error("disk readonly"));
+      bridgeMocks.setOverlayVisibility.mockRejectedValueOnce(
+        new Error("window handle busy")
+      );
+
+      render(<App />);
+
+      const offsetVal = await screen.findByTestId("overlay-offset-value");
+      expect(offsetVal).toHaveTextContent("-35ms");
+
+      // Clicking +5 fails saveSettings -> toast visible in standalone overlay + value rolled back to -35ms
+      fireEvent.click(screen.getByTestId("overlay-offset-plus-btn"));
+
+      const saveToast = await screen.findByTestId("app-toast");
+      expect(saveToast).toHaveClass("pointer-events-none");
+      expect(saveToast).toHaveTextContent("保存设置失败");
+      expect(saveToast).toHaveTextContent("disk readonly");
+      expect(screen.getByTestId("overlay-offset-value")).toHaveTextContent(
+        "-35ms"
+      );
+
+      // Clicking close button fails setOverlayVisibility(false) -> toast visible, no unhandled rejection
+      fireEvent.click(screen.getByTestId("overlay-close-btn"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("app-toast")).toHaveTextContent(
+          "关闭悬浮窗失败"
+        );
+        expect(screen.getByTestId("app-toast")).toHaveTextContent(
+          "window handle busy"
+        );
+      });
+
+      await new Promise((r) => setTimeout(r, 10));
+      expect(tracker.unhandled).toEqual([]);
+    } finally {
+      tracker.dispose();
+    }
+  });
+
+  it("shows visible error toast in standalone overlay window when bootstrap initialization fails", async () => {
+    window.history.pushState({}, "", "/?window=overlay");
+    bridgeMocks.getSettings.mockRejectedValueOnce(
+      new Error("settings corrupt")
+    );
+
+    render(<App />);
+
+    const initToast = await screen.findByTestId("app-toast");
+    expect(initToast).toHaveClass("pointer-events-none");
+    expect(initToast).toHaveTextContent(/(初始化失败|Initialization failed)/);
+    expect(initToast).toHaveTextContent("settings corrupt");
+  });
+});

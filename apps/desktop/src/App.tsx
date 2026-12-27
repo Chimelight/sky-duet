@@ -308,6 +308,8 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   const toastTimerRef = useRef<number | null>(null);
   const snapshotInFlightRef = useRef(false);
   const aiStatusReqSeqRef = useRef(0);
+  const settingsRef = useRef<AppSettings>(settings);
+  settingsRef.current = settings;
 
   useEffect(() => {
     onLocaleChange(settings.locale ?? "system");
@@ -657,8 +659,8 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           if (action === "emergency_stop") {
             showToast(tRef.current("toast.emergencyStop"));
             void refreshSnapshot();
-          } else if (action === "toggle_overlay") {
-            setStandaloneOverlayOpen((v) => !v);
+          } else if (action === "recover_overlay") {
+            setStandaloneOverlayOpen(true);
           }
         });
         if (cancelled) {
@@ -1404,13 +1406,20 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   };
 
   const handleSaveSettings = async (next: AppSettings) => {
+    if (!isTauriRuntime()) {
+      setSettings(next);
+      return;
+    }
+    const previous = settingsRef.current;
     setSettings(next);
-    if (isTauriRuntime()) {
-      try {
-        await saveSettings(next);
-      } catch (e) {
-        showToast(t("toast.saveSettingsFailed", { error: formatError(e) }));
+    try {
+      const saved = await saveSettings(next);
+      if (saved) {
+        setSettings(normalizeSettings(saved));
       }
+    } catch (e) {
+      setSettings((cur) => (cur === next ? previous : cur));
+      showToast(t("toast.saveSettingsFailed", { error: formatError(e) }));
     }
   };
 
@@ -1418,9 +1427,11 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     const res = await calibrateSceneKey();
     const refreshed = await getSettings();
     setSettings(normalizeSettings(refreshed));
-    showToast(
-      t("toast.sceneKeyCalibrated", { key: res.keyName, octave: res.octave })
-    );
+    if (!isOverlayWindow) {
+      showToast(
+        t("toast.sceneKeyCalibrated", { key: res.keyName, octave: res.octave })
+      );
+    }
     return res;
   };
 
@@ -1496,7 +1507,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       setStandaloneOverlayOpen(true);
       showToast(t("toast.overlayRecovered"));
     } catch (e) {
-      showToast(t("toast.overlayRecoverFailed", { error: String(e) }));
+      showToast(t("toast.overlayRecoverFailed", { error: formatError(e) }));
     }
   };
 
@@ -1567,37 +1578,60 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
 
   if (isOverlayWindow) {
     return (
-      <OverlayView
-        analysis={activeAnalysis}
-        activeProjectId={activeProjectId}
-        instruments={instruments}
-        customInstrumentIcons={customInstrumentIcons}
-        settings={settings}
-        snapshot={snapshot}
-        isStandaloneWindow={true}
-        enableGlobalHotkeys={true}
-        onCloseOverlay={() => void setOverlayVisibility(false)}
-        onCalibrateKey={handleCalibrateKey}
-        onStartTrack={handleStartTrack}
-        onTogglePause={async () => {
-          await togglePause();
-        }}
-        onEmergencyStop={emergencyStop}
-        onRefreshSnapshot={refreshSnapshot}
-        onChangeOffset={async (delta) => {
-          const next = {
-            ...settings,
-            sync: {
-              ...settings.sync,
-              userOffsetMs: Math.max(
-                -200,
-                Math.min(200, settings.sync.userOffsetMs + delta)
-              ),
-            },
-          };
-          await handleSaveSettings(next);
-        }}
-      />
+      <div className="relative w-full">
+        <OverlayView
+          analysis={activeAnalysis}
+          activeProjectId={activeProjectId}
+          instruments={instruments}
+          customInstrumentIcons={customInstrumentIcons}
+          settings={settings}
+          snapshot={snapshot}
+          isStandaloneWindow={true}
+          enableGlobalHotkeys={true}
+          onCloseOverlay={() => {
+            void (async () => {
+              try {
+                await setOverlayVisibility(false);
+              } catch (e) {
+                showToast(
+                  t("toast.overlayCloseFailed", { error: formatError(e) })
+                );
+              }
+            })();
+          }}
+          onCalibrateKey={handleCalibrateKey}
+          onStartTrack={handleStartTrack}
+          onTogglePause={async () => {
+            await togglePause();
+          }}
+          onEmergencyStop={emergencyStop}
+          onRefreshSnapshot={refreshSnapshot}
+          onChangeOffset={async (delta) => {
+            const base = settingsRef.current;
+            const next = {
+              ...base,
+              sync: {
+                ...base.sync,
+                userOffsetMs: Math.max(
+                  -200,
+                  Math.min(200, base.sync.userOffsetMs + delta)
+                ),
+              },
+            };
+            await handleSaveSettings(next);
+          }}
+        />
+        {toast && (
+          <div
+            data-testid="app-toast"
+            role="status"
+            aria-live="polite"
+            className="pointer-events-none fixed bottom-1.5 left-2 right-2 z-50 rounded-md border border-white/20 bg-slate-950/92 px-2.5 py-1.5 text-[11px] text-slate-100 shadow-lg backdrop-blur-md"
+          >
+            {toast}
+          </div>
+        )}
+      </div>
     );
   }
 
@@ -1919,7 +1953,11 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
                 setShowPreviewOverlay(false);
                 setStandaloneOverlayOpen(false);
                 if (isTauriRuntime()) {
-                  void setOverlayVisibility(false).catch(() => {});
+                  void setOverlayVisibility(false).catch((e) => {
+                    showToast(
+                      t("toast.overlayCloseFailed", { error: formatError(e) })
+                    );
+                  });
                 }
               }}
               onCalibrateKey={handleCalibrateKey}
