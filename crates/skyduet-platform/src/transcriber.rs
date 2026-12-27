@@ -1,9 +1,9 @@
 use crate::driver::PlatformError;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -648,7 +648,187 @@ pub fn find_uv_binary(data_dir: &Path) -> Option<PathBuf> {
     find_uv_binary_with_shared(data_dir, None)
 }
 
-fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(mut reader: R) -> mpsc::Receiver<Vec<u8>> {
+/// Terminates a spawned child process and, on Windows, its entire descendant process tree
+/// (`taskkill /F /T /PID <pid>`) so grandchildren like `demucs`, `ffmpeg`, or `uv` cannot
+/// linger or keep inherited stdio pipes open after timeout/cancellation.
+fn terminate_child_process_tree(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        let pid = child.id().to_string();
+        let mut kill_cmd = Command::new("taskkill");
+        kill_cmd
+            .args(["/F", "/T", "/PID", &pid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_background_command(&mut kill_cmd);
+        let _ = kill_cmd.status();
+    }
+    let _ = child.kill();
+}
+
+/// Polls `child.try_wait()` up to `timeout` so reaping a killed/exiting process never
+/// blocks indefinitely if OS process teardown stalls.
+fn wait_child_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+) -> std::io::Result<Option<ExitStatus>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
+}
+
+/// Spawns a background reader thread that reads raw bytes from `reader`, splits lines on `\n` or
+/// `\r`, and decodes each line with `String::from_utf8_lossy`.
+///
+/// Unlike `BufReader::lines()`, invalid UTF-8 bytes (such as GBK/CP936 console errors on Chinese
+/// Windows) never terminate the read loop or prematurely close the pipe (which would otherwise
+/// drop subsequent output or trigger `BrokenPipeError` in the child process).
+fn spawn_lossy_line_reader<R: Read + Send + 'static>(mut reader: R) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let mut pending: Vec<u8> = Vec::new();
+        let mut prev_was_cr = false;
+
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    if !pending.is_empty() {
+                        let line = String::from_utf8_lossy(&pending).into_owned();
+                        let _ = tx.send(line);
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    for &b in &buf[..n] {
+                        if b == b'\r' {
+                            let line = String::from_utf8_lossy(&pending).into_owned();
+                            pending.clear();
+                            prev_was_cr = true;
+                            if tx.send(line).is_err() {
+                                return;
+                            }
+                        } else if b == b'\n' {
+                            if prev_was_cr && pending.is_empty() {
+                                prev_was_cr = false;
+                                continue;
+                            }
+                            prev_was_cr = false;
+                            let line = String::from_utf8_lossy(&pending).into_owned();
+                            pending.clear();
+                            if tx.send(line).is_err() {
+                                return;
+                            }
+                        } else {
+                            prev_was_cr = false;
+                            pending.push(b);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    if !pending.is_empty() {
+                        let line = String::from_utf8_lossy(&pending).into_owned();
+                        let _ = tx.send(line);
+                    }
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
+fn push_tail_line(tail: &mut Vec<String>, line: String, max_lines: usize) {
+    if !line.trim().is_empty() {
+        tail.push(line);
+        if tail.len() > max_lines {
+            tail.remove(0);
+        }
+    }
+}
+
+fn drain_tail_lines_nonblocking(
+    rx: &mut Option<mpsc::Receiver<String>>,
+    tail: &mut Vec<String>,
+    max_lines: usize,
+) {
+    let mut disconnected = false;
+    if let Some(receiver) = rx.as_ref() {
+        loop {
+            match receiver.try_recv() {
+                Ok(line) => push_tail_line(tail, line, max_lines),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+    }
+    if disconnected {
+        *rx = None;
+    }
+}
+
+fn drain_lines_until<F>(rx: &mut Option<mpsc::Receiver<String>>, deadline: Instant, mut on_line: F)
+where
+    F: FnMut(String),
+{
+    loop {
+        let mut disconnected = false;
+        if let Some(receiver) = rx.as_ref() {
+            loop {
+                match receiver.try_recv() {
+                    Ok(line) => on_line(line),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            *rx = None;
+            break;
+        }
+        let Some(receiver) = rx.as_ref() else {
+            break;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match receiver.recv_timeout(remaining) {
+            Ok(line) => on_line(line),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                *rx = None;
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+        }
+    }
+}
+
+fn drain_tail_lines_until(
+    rx: &mut Option<mpsc::Receiver<String>>,
+    tail: &mut Vec<String>,
+    max_lines: usize,
+    deadline: Instant,
+) {
+    drain_lines_until(rx, deadline, |line| push_tail_line(tail, line, max_lines));
+}
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(mut reader: R) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -724,19 +904,8 @@ fn run_command_with_timeout(
             Some(st) => break st,
             None => {
                 if start.elapsed() >= timeout {
-                    #[cfg(windows)]
-                    {
-                        let pid = child.id().to_string();
-                        let mut kill_cmd = Command::new("taskkill");
-                        kill_cmd
-                            .args(["/F", "/T", "/PID", &pid])
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null());
-                        configure_background_command(&mut kill_cmd);
-                        let _ = kill_cmd.status();
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_child_process_tree(&mut child);
+                    let _ = wait_child_with_timeout(&mut child, Duration::from_millis(500));
                     let drain_deadline = Instant::now() + Duration::from_millis(200);
                     let (_out, out_timed_out) = collect_pipe_until(stdout_rx, drain_deadline);
                     let (_err, err_timed_out) = collect_pipe_until(stderr_rx, drain_deadline);
@@ -1098,12 +1267,13 @@ fn check_cancelled(cancel_flag: &AtomicBool, action: &str) -> Result<(), Platfor
     Ok(())
 }
 
-/// Runs a subprocess while polling `cancel_flag` every 120ms so cancellation kills it promptly.
-fn run_cancellable_command(
+/// Runs a subprocess while polling `cancel_flag` every 120ms so cancellation kills the entire
+/// process tree promptly and pipe readers are drained with bounded deadlines (never `.join()`).
+fn run_cancellable_command_capture(
     cmd: &mut Command,
     cancel_flag: &AtomicBool,
     step_label: &str,
-) -> Result<(), PlatformError> {
+) -> Result<(ExitStatus, Vec<String>, Vec<String>), PlatformError> {
     check_cancelled(cancel_flag, step_label)?;
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -1113,40 +1283,21 @@ fn run_cancellable_command(
         .spawn()
         .map_err(|e| PlatformError::Transcriber(format!("启动「{}」失败: {}", step_label, e)))?;
 
-    let stdout_handle = child.stdout.take().map(|out| {
-        thread::spawn(move || {
-            let mut tail = Vec::new();
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                if !line.trim().is_empty() {
-                    tail.push(line);
-                    if tail.len() > 8 {
-                        tail.remove(0);
-                    }
-                }
-            }
-            tail
-        })
-    });
-
-    let stderr_handle = child.stderr.take().map(|err| {
-        thread::spawn(move || {
-            let mut tail = Vec::new();
-            for line in BufReader::new(err).lines().map_while(Result::ok) {
-                if !line.trim().is_empty() {
-                    tail.push(line);
-                    if tail.len() > 8 {
-                        tail.remove(0);
-                    }
-                }
-            }
-            tail
-        })
-    });
+    let mut stdout_rx = child.stdout.take().map(spawn_lossy_line_reader);
+    let mut stderr_rx = child.stderr.take().map(spawn_lossy_line_reader);
+    let mut out_tail = Vec::new();
+    let mut err_tail = Vec::new();
 
     let status = loop {
+        drain_tail_lines_nonblocking(&mut stdout_rx, &mut out_tail, 8);
+        drain_tail_lines_nonblocking(&mut stderr_rx, &mut err_tail, 8);
+
         if cancel_flag.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child_process_tree(&mut child);
+            let _ = wait_child_with_timeout(&mut child, Duration::from_millis(500));
+            let drain_deadline = Instant::now() + Duration::from_millis(250);
+            drain_tail_lines_until(&mut stdout_rx, &mut out_tail, 8, drain_deadline);
+            drain_tail_lines_until(&mut stderr_rx, &mut err_tail, 8, drain_deadline);
             return Err(PlatformError::Transcriber(format!("已取消{}", step_label)));
         }
         match child.try_wait()? {
@@ -1155,12 +1306,21 @@ fn run_cancellable_command(
         }
     };
 
-    let out_tail = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let err_tail = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let drain_deadline = Instant::now() + Duration::from_millis(500);
+    drain_tail_lines_until(&mut stdout_rx, &mut out_tail, 8, drain_deadline);
+    drain_tail_lines_until(&mut stderr_rx, &mut err_tail, 8, drain_deadline);
+
+    Ok((status, out_tail, err_tail))
+}
+
+/// Runs a subprocess while polling `cancel_flag` every 120ms so cancellation kills it promptly.
+fn run_cancellable_command(
+    cmd: &mut Command,
+    cancel_flag: &AtomicBool,
+    step_label: &str,
+) -> Result<(), PlatformError> {
+    let (status, out_tail, err_tail) =
+        run_cancellable_command_capture(cmd, cancel_flag, step_label)?;
 
     if !status.success() {
         let detail = if !err_tail.is_empty() {
@@ -1178,7 +1338,10 @@ fn run_cancellable_command(
     Ok(())
 }
 
-fn build_uv_install_command(bin_dir: &Path) -> Command {
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_UV_INSTALL_PS_SCRIPT: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; irm https://astral.sh/uv/install.ps1 | iex";
+
+fn build_uv_install_command(bin_dir: &Path, runtime_root: &Path) -> Command {
     #[cfg(target_os = "windows")]
     let mut cmd = {
         let mut c = Command::new("powershell");
@@ -1187,7 +1350,7 @@ fn build_uv_install_command(bin_dir: &Path) -> Command {
             "-ExecutionPolicy",
             "Bypass",
             "-Command",
-            "irm https://astral.sh/uv/install.ps1 | iex",
+            WINDOWS_UV_INSTALL_PS_SCRIPT,
         ]);
         c
     };
@@ -1200,6 +1363,7 @@ fn build_uv_install_command(bin_dir: &Path) -> Command {
 
     cmd.env("UV_INSTALL_DIR", bin_dir);
     cmd.env("UV_NO_MODIFY_PATH", "1");
+    apply_runtime_env(&mut cmd, runtime_root);
     cmd
 }
 
@@ -1250,7 +1414,7 @@ where
         );
         let bin_dir = script_dir.join("bin");
         fs::create_dir_all(&bin_dir)?;
-        let mut uv_cmd = build_uv_install_command(&bin_dir);
+        let mut uv_cmd = build_uv_install_command(&bin_dir, &script_dir);
         run_cancellable_command(&mut uv_cmd, cancel_flag, "下载安装 uv")?;
         find_uv_binary_in(&script_dir).ok_or_else(|| {
             PlatformError::Transcriber(
@@ -1492,66 +1656,74 @@ where
         .stdout
         .take()
         .ok_or_else(|| PlatformError::Transcriber("无法捕获 AI 扒谱进程标准输出".to_string()))?;
-    let stderr = child.stderr.take();
-
-    let (tx, rx) = mpsc::channel::<String>();
-    let stdout_thread = thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
-
-    let stderr_thread = stderr.map(|err| {
-        thread::spawn(move || {
-            let mut tail = Vec::new();
-            for line in BufReader::new(err).lines().map_while(Result::ok) {
-                if !line.trim().is_empty() {
-                    tail.push(line);
-                    if tail.len() > 10 {
-                        tail.remove(0);
-                    }
-                }
-            }
-            tail
-        })
-    });
-
+    let mut stdout_rx = Some(spawn_lossy_line_reader(stdout));
+    let mut stderr_rx = child.stderr.take().map(spawn_lossy_line_reader);
+    let mut stderr_tail: Vec<String> = Vec::new();
     let mut last_error_msg: Option<String> = None;
 
-    loop {
-        if cancel_flag.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = stdout_thread.join();
-            if let Some(h) = stderr_thread {
-                let _ = h.join();
+    let mut handle_stdout_line = |line: &str| {
+        if let Some(parsed) = parse_transcribe_progress_line(line) {
+            if parsed.stage == "error" {
+                last_error_msg = Some(parsed.message.clone());
             }
+            on_progress(parsed.into_progress_event());
+        }
+    };
+
+    let status = loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            terminate_child_process_tree(&mut child);
+            let _ = wait_child_with_timeout(&mut child, Duration::from_millis(500));
+            let drain_deadline = Instant::now() + Duration::from_millis(250);
+            drain_lines_until(&mut stdout_rx, drain_deadline, |_| {});
+            drain_tail_lines_until(&mut stderr_rx, &mut stderr_tail, 10, drain_deadline);
             return Err(PlatformError::Transcriber(
                 "已取消 AI 音频扒谱任务".to_string(),
             ));
         }
 
-        match rx.recv_timeout(Duration::from_millis(120)) {
-            Ok(line) => {
-                if let Some(parsed) = parse_transcribe_progress_line(&line) {
-                    if parsed.stage == "error" {
-                        last_error_msg = Some(parsed.message.clone());
+        drain_tail_lines_nonblocking(&mut stderr_rx, &mut stderr_tail, 10);
+
+        let mut stdout_disconnected = false;
+        if let Some(rx) = stdout_rx.as_ref() {
+            match rx.recv_timeout(Duration::from_millis(120)) {
+                Ok(line) => {
+                    handle_stdout_line(&line);
+                    while !cancel_flag.load(Ordering::SeqCst) {
+                        match rx.try_recv() {
+                            Ok(more) => handle_stdout_line(&more),
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                stdout_disconnected = true;
+                                break;
+                            }
+                        }
                     }
-                    on_progress(parsed.into_progress_event());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    stdout_disconnected = true;
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-    }
+        if stdout_disconnected {
+            stdout_rx = None;
+        }
 
-    let status = child.wait()?;
-    let _ = stdout_thread.join();
-    let stderr_tail = stderr_thread
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+
+        if stdout_rx.is_none() {
+            thread::sleep(Duration::from_millis(40));
+        }
+    };
+
+    let drain_deadline = Instant::now() + Duration::from_millis(500);
+    drain_lines_until(&mut stdout_rx, drain_deadline, |line| {
+        handle_stdout_line(&line);
+    });
+    drain_tail_lines_until(&mut stderr_rx, &mut stderr_tail, 10, drain_deadline);
 
     if !status.success() {
         let detail = last_error_msg.unwrap_or_else(|| {
@@ -2136,5 +2308,166 @@ mod tests {
         assert_eq!(forced.disk_usage_bytes, 2048 + 1024);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_build_uv_install_command_forces_utf8_and_runtime_env() {
+        let root = PathBuf::from("/tmp/skyduet_ai_uv_env_test");
+        let bin_dir = root.join("bin");
+        let cmd = build_uv_install_command(&bin_dir, &root);
+
+        assert!(WINDOWS_UV_INSTALL_PS_SCRIPT.starts_with(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;"
+        ));
+        assert!(WINDOWS_UV_INSTALL_PS_SCRIPT.contains("irm https://astral.sh/uv/install.ps1 | iex"));
+
+        let envs: std::collections::HashMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().to_string(),
+                    v.map(|val| val.to_string_lossy().to_string()),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            envs.get("UV_NO_MODIFY_PATH").and_then(|v| v.as_deref()),
+            Some("1")
+        );
+        assert_eq!(envs.get("PYTHONUTF8").and_then(|v| v.as_deref()), Some("1"));
+        assert_eq!(
+            envs.get("PYTHONIOENCODING").and_then(|v| v.as_deref()),
+            Some("utf-8")
+        );
+        assert!(envs.contains_key("UV_CACHE_DIR"));
+    }
+
+    #[test]
+    fn test_cancellable_command_handles_non_utf8_bytes_without_dropping_stream() {
+        let cancel_flag = AtomicBool::new(false);
+
+        // 1. Subprocess emits invalid UTF-8 bytes (including GBK bytes) to BOTH stdout and stderr,
+        //    followed by valid lines, and exits 0. Verify both streams keep reading intact.
+        #[cfg(unix)]
+        let mut cmd_both = {
+            let mut c = Command::new("sh");
+            c.args([
+                "-c",
+                "printf 'bad_out:\\377\\376\\200\\nSTDOUT_AFTER_INVALID_UTF8\\n'; printf 'bad_err:\\264\\355\\316\\363\\nSTDERR_AFTER_INVALID_UTF8\\n' >&2",
+            ]);
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd_both = {
+            let mut c = Command::new("powershell");
+            c.args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                "$out=[Console]::OpenStandardOutput();$b1=[byte[]]@(0xFF,0xFE,0x80,0x0A)+[Text.Encoding]::ASCII.GetBytes('STDOUT_AFTER_INVALID_UTF8')+[byte[]]@(0x0A);$out.Write($b1,0,$b1.Length);$out.Flush();$err=[Console]::OpenStandardError();$b2=[byte[]]@(0xB4,0xED,0xCE,0xF3,0x0A)+[Text.Encoding]::ASCII.GetBytes('STDERR_AFTER_INVALID_UTF8')+[byte[]]@(0x0A);$err.Write($b2,0,$b2.Length);$err.Flush()",
+            ]);
+            c
+        };
+
+        let (status, out_tail, err_tail) =
+            run_cancellable_command_capture(&mut cmd_both, &cancel_flag, "非UTF-8双流测试")
+                .expect("command with invalid UTF-8 bytes must not fail");
+        assert!(
+            status.success(),
+            "child process must exit 0 without BrokenPipe"
+        );
+        assert!(
+            out_tail.iter().any(|l| l == "STDOUT_AFTER_INVALID_UTF8"),
+            "stdout reader must survive invalid UTF-8 and receive subsequent lines: {:?}",
+            out_tail
+        );
+        assert!(
+            err_tail.iter().any(|l| l == "STDERR_AFTER_INVALID_UTF8"),
+            "stderr reader must survive invalid UTF-8 and receive subsequent lines: {:?}",
+            err_tail
+        );
+
+        // 2. Failing subprocess emits invalid UTF-8 followed by an ASCII error detail on stderr.
+        //    Verify run_cancellable_command surfaces the subsequent line in the error message.
+        #[cfg(unix)]
+        let mut cmd_fail = {
+            let mut c = Command::new("sh");
+            c.args([
+                "-c",
+                "printf 'gbk:\\264\\355\\316\\363\\nERROR_LINE_AFTER_GBK\\n' >&2; exit 1",
+            ]);
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd_fail = {
+            let mut c = Command::new("powershell");
+            c.args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                "$err=[Console]::OpenStandardError();$b=[byte[]]@(0xB4,0xED,0xCE,0xF3,0x0A)+[Text.Encoding]::ASCII.GetBytes('ERROR_LINE_AFTER_GBK')+[byte[]]@(0x0A);$err.Write($b,0,$b.Length);$err.Flush();exit 1",
+            ]);
+            c
+        };
+
+        let err = run_cancellable_command(&mut cmd_fail, &cancel_flag, "非UTF-8报错测试")
+            .expect_err("failing command must return error");
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("ERROR_LINE_AFTER_GBK"),
+            "error detail must preserve lines after invalid UTF-8 bytes: {}",
+            err_msg
+        );
+    }
+
+    #[test]
+    fn test_cancellable_command_cancel_returns_promptly_when_grandchild_holds_pipes() {
+        use std::sync::Arc;
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let flag_for_thread = Arc::clone(&cancel_flag);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(180));
+            flag_for_thread.store(true, Ordering::SeqCst);
+        });
+
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = Command::new("sh");
+            c.args(["-c", "(sleep 6) & sleep 6"]);
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "start /B ping -n 10 127.0.0.1 & ping -n 10 127.0.0.1"]);
+            c
+        };
+
+        let start = Instant::now();
+        let res = run_cancellable_command(&mut cmd, &cancel_flag, "取消孙进程测试");
+        let elapsed = start.elapsed();
+        let _ = trigger.join();
+
+        let err = res.expect_err("cancelled command must return cancellation error");
+        assert!(
+            err.to_string().contains("已取消"),
+            "expected cancellation error, got: {}",
+            err
+        );
+        let max_cancel_elapsed = if cfg!(windows) {
+            Duration::from_secs(4)
+        } else {
+            Duration::from_secs(2)
+        };
+        assert!(
+            elapsed < max_cancel_elapsed,
+            "cancellation with grandchild holding pipes must return in < {:?}, took {:?}",
+            max_cancel_elapsed,
+            elapsed
+        );
     }
 }

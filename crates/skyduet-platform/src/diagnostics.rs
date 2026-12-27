@@ -184,20 +184,21 @@ fn is_hard_path_delimiter(c: char) -> bool {
 }
 
 /// Scans a single `<username>` path segment starting at `s`.
-/// Supports usernames containing spaces (e.g. `John Doe`) when followed by a matching path separator
+/// Supports usernames containing spaces (e.g. `John Doe`) when followed by a valid path separator
 /// and another path segment, without swallowing surrounding prose.
-fn scan_username_len(s: &str, sep: char) -> usize {
+fn scan_username_len(s: &str, allow_windows_seps: bool) -> usize {
     let mut end_at_first_ws = None;
     let mut space_count = 0usize;
     let mut idx = 0usize;
 
     for ch in s.chars() {
         if ch == '/' || ch == '\\' {
-            if ch == sep {
+            let is_valid_sep = allow_windows_seps || ch == '/';
+            if is_valid_sep {
                 // Only include spaces if something valid immediately follows the separator.
                 let next_idx = idx + ch.len_utf8();
                 let after = &s[next_idx..];
-                let after_sep_body = if sep == '\\' && after.starts_with('\\') {
+                let after_sep_body = if ch == '\\' && after.starts_with('\\') {
                     &after[1..]
                 } else {
                     after
@@ -239,6 +240,16 @@ fn scan_username_len(s: &str, sep: char) -> usize {
     end_at_first_ws.unwrap_or(idx)
 }
 
+fn match_windows_path_sep(s: &str) -> Option<usize> {
+    if s.starts_with("\\\\") {
+        Some(2)
+    } else if s.starts_with('\\') || s.starts_with('/') {
+        Some(1)
+    } else {
+        None
+    }
+}
+
 fn redact_windows_user_paths(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -247,33 +258,24 @@ fn redact_windows_user_paths(input: &str) -> String {
     while i < bytes.len() {
         let can_start = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
         if can_start
-            && i + 8 < bytes.len()
+            && i + 2 < bytes.len()
             && bytes[i].is_ascii_alphabetic()
             && bytes[i + 1] == b':'
         {
-            let rest_after_colon = &input[i + 2..];
-            let sep_match = if rest_after_colon.starts_with("\\\\") {
-                Some(("\\\\", '\\'))
-            } else if rest_after_colon.starts_with('\\') {
-                Some(("\\", '\\'))
-            } else if rest_after_colon.starts_with('/') {
-                Some(("/", '/'))
-            } else {
-                None
-            };
-
-            if let Some((sep_str, sep_char)) = sep_match {
-                let after_sep1 = i + 2 + sep_str.len();
-                if after_sep1 + 5 + sep_str.len() <= bytes.len()
+            if let Some(sep1_len) = match_windows_path_sep(&input[i + 2..]) {
+                let after_sep1 = i + 2 + sep1_len;
+                if after_sep1 + 5 < bytes.len()
                     && bytes[after_sep1..after_sep1 + 5].eq_ignore_ascii_case(b"users")
-                    && input[after_sep1 + 5..].starts_with(sep_str)
                 {
-                    let user_start = after_sep1 + 5 + sep_str.len();
-                    let user_len = scan_username_len(&input[user_start..], sep_char);
-                    if user_len > 0 {
-                        out.push_str("%USERPROFILE%");
-                        i = user_start + user_len;
-                        continue;
+                    let after_users = after_sep1 + 5;
+                    if let Some(sep2_len) = match_windows_path_sep(&input[after_users..]) {
+                        let user_start = after_users + sep2_len;
+                        let user_len = scan_username_len(&input[user_start..], true);
+                        if user_len > 0 {
+                            out.push_str("%USERPROFILE%");
+                            i = user_start + user_len;
+                            continue;
+                        }
                     }
                 }
             }
@@ -303,7 +305,7 @@ fn redact_unix_user_paths(input: &str) -> String {
             for prefix in PREFIXES {
                 if input[i..].starts_with(prefix) {
                     let user_start = i + prefix.len();
-                    let user_len = scan_username_len(&input[user_start..], '/');
+                    let user_len = scan_username_len(&input[user_start..], false);
                     if user_len > 0 {
                         matched_end = Some(user_start + user_len);
                         break;
@@ -761,8 +763,12 @@ mod tests {
     use super::*;
 
     fn unique_tmp_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("skyduet_diag_test_{}_{}", name, now_epoch_ms()));
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_diag_test_{}_{}_{}",
+            name,
+            std::process::id(),
+            now_epoch_ms()
+        ));
         let _ = fs::remove_dir_all(&dir);
         dir
     }
@@ -801,6 +807,24 @@ mod tests {
         assert!(!out.contains("Bob"));
         assert!(!out.contains("Carol"));
         assert!(!out.contains("Dave"));
+    }
+
+    #[test]
+    fn test_redact_windows_mixed_slash_paths() {
+        let input = r#"a=C:\Users/Alice/AppData b=C:/Users\Bob\file.log c=D:\\Users/Carol_1/test d=C:/Users\\Dave/docs e=C:\Users/John Doe\AppData f=C:/Users\张三/Music url=https://example.com/Users/public"#;
+        let out = redact_sensitive_text(input);
+        assert_eq!(
+            out,
+            r#"a=%USERPROFILE%/AppData b=%USERPROFILE%\file.log c=%USERPROFILE%/test d=%USERPROFILE%/docs e=%USERPROFILE%\AppData f=%USERPROFILE%/Music url=https://example.com/Users/public"#
+        );
+        assert!(!out.contains("Alice"));
+        assert!(!out.contains("Bob"));
+        assert!(!out.contains("Carol_1"));
+        assert!(!out.contains("Dave"));
+        assert!(!out.contains("John"));
+        assert!(!out.contains("Doe"));
+        assert!(!out.contains("张三"));
+        assert!(out.contains("https://example.com/Users/public"));
     }
 
     #[test]
