@@ -66,10 +66,19 @@ pub fn midi_to_freq(midi: u8) -> f64 {
     440.0 * 2.0_f64.powf((midi as f64 - 69.0) / 12.0)
 }
 
+const YIN_MIN_RMS: f64 = 0.001;
+const YIN_MIN_CONFIDENCE: f64 = 0.65;
+
 /// YIN fundamental frequency estimator for WASAPI Scene Key & Auto-Sampler calibration.
 /// Detects frequencies in [60Hz, 1200Hz] (covers Contrabass C2 ~ Winter Piano D6).
+/// Short-circuits immediately on silent / low-RMS buffers and rejects noisy/aperiodic
+/// signals whose periodicity confidence falls below `YIN_MIN_CONFIDENCE`.
 pub fn detect_pitch_yin(samples: &[f32], sample_rate: u32) -> Option<PitchDetection> {
-    if samples.len() < 1024 {
+    if sample_rate == 0 || samples.len() < 1024 {
+        return None;
+    }
+    let level = analyze_signal_level(samples);
+    if level.is_silent || (level.rms as f64) < YIN_MIN_RMS {
         return None;
     }
     let sr = sample_rate as f64;
@@ -126,6 +135,11 @@ pub fn detect_pitch_yin(samples: &[f32], sample_rate: u32) -> Option<PitchDetect
         }
     };
 
+    let confidence = (1.0 - cmndf[tau_idx]).clamp(0.0, 1.0);
+    if confidence < YIN_MIN_CONFIDENCE {
+        return None;
+    }
+
     // Parabolic interpolation around tau_idx for sub-sample precision
     let refined_tau = if tau_idx > 1 && tau_idx < max_tau {
         let s0 = cmndf[tau_idx - 1];
@@ -142,7 +156,6 @@ pub fn detect_pitch_yin(samples: &[f32], sample_rate: u32) -> Option<PitchDetect
     };
 
     let f0_hz = sr / refined_tau;
-    let confidence = (1.0 - cmndf[tau_idx]).clamp(0.0, 1.0);
     let midi_f = (69.0 + 12.0 * (f0_hz / 440.0).log2()).round();
     if !(12.0..=127.0).contains(&midi_f) {
         return None;
@@ -247,7 +260,8 @@ pub fn detect_pitch_yin_robust(
     for &start in &starts {
         let slice = &pcm[start..start + win_len];
         // Skip windows that have decayed back into silence
-        if analyze_signal_level(slice).is_silent {
+        let win_level = analyze_signal_level(slice);
+        if win_level.is_silent || (win_level.rms as f64) < YIN_MIN_RMS {
             continue;
         }
         if let Some(det) = detect_pitch_yin(slice, sample_rate) {
@@ -536,4 +550,96 @@ fn goertzel_power(frame: &[f32], freq_hz: f64, sample_rate: u32) -> f64 {
     // multiplying by 8 / N^2 recovers true A^2 / 2 matching frame mean-square energy.
     let power = s_prev2 * s_prev2 + s_prev * s_prev - coeff * s_prev * s_prev2;
     (8.0 * power / (n * n)).max(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn test_detect_pitch_yin_rejects_silence_glitch_noise_and_percussion() {
+        let sr = 48_000u32;
+
+        // 1. 1.5s pure silence (72,000 samples) must return None and short-circuit rapidly
+        let silence = vec![0.0f32; (sr as usize) * 3 / 2];
+        let t0 = Instant::now();
+        assert!(
+            detect_pitch_yin(&silence, sr).is_none(),
+            "pure silence must not return a bogus pitch"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "detect_pitch_yin must short-circuit quickly on silence, took {:?}",
+            t0.elapsed()
+        );
+
+        // 2. Near-zero floor and single-sample glitch spike (peak >= 0.002, RMS < 0.001)
+        let near_zero = vec![0.0005f32; 8192];
+        assert!(detect_pitch_yin(&near_zero, sr).is_none());
+
+        let mut single_glitch = vec![0.0f32; 8192];
+        single_glitch[1000] = 0.05;
+        assert!(
+            detect_pitch_yin(&single_glitch, sr).is_none(),
+            "single-sample glitch below RMS floor must return None"
+        );
+
+        // 3. Zero sample rate rejected cleanly
+        let tone: Vec<f32> = (0..8192)
+            .map(|i| (0.6 * (2.0 * PI * 440.0 * (i as f64) / (sr as f64)).sin()) as f32)
+            .collect();
+        assert!(detect_pitch_yin(&tone, 0).is_none());
+
+        // 4. Broadband white noise must return None (below YIN confidence threshold)
+        let mut seed = 0xDEAD_BEEF_1234_5678u64;
+        let white_noise: Vec<f32> = (0..8192)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let n = (((seed >> 33) as f64) / (u32::MAX as f64)) * 2.0 - 1.0;
+                (n * 0.4) as f32
+            })
+            .collect();
+        assert!(
+            detect_pitch_yin(&white_noise, sr).is_none(),
+            "broadband white noise must return None instead of garbage pitch"
+        );
+
+        // 5. Impulsive unpitched drum/snare noise burst must return None
+        let mut drum_seed = 0x1122_3344_5566_7788u64;
+        let percussive: Vec<f32> = (0..8192)
+            .map(|i| {
+                drum_seed = drum_seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let n = (((drum_seed >> 33) as f64) / (u32::MAX as f64)) * 2.0 - 1.0;
+                let t = (i as f64) / (sr as f64);
+                let env = (-28.0 * t).exp();
+                (0.75 * env * n) as f32
+            })
+            .collect();
+        assert!(
+            detect_pitch_yin(&percussive, sr).is_none(),
+            "unpitched percussive noise burst must return None"
+        );
+
+        // 6. Clean musical tone still detects accurately with high confidence
+        let det = detect_pitch_yin(&tone, sr).expect("clean A4 tone must detect");
+        assert_eq!(det.midi, 69);
+        assert_eq!(det.key_name, "A");
+        assert_eq!(det.octave, 4);
+        assert!(det.confidence >= 0.90);
+
+        // 7. Quiet (~-45 dBFS, amp=0.006) low C3 (130.81Hz) and high C6 (1046.50Hz) notes must NOT be falsely rejected
+        for (midi, expected_oct) in [(48u8, 3i32), (84u8, 6i32)] {
+            let freq = midi_to_freq(midi);
+            let quiet_tone: Vec<f32> = (0..8192)
+                .map(|i| (0.006 * (2.0 * PI * freq * (i as f64) / (sr as f64)).sin()) as f32)
+                .collect();
+            let det = detect_pitch_yin(&quiet_tone, sr)
+                .unwrap_or_else(|| panic!("quiet MIDI {} ({:.2}Hz) must still detect", midi, freq));
+            assert_eq!(det.midi, midi);
+            assert_eq!(det.key_name, "C");
+            assert_eq!(det.octave, expected_oct);
+            assert!(det.confidence >= YIN_MIN_CONFIDENCE);
+        }
+    }
 }

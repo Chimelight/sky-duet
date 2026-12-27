@@ -1,15 +1,15 @@
 use crate::driver::{AudioLoopbackSource, KeyOutputDriver, PlatformError, SafeKeyGuard};
 use serde::{Deserialize, Serialize};
 use skyduet_core::dsp::{
-    detect_pitch_yin, detect_pitch_yin_robust, detect_sustain_capability,
-    detect_sustain_capability_ab,
+    detect_pitch_yin_robust, detect_sustain_capability, detect_sustain_capability_ab,
 };
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,9 +36,79 @@ pub struct SamplerProgressEvent {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AutoSamplerOptions {
     pub known_supports_sustain: Option<bool>,
+    /// Whether to run YIN pitch/base-octave detection on Key 0.
+    /// Defaults to `true` for backward compatibility; should be `false` for unpitched 8-key percussion.
+    pub detect_pitch: bool,
+    /// Optional cancellation flag polled across key presses and sleep intervals.
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+}
+
+impl Default for AutoSamplerOptions {
+    fn default() -> Self {
+        Self {
+            known_supports_sustain: None,
+            detect_pitch: true,
+            cancel_flag: None,
+        }
+    }
+}
+
+/// Validates that `instrument_id` is a safe single-segment ASCII identifier (`[A-Za-z0-9_-]+`)
+/// before using it as a subdirectory under `samples_root`.
+pub fn validate_instrument_id(instrument_id: &str) -> Result<&str, PlatformError> {
+    if instrument_id.is_empty() || instrument_id != instrument_id.trim() {
+        return Err(PlatformError::AudioLoopback(
+            "乐器 ID 不能为空或包含首尾空白".to_string(),
+        ));
+    }
+    if instrument_id.contains("..")
+        || !instrument_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(PlatformError::AudioLoopback(format!(
+            "非法的乐器 ID（仅允许字母、数字、下划线与连字符）: {}",
+            instrument_id
+        )));
+    }
+    let mut components = Path::new(instrument_id).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(instrument_id),
+        _ => Err(PlatformError::AudioLoopback(format!(
+            "非法的乐器 ID 路径段: {}",
+            instrument_id
+        ))),
+    }
+}
+
+fn is_sampler_cancelled(cancel_flag: Option<&AtomicBool>) -> bool {
+    cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst))
+}
+
+fn check_sampler_cancelled(cancel_flag: Option<&AtomicBool>) -> Result<(), PlatformError> {
+    if is_sampler_cancelled(cancel_flag) {
+        return Err(PlatformError::AudioLoopback("自动采音已取消".to_string()));
+    }
+    Ok(())
+}
+
+fn sleep_cancellable(total_ms: u64, cancel_flag: Option<&AtomicBool>) -> Result<(), PlatformError> {
+    check_sampler_cancelled(cancel_flag)?;
+    if total_ms == 0 {
+        return Ok(());
+    }
+    let deadline = Instant::now() + Duration::from_millis(total_ms);
+    loop {
+        check_sampler_cancelled(cancel_flag)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
 }
 
 /// Backward-compatible entry point delegating to `run_auto_sampler_with_progress`.
@@ -127,6 +197,10 @@ where
     A: AudioLoopbackSource + ?Sized,
     F: FnMut(SamplerProgressEvent),
 {
+    let instrument_id = validate_instrument_id(instrument_id)?;
+    let cancel_ref = options.cancel_flag.as_deref();
+    check_sampler_cancelled(cancel_ref)?;
+
     let inst_dir = samples_root.join(instrument_id);
     fs::create_dir_all(&inst_dir)?;
 
@@ -139,10 +213,11 @@ where
 
     // Step 1: Probe base octave (and sustain capability via A/B when unknown for 15-key custom instruments).
     // When `known_supports_sustain` is already known, skip Step 1 completely so Key 0 is only pressed once;
-    // base pitch/octave is computed from Key 0's raw PCM during Step 2.
+    // base pitch/octave is computed from Key 0's raw PCM during Step 2 (if `options.detect_pitch` is true).
     let (mut pitch, supports_sustain, probe_sr) = match options.known_supports_sustain {
         Some(known) => (None, known, 0),
         None if key_count == 15 => {
+            check_sampler_cancelled(cancel_ref)?;
             on_progress(SamplerProgressEvent {
                 instrument_id: instrument_id.to_string(),
                 current_key: 0,
@@ -160,12 +235,17 @@ where
                 device_id,
                 pre_delay_ms,
                 fast_test_mode,
+                cancel_ref,
             )?;
 
             if !fast_test_mode {
-                thread::sleep(Duration::from_millis(900));
+                if let Err(err) = sleep_cancellable(900, cancel_ref) {
+                    driver.release_all_pressed();
+                    return Err(err);
+                }
             }
 
+            check_sampler_cancelled(cancel_ref)?;
             on_progress(SamplerProgressEvent {
                 instrument_id: instrument_id.to_string(),
                 current_key: 0,
@@ -183,20 +263,23 @@ where
                 device_id,
                 pre_delay_ms,
                 fast_test_mode,
+                cancel_ref,
             )?;
 
             if !fast_test_mode {
-                thread::sleep(Duration::from_millis(250));
+                if let Err(err) = sleep_cancellable(250, cancel_ref) {
+                    driver.release_all_pressed();
+                    return Err(err);
+                }
             }
 
-            let pitch = detect_pitch_yin_robust(&long_pcm, long_sr)
-                .ok()
-                .or_else(|| detect_pitch_yin(&long_pcm, long_sr))
-                .or_else(|| {
-                    detect_pitch_yin_robust(&short_pcm, short_sr)
-                        .ok()
-                        .or_else(|| detect_pitch_yin(&short_pcm, short_sr))
-                });
+            let pitch = if options.detect_pitch {
+                detect_pitch_yin_robust(&long_pcm, long_sr)
+                    .ok()
+                    .or_else(|| detect_pitch_yin_robust(&short_pcm, short_sr).ok())
+            } else {
+                None
+            };
 
             let detected_sustain = if short_sr == long_sr {
                 detect_sustain_capability_ab(&short_pcm, &long_pcm, long_sr)
@@ -209,6 +292,7 @@ where
             (pitch, detected_sustain, long_sr)
         }
         None => {
+            check_sampler_cancelled(cancel_ref)?;
             on_progress(SamplerProgressEvent {
                 instrument_id: instrument_id.to_string(),
                 current_key: 0,
@@ -219,18 +303,28 @@ where
 
             let probe_res =
                 audio.capture_mono_pcm_with_action(device_id, 1_500, pre_delay_ms, &mut || {
+                    check_sampler_cancelled(cancel_ref)?;
                     driver.press(first_key)
                 });
             let _ = driver.release(first_key);
+            if is_sampler_cancelled(cancel_ref) {
+                driver.release_all_pressed();
+                return Err(PlatformError::AudioLoopback("自动采音已取消".to_string()));
+            }
             let (probe_pcm, sr) = probe_res?;
 
             if !fast_test_mode {
-                thread::sleep(Duration::from_millis(250));
+                if let Err(err) = sleep_cancellable(250, cancel_ref) {
+                    driver.release_all_pressed();
+                    return Err(err);
+                }
             }
 
-            let pitch = detect_pitch_yin_robust(&probe_pcm, sr)
-                .ok()
-                .or_else(|| detect_pitch_yin(&probe_pcm, sr));
+            let pitch = if options.detect_pitch {
+                detect_pitch_yin_robust(&probe_pcm, sr).ok()
+            } else {
+                None
+            };
             let sustain = detect_sustain_capability(&probe_pcm, sr);
             let detected_sustain = sustain
                 .as_ref()
@@ -246,6 +340,10 @@ where
     let mut recorded_sr = probe_sr;
 
     for (idx, label) in key_labels.iter().enumerate() {
+        if let Err(err) = check_sampler_cancelled(cancel_ref) {
+            driver.release_all_pressed();
+            return Err(err);
+        }
         let current_key = (idx + 1) as u8;
         on_progress(SamplerProgressEvent {
             instrument_id: instrument_id.to_string(),
@@ -263,13 +361,17 @@ where
             device_id,
             pre_delay_ms,
             fast_test_mode,
+            cancel_ref,
         )?;
         recorded_sr = sr;
 
-        if idx == 0 && options.known_supports_sustain.is_some() {
-            pitch = detect_pitch_yin_robust(&raw_pcm, sr)
-                .ok()
-                .or_else(|| detect_pitch_yin(&raw_pcm, sr));
+        if idx == 0 && options.known_supports_sustain.is_some() && options.detect_pitch {
+            pitch = detect_pitch_yin_robust(&raw_pcm, sr).ok();
+        }
+
+        if let Err(err) = check_sampler_cancelled(cancel_ref) {
+            driver.release_all_pressed();
+            return Err(err);
         }
 
         let processed = trim_and_normalize_sample_native(&raw_pcm, sr);
@@ -280,8 +382,16 @@ where
         sample_files.push(filename);
 
         if !fast_test_mode {
-            thread::sleep(Duration::from_millis(220));
+            if let Err(err) = sleep_cancellable(220, cancel_ref) {
+                driver.release_all_pressed();
+                return Err(err);
+            }
         }
+    }
+
+    if let Err(err) = check_sampler_cancelled(cancel_ref) {
+        driver.release_all_pressed();
+        return Err(err);
     }
 
     on_progress(SamplerProgressEvent {
@@ -312,6 +422,7 @@ where
     Ok(result)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_single_key<D: KeyOutputDriver, A: AudioLoopbackSource + ?Sized>(
     label: &str,
     supports_sustain: bool,
@@ -320,6 +431,7 @@ fn capture_single_key<D: KeyOutputDriver, A: AudioLoopbackSource + ?Sized>(
     device_id: Option<&str>,
     pre_delay_ms: u64,
     fast_test_mode: bool,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<(Vec<f32>, u32), PlatformError> {
     // Non-sustain: 1500ms natural decay window; sustain: 1100ms held + 350ms release tail = 1450ms
     let capture_ms = if supports_sustain { 1_450 } else { 1_500 };
@@ -333,6 +445,7 @@ fn capture_single_key<D: KeyOutputDriver, A: AudioLoopbackSource + ?Sized>(
         device_id,
         pre_delay_ms,
         fast_test_mode,
+        cancel_flag,
     )
 }
 
@@ -346,13 +459,20 @@ fn capture_key_with_hold<D: KeyOutputDriver, A: AudioLoopbackSource + ?Sized>(
     device_id: Option<&str>,
     pre_delay_ms: u64,
     fast_test_mode: bool,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<(Vec<f32>, u32), PlatformError> {
+    check_sampler_cancelled(cancel_flag)?;
     if fast_test_mode {
         let cap_res =
             audio.capture_mono_pcm_with_action(device_id, capture_ms, pre_delay_ms, &mut || {
+                check_sampler_cancelled(cancel_flag)?;
                 driver.press(label)
             });
         let _ = driver.release(label);
+        if is_sampler_cancelled(cancel_flag) {
+            driver.release_all_pressed();
+            return Err(PlatformError::AudioLoopback("自动采音已取消".to_string()));
+        }
         return cap_res;
     }
 
@@ -361,13 +481,14 @@ fn capture_key_with_hold<D: KeyOutputDriver, A: AudioLoopbackSource + ?Sized>(
     thread::scope(|s| {
         let release_handle = s.spawn(move || {
             if rx.recv().is_ok() {
-                thread::sleep(Duration::from_millis(hold_ms));
+                let _ = sleep_cancellable(hold_ms, cancel_flag);
                 let _ = driver.release(label);
             }
         });
 
         let cap_res =
             audio.capture_mono_pcm_with_action(device_id, capture_ms, pre_delay_ms, &mut || {
+                check_sampler_cancelled(cancel_flag)?;
                 driver.press(label)?;
                 let _ = tx.send(());
                 Ok(())
@@ -377,6 +498,10 @@ fn capture_key_with_hold<D: KeyOutputDriver, A: AudioLoopbackSource + ?Sized>(
         drop(tx);
         let _ = release_handle.join();
         let _ = driver.release(label);
+        if is_sampler_cancelled(cancel_flag) {
+            driver.release_all_pressed();
+            return Err(PlatformError::AudioLoopback("自动采音已取消".to_string()));
+        }
         cap_res
     })
 }
@@ -418,7 +543,7 @@ pub fn trim_and_normalize_sample_native(raw: &[f32], sr: u32) -> Vec<i16> {
 }
 
 fn write_wav_16bit(path: &Path, sr: u32, pcm: &[i16]) -> std::io::Result<()> {
-    let mut f = File::create(path)?;
+    let mut f = std::io::BufWriter::new(File::create(path)?);
     let data_bytes = (pcm.len() * 2) as u32;
     let riff_size = 36 + data_bytes;
     f.write_all(b"RIFF")?;
@@ -437,6 +562,7 @@ fn write_wav_16bit(path: &Path, sr: u32, pcm: &[i16]) -> std::io::Result<()> {
     for &s in pcm {
         f.write_all(&s.to_le_bytes())?;
     }
+    f.flush()?;
     Ok(())
 }
 
@@ -624,6 +750,7 @@ mod tests {
             true,
             AutoSamplerOptions {
                 known_supports_sustain: Some(false),
+                ..AutoSamplerOptions::default()
             },
             |ev| events.push(ev),
         )
@@ -661,6 +788,7 @@ mod tests {
             true,
             AutoSamplerOptions {
                 known_supports_sustain: Some(true),
+                ..AutoSamplerOptions::default()
             },
             |_| {},
         )
@@ -707,6 +835,7 @@ mod tests {
             true,
             AutoSamplerOptions {
                 known_supports_sustain: None,
+                ..AutoSamplerOptions::default()
             },
             |_| {},
         )
@@ -734,6 +863,7 @@ mod tests {
             true,
             AutoSamplerOptions {
                 known_supports_sustain: None,
+                ..AutoSamplerOptions::default()
             },
             |_| {},
         )
@@ -899,6 +1029,7 @@ mod tests {
                     true,
                     AutoSamplerOptions {
                         known_supports_sustain: Some(known_sustain),
+                        ..AutoSamplerOptions::default()
                     },
                     |ev| events.push(ev),
                 )
@@ -977,6 +1108,308 @@ mod tests {
             assert_eq!(events.len(), keys.len() + 1);
             assert_eq!(events.last().unwrap().phase, "done");
         }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_validate_instrument_id_blocks_traversal_and_special_chars() {
+        assert_eq!(
+            validate_instrument_id("piano_standard").unwrap(),
+            "piano_standard"
+        );
+        assert_eq!(
+            validate_instrument_id("custom-lyre_15").unwrap(),
+            "custom-lyre_15"
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            " piano",
+            "piano ",
+            "..",
+            "../evil",
+            "a/b",
+            "a\\b",
+            "evil\0id",
+            "inst:1",
+            "inst.name",
+            "drum..large",
+        ] {
+            assert!(
+                validate_instrument_id(invalid).is_err(),
+                "expected invalid instrument_id {:?} to be rejected",
+                invalid
+            );
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "skyduet_invalid_id_sampler_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let driver = SafeKeyGuard::new(MockPlatformDriver::new());
+        let audio = MockPlatformDriver::new();
+        let keys_8 = preset_8key_default();
+        assert!(run_auto_sampler_with_options(
+            "../escape",
+            &keys_8,
+            &driver,
+            &audio,
+            None,
+            &tmp_dir,
+            true,
+            AutoSamplerOptions::default(),
+            |_| {},
+        )
+        .is_err());
+        assert!(
+            !tmp_dir.exists(),
+            "invalid ID must fail before creating directories"
+        );
+    }
+
+    #[test]
+    fn test_auto_sampler_skips_pitch_detection_for_unpitched_8key_drum() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "skyduet_skip_pitch_drum_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let driver = SafeKeyGuard::new(MockPlatformDriver::new());
+        // Even when audio contains a clean 440Hz tone, detect_pitch=false must skip pitch detection.
+        let audio = AbProbeMockAudio::new(
+            MockInstrumentBehavior::SlowDecayPiano { tau_sec: 0.4 },
+            440.0,
+        );
+        let keys_8 = preset_8key_default();
+
+        let res = run_auto_sampler_with_options(
+            "drum_fortune",
+            &keys_8,
+            &driver,
+            &audio,
+            None,
+            &tmp_dir,
+            true,
+            AutoSamplerOptions {
+                known_supports_sustain: Some(false),
+                detect_pitch: false,
+                cancel_flag: None,
+            },
+            |_| {},
+        )
+        .expect("unpitched 8-key drum sampling succeeds");
+
+        assert_eq!(res.key_count, 8);
+        assert!(
+            res.detected_key_name.is_none(),
+            "unpitched 8-key drum must skip pitch detection (key_name=None)"
+        );
+        assert!(
+            res.detected_octave.is_none(),
+            "unpitched 8-key drum must skip pitch detection (octave=None)"
+        );
+        assert_eq!(res.sample_files.len(), 8);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    struct SilentMockAudio;
+
+    impl AudioLoopbackSource for SilentMockAudio {
+        fn list_output_devices(
+            &self,
+        ) -> Result<Vec<crate::driver::AudioDeviceInfo>, PlatformError> {
+            Ok(Vec::new())
+        }
+
+        fn capture_mono_pcm(
+            &self,
+            _device_id: Option<&str>,
+            duration_ms: u64,
+        ) -> Result<(Vec<f32>, u32), PlatformError> {
+            let sr = 48_000u32;
+            let len = ((sr as u64 * duration_ms) / 1000) as usize;
+            Ok((vec![0.0f32; len], sr))
+        }
+    }
+
+    #[test]
+    fn test_auto_sampler_silence_returns_none_pitch_quickly() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "skyduet_silent_sampler_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let driver = SafeKeyGuard::new(MockPlatformDriver::new());
+        let keys_8 = preset_8key_default();
+        let started = Instant::now();
+        let res = run_auto_sampler_with_options(
+            "ocarina",
+            &keys_8,
+            &driver,
+            &SilentMockAudio,
+            None,
+            &tmp_dir,
+            true,
+            AutoSamplerOptions {
+                known_supports_sustain: Some(false),
+                detect_pitch: true,
+                cancel_flag: None,
+            },
+            |_| {},
+        )
+        .expect("silent mock sampling completes without crashing");
+
+        assert!(
+            res.detected_key_name.is_none() && res.detected_octave.is_none(),
+            "silent audio must never produce a bogus detected pitch"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "silent audio must not trigger slow unbounded YIN scan, took {:?}",
+            started.elapsed()
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    struct CancellingMockAudio {
+        cancel_flag: Arc<AtomicBool>,
+        cancel_after_captures: usize,
+        captures: std::sync::atomic::AtomicUsize,
+    }
+
+    impl AudioLoopbackSource for CancellingMockAudio {
+        fn list_output_devices(
+            &self,
+        ) -> Result<Vec<crate::driver::AudioDeviceInfo>, PlatformError> {
+            Ok(Vec::new())
+        }
+
+        fn capture_mono_pcm(
+            &self,
+            _device_id: Option<&str>,
+            duration_ms: u64,
+        ) -> Result<(Vec<f32>, u32), PlatformError> {
+            let count = self.captures.fetch_add(1, Ordering::SeqCst) + 1;
+            if count >= self.cancel_after_captures {
+                self.cancel_flag.store(true, Ordering::SeqCst);
+            }
+            let sr = 48_000u32;
+            let len = ((sr as u64 * duration_ms) / 1000) as usize;
+            Ok((vec![0.0f32; len], sr))
+        }
+    }
+
+    #[test]
+    fn test_auto_sampler_cancellation_stops_promptly_and_releases_keys() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "skyduet_cancel_sampler_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let keys_8 = preset_8key_default();
+
+        // 1. Pre-cancelled flag aborts before pressing any key
+        let pre_cancel = Arc::new(AtomicBool::new(true));
+        let pre_driver = CountingKeyDriver::new();
+        let pre_guard = SafeKeyGuard::new(pre_driver.clone());
+        let pre_err = run_auto_sampler_with_options(
+            "piano_standard",
+            &keys_8,
+            &pre_guard,
+            &SilentMockAudio,
+            None,
+            &tmp_dir,
+            true,
+            AutoSamplerOptions {
+                known_supports_sustain: Some(false),
+                detect_pitch: true,
+                cancel_flag: Some(pre_cancel),
+            },
+            |_| {},
+        )
+        .expect_err("pre-cancelled sampler must abort");
+        assert!(pre_err.to_string().contains("取消"));
+        assert_eq!(pre_driver.total_presses(), 0);
+        assert_eq!(pre_guard.pressed_count(), 0);
+
+        // 2. Mid-run cancellation after 2nd key stops immediately, releases all keys, and skips manifest.json
+        let mid_cancel = Arc::new(AtomicBool::new(false));
+        let mid_driver = CountingKeyDriver::new();
+        let mid_guard = SafeKeyGuard::new(mid_driver.clone());
+        let audio = CancellingMockAudio {
+            cancel_flag: Arc::clone(&mid_cancel),
+            cancel_after_captures: 2,
+            captures: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let mut events = Vec::new();
+        let mid_err = run_auto_sampler_with_options(
+            "piano_standard",
+            &keys_8,
+            &mid_guard,
+            &audio,
+            None,
+            &tmp_dir,
+            true,
+            AutoSamplerOptions {
+                known_supports_sustain: Some(false),
+                detect_pitch: true,
+                cancel_flag: Some(mid_cancel),
+            },
+            |ev| events.push(ev),
+        )
+        .expect_err("mid-run cancellation must return error");
+        assert!(mid_err.to_string().contains("取消"));
+        assert_eq!(
+            mid_driver.total_presses(),
+            2,
+            "must stop immediately after key 2 instead of continuing through all 8 keys"
+        );
+        assert_eq!(
+            mid_driver.total_releases(),
+            mid_driver.total_presses(),
+            "every pressed key must be cleanly released on cancel"
+        );
+        assert_eq!(mid_guard.pressed_count(), 0);
+        assert!(
+            !tmp_dir
+                .join("piano_standard")
+                .join("manifest.json")
+                .exists(),
+            "cancelled run must not write manifest.json"
+        );
+        assert!(
+            events.iter().all(|e| e.phase != "done"),
+            "cancelled run must not emit done progress"
+        );
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
