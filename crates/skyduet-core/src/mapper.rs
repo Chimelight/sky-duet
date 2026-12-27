@@ -210,8 +210,11 @@ fn map_melody_15key(
     sustain_gap_ms: u64,
 ) -> TrackMappingReport {
     let key_offset = (tuning.target_key % 12) as i16;
-    let base_min = instrument.min_midi_c as i16 + key_offset;
-    let base_max = instrument.max_midi_c as i16 + key_offset;
+    // Defensive normalization in case a corrupted legacy instrument JSON has min_midi_c > max_midi_c
+    let raw_min = instrument.min_midi_c.min(instrument.max_midi_c) as i16;
+    let raw_max = instrument.min_midi_c.max(instrument.max_midi_c) as i16;
+    let base_min = raw_min + key_offset;
+    let base_max = raw_max + key_offset;
 
     // Determine best integer octave shift (if track.mapping.octave_shift == 0, auto-search)
     let chosen_octave_shift = if track.mapping.octave_shift != 0 {
@@ -222,7 +225,6 @@ fn map_melody_15key(
 
     let mut events: Vec<MappedEvent> = Vec::with_capacity(track.source_notes.len());
     let mut accidental_count = 0usize;
-    let mut folded_count = 0usize;
 
     for note in &track.source_notes {
         let Some(raw_midi) = note.midi else { continue };
@@ -248,9 +250,6 @@ fn map_melody_15key(
         let Some(key_index) = key_opt else {
             continue;
         };
-        if was_folded {
-            folded_count += 1;
-        }
 
         let duration_ms = if instrument.supports_sustain {
             note.duration_ms.max(40)
@@ -269,12 +268,25 @@ fn map_melody_15key(
         });
     }
 
-    events.sort_by_key(|e| (e.time_ms, e.key_index));
+    // Sort by (time_ms ASC, key_index ASC, duration_ms DESC, velocity DESC), then deduplicate
+    // simultaneous collisions on the exact same (time_ms, key_index) keeping the longest duration
+    // (breaking ties by highest velocity).
+    events.sort_by(|a, b| {
+        a.time_ms
+            .cmp(&b.time_ms)
+            .then_with(|| a.key_index.cmp(&b.key_index))
+            .then_with(|| b.duration_ms.cmp(&a.duration_ms))
+            .then_with(|| b.velocity.cmp(&a.velocity))
+    });
+    events
+        .dedup_by(|later, kept| later.time_ms == kept.time_ms && later.key_index == kept.key_index);
+
     if instrument.supports_sustain {
         enforce_sustain_gaps(&mut events, sustain_gap_ms);
     }
 
     let mapped_notes = events.len();
+    let folded_count = events.iter().filter(|e| e.was_folded).count();
     let fold_ratio = if mapped_notes > 0 {
         (folded_count as f64) / (mapped_notes as f64)
     } else {
@@ -371,12 +383,19 @@ fn enforce_sustain_gaps(events: &mut [MappedEvent], gap_min_ms: u64) {
             let cur_idx = pair[0];
             let next_idx = pair[1];
             let cur_start = events[cur_idx].time_ms;
-            let cur_end = cur_start + events[cur_idx].duration_ms;
             let next_start = events[next_idx].time_ms;
+            let max_span = next_start.saturating_sub(cur_start);
+            let cur_end = cur_start.saturating_add(events[cur_idx].duration_ms);
 
-            if next_start < cur_end + gap_min_ms {
+            if next_start < cur_end.saturating_add(gap_min_ms) {
                 let target_end = next_start.saturating_sub(gap_min_ms);
-                let new_dur = target_end.saturating_sub(cur_start).max(30);
+                let ideal_dur = target_end.saturating_sub(cur_start);
+                // Prefer >= 30ms hold when space permits, but strictly guarantee
+                // cur.time_ms + cur.duration_ms <= next.time_ms (and never lengthen cur).
+                let new_dur = ideal_dur
+                    .max(30)
+                    .min(events[cur_idx].duration_ms)
+                    .min(max_span);
                 events[cur_idx].duration_ms = new_dur;
             }
         }
@@ -405,8 +424,8 @@ fn map_pitched_8key(
     for note in &track.source_notes {
         let Some(raw_midi) = note.midi else { continue };
         let mut p = raw_midi as i16;
-        let min_p = *shifted_pitches.first().unwrap_or(&48);
-        let max_p = *shifted_pitches.last().unwrap_or(&72);
+        let min_p = shifted_pitches.iter().copied().min().unwrap_or(48);
+        let max_p = shifted_pitches.iter().copied().max().unwrap_or(72);
         let mut folded = false;
         while p < min_p {
             p += 12;
@@ -619,5 +638,227 @@ fn map_melody_to_drum_8key(
         chosen_octave_shift: 0,
         first_note_ms: events.first().map(|e| e.time_ms),
         events,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{InstrumentArchetype, TrackMapping};
+
+    fn make_sustain_violin() -> InstrumentProfile {
+        InstrumentProfile {
+            id: "violin_triumph".to_string(),
+            name_zh: "凯旋小提琴".to_string(),
+            name_en: "Triumph Violin".to_string(),
+            archetype: InstrumentArchetype::Melody15KeySustain,
+            key_count: 15,
+            base_octave: 4,
+            min_midi_c: 60,
+            max_midi_c: 84,
+            custom_pitches_c: None,
+            supports_sustain: true,
+            recommended_roles: vec!["melody".to_string()],
+            synth_timbre: "bowed_high".to_string(),
+            verified_on_steam: true,
+            icon_asset: None,
+        }
+    }
+
+    fn make_pitched_track(notes: Vec<SourceNote>) -> Track {
+        Track {
+            id: "t1".to_string(),
+            name: "Melody".to_string(),
+            source_kind: SourceKind::Pitched,
+            role: TrackRole::Melody,
+            record_order: 1,
+            is_anchor_track: true,
+            muted: false,
+            mapping: TrackMapping {
+                mode: MappingMode::Melody15Key,
+                target_instrument_id: "violin_triumph".to_string(),
+                octave_shift: 0,
+                drum_simplify_level: None,
+                drum_map: None,
+                melody_to_drum_strategy: None,
+            },
+            source_notes: notes,
+        }
+    }
+
+    #[test]
+    fn test_map_melody_15key_dedups_same_time_and_key_by_longest_duration_then_velocity() {
+        let inst = make_sustain_violin();
+        let tuning = TuningConfig {
+            target_key: 0, // C Major: C4=60 -> key 0, C#4=61 snaps to C4 -> key 0, C3=48 folds to C4 -> key 0
+            accidental_policy: AccidentalPolicy::NearestDiatonic,
+        };
+        let track = make_pitched_track(vec![
+            // Anchor high notes at t=200ms so auto octave shift stays at 0
+            SourceNote {
+                time_ms: 200,
+                duration_ms: 200,
+                midi: Some(76), // E5 -> key 9
+                gm_drum: None,
+                velocity: 90,
+            },
+            SourceNote {
+                time_ms: 200,
+                duration_ms: 200,
+                midi: Some(84), // C6 -> key 14
+                gm_drum: None,
+                velocity: 90,
+            },
+            // At t=100ms, three notes all collide on key 0 (C4=60):
+            // 1) short duration, high velocity
+            SourceNote {
+                time_ms: 100,
+                duration_ms: 200,
+                midi: Some(60),
+                gm_drum: None,
+                velocity: 120,
+            },
+            // 2) longest duration (600ms), lower velocity
+            SourceNote {
+                time_ms: 100,
+                duration_ms: 600,
+                midi: Some(61), // snaps to key 0
+                gm_drum: None,
+                velocity: 70,
+            },
+            // 3) tied longest duration (600ms), higher velocity -> MUST WIN
+            SourceNote {
+                time_ms: 100,
+                duration_ms: 600,
+                midi: Some(36), // C2 folds +24 to 60 -> key 0
+                gm_drum: None,
+                velocity: 105,
+            },
+            // Different key at same timestamp must NOT be deduplicated
+            SourceNote {
+                time_ms: 100,
+                duration_ms: 300,
+                midi: Some(64), // E4 -> key 2
+                gm_drum: None,
+                velocity: 90,
+            },
+        ]);
+
+        let report = map_track(&track, &inst, &tuning, 120.0, 35);
+        assert_eq!(report.chosen_octave_shift, 0);
+        assert_eq!(
+            report.events.len(),
+            4,
+            "3 collisions on key 0 at t=100ms must collapse to 1 (+ key 2 at t=100ms + 2 notes at t=200ms)"
+        );
+        assert_eq!(report.mapped_notes, 4);
+        assert!(report.fold_ratio <= 1.0);
+
+        let key0 = report
+            .events
+            .iter()
+            .find(|e| e.time_ms == 100 && e.key_index == 0)
+            .expect("key 0 event");
+        assert_eq!(key0.time_ms, 100);
+        assert_eq!(key0.duration_ms, 600);
+        assert_eq!(key0.velocity, 105);
+        assert_eq!(key0.source_midi, Some(36));
+
+        let key2 = report
+            .events
+            .iter()
+            .find(|e| e.time_ms == 100 && e.key_index == 2)
+            .expect("key 2 event");
+        assert_eq!(key2.duration_ms, 300);
+    }
+
+    #[test]
+    fn test_enforce_sustain_gaps_never_ends_after_next_note_even_under_tight_spacing() {
+        let inst = make_sustain_violin();
+        let tuning = TuningConfig {
+            target_key: 0,
+            accidental_policy: AccidentalPolicy::NearestDiatonic,
+        };
+        // Two notes on same key (C4 -> key 0) only 15ms apart (< 30ms AND < 35ms gap_min_ms),
+        // followed by a third note 50ms later (< 30 + 35ms), followed by a fourth note 1000ms later.
+        let track = make_pitched_track(vec![
+            SourceNote {
+                time_ms: 100,
+                duration_ms: 500,
+                midi: Some(60),
+                gm_drum: None,
+                velocity: 90,
+            },
+            SourceNote {
+                time_ms: 115, // only 15ms after previous!
+                duration_ms: 1200,
+                midi: Some(60),
+                gm_drum: None,
+                velocity: 100,
+            },
+            SourceNote {
+                time_ms: 165, // 50ms after t=115
+                duration_ms: 800,
+                midi: Some(60),
+                gm_drum: None,
+                velocity: 100,
+            },
+            SourceNote {
+                time_ms: 1165, // 1000ms after t=165
+                duration_ms: 500,
+                midi: Some(60),
+                gm_drum: None,
+                velocity: 100,
+            },
+        ]);
+
+        let report = map_track(&track, &inst, &tuning, 120.0, 35);
+        assert_eq!(report.events.len(), 4);
+
+        // Strictly guarantee cur.time_ms + cur.duration_ms <= next.time_ms for ALL pairs
+        for pair in report.events.windows(2) {
+            let cur_end = pair[0].time_ms + pair[0].duration_ms;
+            assert!(
+                cur_end <= pair[1].time_ms,
+                "cur event [{}, {}] must NEVER end after next start {}",
+                pair[0].time_ms,
+                cur_end,
+                pair[1].time_ms
+            );
+        }
+
+        // Exact checks:
+        // Event 0 (100 -> 115, span=15ms): clamped to 15ms so key-up does not cut off event 1
+        assert_eq!(report.events[0].duration_ms, 15);
+        // Event 1 (115 -> 165, span=50ms, gap=35ms): keeps 30ms hold with 20ms gap before 165
+        assert_eq!(report.events[1].duration_ms, 30);
+        // Event 2 (165 -> 1165, span=1000ms, dur=800ms): 165+800+35=1000 <= 1165, stays 800ms
+        assert_eq!(report.events[2].duration_ms, 800);
+        // Event 3 (last): untouched
+        assert_eq!(report.events[3].duration_ms, 500);
+    }
+
+    #[test]
+    fn test_map_melody_15key_defensively_handles_inverted_corrupted_pitch_range() {
+        let mut corrupted_inst = make_sustain_violin();
+        // Corrupted legacy JSON where min_midi_c > max_midi_c (would previously panic in clamp)
+        corrupted_inst.min_midi_c = 84;
+        corrupted_inst.max_midi_c = 60;
+
+        let tuning = TuningConfig {
+            target_key: 0,
+            accidental_policy: AccidentalPolicy::NearestDiatonic,
+        };
+        let track = make_pitched_track(vec![SourceNote {
+            time_ms: 0,
+            duration_ms: 400,
+            midi: Some(72),
+            gm_drum: None,
+            velocity: 96,
+        }]);
+
+        let report = map_track(&track, &corrupted_inst, &tuning, 120.0, 35);
+        assert_eq!(report.events.len(), 1);
+        assert!(report.events[0].key_index < 15);
     }
 }

@@ -36,8 +36,8 @@ use skyduet_platform::scheduler::{
     build_action_timeline, run_timeline_blocking, PlaybackSnapshot, PlaybackState, ScheduledAction,
 };
 use skyduet_platform::storage::{
-    AppLogger, CustomRealmSpot, DrumInstrumentProfile, DrumProfileStore, InstrumentIconStore,
-    ProjectStore, RealmSpotStore, SavedProjectMeta,
+    write_file_atomic, AppLogger, CustomRealmSpot, DrumInstrumentProfile, DrumProfileStore,
+    InstrumentIconStore, ProjectStore, RealmSpotStore, SavedProjectMeta,
 };
 use skyduet_platform::transcriber::{
     default_shared_ai_root, install_runtime_with_shared, is_supported_audio_ext,
@@ -210,12 +210,19 @@ fn save_instrument_sustain_override(
     data_dir: &Path,
     instrument_id: &str,
     supports_sustain: bool,
+    registry: &InstrumentRegistry,
 ) -> Result<(), String> {
+    let trimmed_id = instrument_id.trim();
+    let canonical_id = registry.canonical_id(trimmed_id).unwrap_or(trimmed_id);
     let mut overrides = load_instrument_sustain_overrides(data_dir);
-    overrides.insert(instrument_id.to_string(), supports_sustain);
+    overrides.retain(|k, _| {
+        let tk = k.trim();
+        tk != canonical_id && registry.canonical_id(tk) != Some(canonical_id)
+    });
+    overrides.insert(canonical_id.to_string(), supports_sustain);
     let path = data_dir.join(INSTRUMENT_OVERRIDES_FILENAME);
     let json = serde_json::to_string_pretty(&overrides).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())
+    write_file_atomic(&path, json.as_bytes()).map_err(|e| e.to_string())
 }
 
 fn remove_instrument_sustain_override(
@@ -223,9 +230,13 @@ fn remove_instrument_sustain_override(
     canonical_id: &str,
     registry: &InstrumentRegistry,
 ) -> Result<(), String> {
+    let canonical_id = canonical_id.trim();
     let mut overrides = load_instrument_sustain_overrides(data_dir);
     let before_len = overrides.len();
-    overrides.retain(|k, _| k != canonical_id && registry.canonical_id(k) != Some(canonical_id));
+    overrides.retain(|k, _| {
+        let tk = k.trim();
+        tk != canonical_id && registry.canonical_id(tk) != Some(canonical_id)
+    });
     if overrides.len() == before_len {
         return Ok(());
     }
@@ -237,7 +248,7 @@ fn remove_instrument_sustain_override(
         return Ok(());
     }
     let json = serde_json::to_string_pretty(&overrides).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())
+    write_file_atomic(&path, json.as_bytes()).map_err(|e| e.to_string())
 }
 
 fn builtin_default_sustain(instrument_id: &str) -> Option<bool> {
@@ -567,6 +578,7 @@ pub struct SharedAppState {
     pub hotkey_statuses: Arc<Mutex<Vec<HotkeyRegistrationStatus>>>,
     pub hotkey_shutdown: Arc<AtomicBool>,
     pub overlay_window_lock: Arc<Mutex<()>>,
+    pub config_write_lock: Arc<Mutex<()>>,
     pub data_dir: PathBuf,
     pub ai_shared_dir: Option<PathBuf>,
     pub logger: Arc<AppLogger>,
@@ -612,7 +624,7 @@ impl SharedAppState {
                 }
                 if had_legacy_or_builtin {
                     if let Ok(json) = serde_json::to_string_pretty(&clean_customs) {
-                        let _ = fs::write(&custom_inst_path, json);
+                        let _ = write_file_atomic(&custom_inst_path, json.as_bytes());
                     }
                     logger.info(&format!(
                         "Sanitized custom_instruments.json: stripped built-in/legacy snapshots, kept {} custom instrument(s)",
@@ -622,10 +634,23 @@ impl SharedAppState {
             }
         }
         let sustain_overrides = load_instrument_sustain_overrides(&data_dir);
-        for (inst_id, supports_sustain) in sustain_overrides {
-            if let Some(mut inst) = registry.get(&inst_id).cloned() {
-                apply_sustain_to_profile(&mut inst, supports_sustain);
-                registry.register_custom(inst);
+        // Apply legacy alias entries first so canonical IDs always take precedence on startup.
+        for (inst_id, supports_sustain) in &sustain_overrides {
+            let trimmed = inst_id.trim();
+            if InstrumentRegistry::legacy_alias(trimmed).is_some() {
+                if let Some(mut inst) = registry.get(trimmed).cloned() {
+                    apply_sustain_to_profile(&mut inst, *supports_sustain);
+                    registry.register_custom(inst);
+                }
+            }
+        }
+        for (inst_id, supports_sustain) in &sustain_overrides {
+            let trimmed = inst_id.trim();
+            if InstrumentRegistry::legacy_alias(trimmed).is_none() {
+                if let Some(mut inst) = registry.get(trimmed).cloned() {
+                    apply_sustain_to_profile(&mut inst, *supports_sustain);
+                    registry.register_custom(inst);
+                }
             }
         }
 
@@ -673,6 +698,7 @@ impl SharedAppState {
             hotkey_statuses: Arc::new(Mutex::new(initial_hotkey_statuses)),
             hotkey_shutdown: Arc::new(AtomicBool::new(false)),
             overlay_window_lock: Arc::new(Mutex::new(())),
+            config_write_lock: Arc::new(Mutex::new(())),
             data_dir,
             ai_shared_dir,
             logger,
@@ -802,23 +828,55 @@ fn list_instruments(state: State<'_, SharedAppState>) -> Result<Vec<InstrumentPr
 
 fn register_custom_instrument_in_state(
     state: &SharedAppState,
-    profile: InstrumentProfile,
+    mut profile: InstrumentProfile,
 ) -> Result<Vec<InstrumentProfile>, String> {
-    let inst_id = profile.id.clone();
-    let custom_only = {
-        let reg = state.registry.lock().map_err(|e| e.to_string())?;
-        let mut staged = reg.clone();
-        staged.register_custom(profile.clone());
-        staged.list_custom_only()
-    };
+    let trimmed_id = profile.id.trim().to_string();
+    if trimmed_id.is_empty() {
+        return Err("自定义乐器 ID 不能为空".to_string());
+    }
+    if profile.min_midi_c > profile.max_midi_c {
+        return Err(format!(
+            "自定义乐器音域无效：最低音 minMidiC ({}) 不能高于最高音 maxMidiC ({})",
+            profile.min_midi_c, profile.max_midi_c
+        ));
+    }
+    if profile.max_midi_c > 127 {
+        return Err(format!(
+            "自定义乐器音域无效：最高音 maxMidiC ({}) 超出 MIDI 有效范围 (0..=127)",
+            profile.max_midi_c
+        ));
+    }
+    if let Some(ref pitches) = profile.custom_pitches_c {
+        if pitches.iter().any(|&p| p > 127) {
+            return Err("自定义乐器音高数组包含超出 MIDI 有效范围 (0..=127) 的值".to_string());
+        }
+    }
+    profile.id = trimmed_id.clone();
+    let normalized_lower = trimmed_id.to_ascii_lowercase();
 
-    let custom_path = state.data_dir.join("custom_instruments.json");
-    let json = serde_json::to_string_pretty(&custom_only)
-        .map_err(|e| format!("序列化自定义乐器配置失败: {}", e))?;
-    fs::write(&custom_path, json)
-        .map_err(|e| format!("写入 custom_instruments.json 失败: {}", e))?;
-
+    // Serialize config file read-modify-write under config_write_lock (fixed lock order:
+    // config_write_lock -> registry; never hold registry across disk I/O).
     let all = {
+        let _write_guard = state.config_write_lock.lock().map_err(|e| e.to_string())?;
+        let custom_only = {
+            let reg = state.registry.lock().map_err(|e| e.to_string())?;
+            if reg.is_builtin(&trimmed_id) || reg.is_builtin(&normalized_lower) {
+                return Err(format!(
+                    "不允许使用内置乐器或历史别名 ID '{}' 注册自定义乐器",
+                    trimmed_id
+                ));
+            }
+            let mut staged = reg.clone();
+            staged.register_custom(profile.clone());
+            staged.list_custom_only()
+        };
+
+        let custom_path = state.data_dir.join("custom_instruments.json");
+        let json = serde_json::to_string_pretty(&custom_only)
+            .map_err(|e| format!("序列化自定义乐器配置失败: {}", e))?;
+        write_file_atomic(&custom_path, json.as_bytes())
+            .map_err(|e| format!("写入 custom_instruments.json 失败: {}", e))?;
+
         let mut reg = state.registry.lock().map_err(|e| e.to_string())?;
         reg.register_custom(profile);
         reg.list().into_iter().cloned().collect::<Vec<_>>()
@@ -826,7 +884,7 @@ fn register_custom_instrument_in_state(
 
     state
         .logger
-        .info(&format!("Registered custom instrument: {}", inst_id));
+        .info(&format!("Registered custom instrument: {}", trimmed_id));
     Ok(all)
 }
 
@@ -851,41 +909,50 @@ fn update_instrument_sustain_in_state(
     instrument_id: &str,
     supports_sustain: bool,
 ) -> Result<Vec<InstrumentProfile>, String> {
-    let (resolved_id, is_builtin, updated_profile, custom_only, staged_reg) = {
-        let reg = state.registry.lock().map_err(|e| e.to_string())?;
-        let mut inst = reg
-            .get(instrument_id)
-            .cloned()
-            .ok_or_else(|| format!("未找到乐器: {}", instrument_id))?;
-        let resolved_id = inst.id.clone();
-        let is_builtin = reg.is_builtin(&resolved_id);
-        apply_sustain_to_profile(&mut inst, supports_sustain);
-        let mut staged = reg.clone();
-        staged.register_custom(inst.clone());
-        let custom_only = staged.list_custom_only();
-        (resolved_id, is_builtin, inst, custom_only, staged)
-    };
+    let (resolved_id, reverted_to_default, all) = {
+        // Serialize override/custom config disk updates (fixed lock order: config_write_lock -> registry;
+        // registry is released before any disk I/O).
+        let _write_guard = state.config_write_lock.lock().map_err(|e| e.to_string())?;
+        let (resolved_id, is_builtin, updated_profile, custom_only, staged_reg) = {
+            let reg = state.registry.lock().map_err(|e| e.to_string())?;
+            let mut inst = reg
+                .get(instrument_id)
+                .cloned()
+                .ok_or_else(|| format!("未找到乐器: {}", instrument_id))?;
+            let resolved_id = inst.id.clone();
+            let is_builtin = reg.is_builtin(&resolved_id);
+            apply_sustain_to_profile(&mut inst, supports_sustain);
+            let mut staged = reg.clone();
+            staged.register_custom(inst.clone());
+            let custom_only = staged.list_custom_only();
+            (resolved_id, is_builtin, inst, custom_only, staged)
+        };
 
-    let reverted_to_default =
-        is_builtin && builtin_default_sustain(&resolved_id) == Some(supports_sustain);
+        let reverted_to_default =
+            is_builtin && builtin_default_sustain(&resolved_id) == Some(supports_sustain);
 
-    if reverted_to_default {
-        remove_instrument_sustain_override(&state.data_dir, &resolved_id, &staged_reg)?;
-    } else {
-        save_instrument_sustain_override(&state.data_dir, &resolved_id, supports_sustain)?;
-        if !is_builtin {
-            let custom_path = state.data_dir.join("custom_instruments.json");
-            let json = serde_json::to_string_pretty(&custom_only)
-                .map_err(|e| format!("序列化自定义乐器配置失败: {}", e))?;
-            fs::write(&custom_path, json)
-                .map_err(|e| format!("写入 custom_instruments.json 失败: {}", e))?;
+        if reverted_to_default {
+            remove_instrument_sustain_override(&state.data_dir, &resolved_id, &staged_reg)?;
+        } else {
+            save_instrument_sustain_override(
+                &state.data_dir,
+                &resolved_id,
+                supports_sustain,
+                &staged_reg,
+            )?;
+            if !is_builtin {
+                let custom_path = state.data_dir.join("custom_instruments.json");
+                let json = serde_json::to_string_pretty(&custom_only)
+                    .map_err(|e| format!("序列化自定义乐器配置失败: {}", e))?;
+                write_file_atomic(&custom_path, json.as_bytes())
+                    .map_err(|e| format!("写入 custom_instruments.json 失败: {}", e))?;
+            }
         }
-    }
 
-    let all = {
         let mut reg = state.registry.lock().map_err(|e| e.to_string())?;
         reg.register_custom(updated_profile);
-        reg.list().into_iter().cloned().collect::<Vec<_>>()
+        let all = reg.list().into_iter().cloned().collect::<Vec<_>>();
+        (resolved_id, reverted_to_default, all)
     };
 
     if reverted_to_default {
@@ -1069,7 +1136,7 @@ fn save_settings_in_state(
 ) -> Result<AppSettings, String> {
     let path = state.data_dir.join("settings.json");
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())?;
+    write_file_atomic(&path, json.as_bytes()).map_err(|e| e.to_string())?;
 
     {
         let mut guard = state.settings.lock().map_err(|e| e.to_string())?;
@@ -1169,13 +1236,10 @@ async fn import_score_base64(
             }
         }
 
-        // Importing a new file starts a fresh local library entry
-        if let Ok(mut id_guard) = st.active_project_id.lock() {
-            *id_guard = None;
-        }
+        // Importing a new file starts a fresh local library entry without mutating active state before disk save.
         st.logger
             .info(&format!("Imported score file: {}", filename));
-        analyze_and_store(&app, project, None, &st)
+        analyze_and_store_new(&app, project, &st)
     })
     .await
     .map_err(|e| format!("导入谱面任务异常: {}", e))?
@@ -1216,6 +1280,53 @@ async fn split_track_cmd(
     .map_err(|e| format!("拆轨任务异常: {}", e))?
 }
 
+fn next_unique_track_id(tracks: &[Track], prefix: &str) -> String {
+    let existing: std::collections::HashSet<&str> = tracks.iter().map(|t| t.id.as_str()).collect();
+    let prefix_with_sep = format!("{}_", prefix);
+    let max_existing = tracks
+        .iter()
+        .filter_map(|t| t.id.strip_prefix(&prefix_with_sep))
+        .filter_map(|rest| rest.parse::<usize>().ok())
+        .max()
+        .unwrap_or(0);
+    let mut suffix = max_existing.max(tracks.len()) + 1;
+    loop {
+        let candidate = format!("{}_{}", prefix, suffix);
+        if !existing.contains(candidate.as_str()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn duplicate_track_in_project(project: &mut SkyDuetProject, track_id: &str) {
+    if let Some(src) = project.tracks.iter().find(|t| t.id == track_id).cloned() {
+        let prefix = format!("{}_copy", src.id);
+        let new_id = next_unique_track_id(&project.tracks, &prefix);
+        let new_name = format!("{} (副本)", src.name);
+        let copy = duplicate_track(&src, &new_id, &new_name);
+        project.tracks.push(copy);
+    }
+}
+
+fn merge_tracks_in_project(
+    project: &mut SkyDuetProject,
+    track_ids: &[String],
+) -> Result<(), String> {
+    let refs: Vec<&Track> = project
+        .tracks
+        .iter()
+        .filter(|t| track_ids.contains(&t.id))
+        .collect();
+    if refs.len() >= 2 {
+        let new_id = next_unique_track_id(&project.tracks, "merged");
+        let merged = merge_tracks(&refs, &new_id, "合并轨道")?;
+        project.tracks.retain(|t| !track_ids.contains(&t.id));
+        project.tracks.insert(0, merged);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn duplicate_track_cmd(
     app: AppHandle,
@@ -1226,12 +1337,7 @@ async fn duplicate_track_cmd(
     let st = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut updated = project;
-        if let Some(src) = updated.tracks.iter().find(|t| t.id == track_id).cloned() {
-            let new_id = format!("{}_copy_{}", src.id, updated.tracks.len() + 1);
-            let new_name = format!("{} (副本)", src.name);
-            let copy = duplicate_track(&src, &new_id, &new_name);
-            updated.tracks.push(copy);
-        }
+        duplicate_track_in_project(&mut updated, &track_id);
         analyze_and_store(&app, updated, None, &st)
     })
     .await
@@ -1248,20 +1354,7 @@ async fn merge_tracks_cmd(
     let st = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut updated = project;
-        let refs: Vec<&Track> = updated
-            .tracks
-            .iter()
-            .filter(|t| track_ids.contains(&t.id))
-            .collect();
-        if refs.len() >= 2 {
-            let merged = merge_tracks(
-                &refs,
-                &format!("merged_{}", updated.tracks.len() + 1),
-                "合并轨道",
-            );
-            updated.tracks.retain(|t| !track_ids.contains(&t.id));
-            updated.tracks.insert(0, merged);
-        }
+        merge_tracks_in_project(&mut updated, &track_ids)?;
         analyze_and_store(&app, updated, None, &st)
     })
     .await
@@ -1345,11 +1438,15 @@ async fn toggle_project_favorite(
     .map_err(|e| format!("切换工程收藏状态任务异常: {}", e))?
 }
 
-fn rename_saved_project_in_state(
+fn rename_saved_project_in_state_inner<F>(
     state: &SharedAppState,
     project_id: &str,
     new_title: &str,
-) -> Result<RenameProjectResponse, String> {
+    after_analysis: F,
+) -> Result<RenameProjectResponse, String>
+where
+    F: FnOnce(),
+{
     let (renamed_project, updated_meta, projects) = state
         .project_store
         .rename_project(project_id, new_title)
@@ -1364,15 +1461,20 @@ fn rename_saved_project_in_state(
 
     let active_analysis = if is_active {
         let analysis = build_project_analysis(renamed_project, state)?;
-        {
-            let mut guard = state.active_project.lock().map_err(|e| e.to_string())?;
-            *guard = Some(analysis.project.clone());
+        after_analysis();
+
+        // Re-check active_project_id under consistent lock order
+        // (active_project_id -> active_project -> active_analysis) to prevent TOCTOU overwrite.
+        let id_guard = state.active_project_id.lock().map_err(|e| e.to_string())?;
+        if id_guard.as_deref() == Some(updated_meta.id.as_str()) {
+            let mut proj_guard = state.active_project.lock().map_err(|e| e.to_string())?;
+            let mut analysis_guard = state.active_analysis.lock().map_err(|e| e.to_string())?;
+            *proj_guard = Some(analysis.project.clone());
+            *analysis_guard = Some(analysis.clone());
+            Some(analysis)
+        } else {
+            None
         }
-        {
-            let mut guard = state.active_analysis.lock().map_err(|e| e.to_string())?;
-            *guard = Some(analysis.clone());
-        }
-        Some(analysis)
     } else {
         None
     };
@@ -1381,6 +1483,14 @@ fn rename_saved_project_in_state(
         projects,
         active_analysis,
     })
+}
+
+fn rename_saved_project_in_state(
+    state: &SharedAppState,
+    project_id: &str,
+    new_title: &str,
+) -> Result<RenameProjectResponse, String> {
+    rename_saved_project_in_state_inner(state, project_id, new_title, || {})
 }
 
 #[tauri::command]
@@ -2079,45 +2189,65 @@ fn build_project_analysis(
     })
 }
 
+enum ActiveProjectIdTarget {
+    ReuseActive,
+    ForceNew,
+    Explicit(String),
+}
+
+fn analyze_project_for_state_with_target(
+    project: SkyDuetProject,
+    target: ActiveProjectIdTarget,
+    state: &SharedAppState,
+) -> Result<ProjectAnalysisResponse, String> {
+    let res = build_project_analysis(project, state)?;
+
+    // Snapshot target project ID BEFORE disk I/O (never hold state locks across disk I/O).
+    let target_id = match target {
+        ActiveProjectIdTarget::Explicit(id) => Some(id),
+        ActiveProjectIdTarget::ForceNew => None,
+        ActiveProjectIdTarget::ReuseActive => state
+            .active_project_id
+            .lock()
+            .map_err(|e| e.to_string())?
+            .clone(),
+    };
+
+    // Persist to disk FIRST so failed writes never corrupt in-memory active state, and
+    // active_project_id / active_project / active_analysis are committed atomically together.
+    let meta = state
+        .project_store
+        .save_project(target_id.as_deref(), &res.project, &res.best_key_name)
+        .map_err(|e| {
+            let msg = format!("保存工程到磁盘失败: {}", e);
+            state.logger.warn(&msg);
+            msg
+        })?;
+
+    // Commit all three active state fields atomically under the exact same fixed lock order
+    // (active_project_id -> active_project -> active_analysis) as rename_saved_project_in_state.
+    {
+        let mut id_guard = state.active_project_id.lock().map_err(|e| e.to_string())?;
+        let mut proj_guard = state.active_project.lock().map_err(|e| e.to_string())?;
+        let mut analysis_guard = state.active_analysis.lock().map_err(|e| e.to_string())?;
+        *id_guard = Some(meta.id);
+        *proj_guard = Some(res.project.clone());
+        *analysis_guard = Some(res.clone());
+    }
+
+    Ok(res)
+}
+
 fn analyze_project_for_state(
     project: SkyDuetProject,
     explicit_project_id: Option<String>,
     state: &SharedAppState,
 ) -> Result<ProjectAnalysisResponse, String> {
-    let res = build_project_analysis(project, state)?;
-
-    if let Ok(mut guard) = state.active_project.lock() {
-        *guard = Some(res.project.clone());
-    }
-    if let Ok(mut guard) = state.active_analysis.lock() {
-        *guard = Some(res.clone());
-    }
-
-    let target_id = explicit_project_id.or_else(|| {
-        state
-            .active_project_id
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
-    });
-
-    match state
-        .project_store
-        .save_project(target_id.as_deref(), &res.project, &res.best_key_name)
-    {
-        Ok(meta) => {
-            if let Ok(mut id_guard) = state.active_project_id.lock() {
-                *id_guard = Some(meta.id);
-            }
-        }
-        Err(e) => {
-            state
-                .logger
-                .warn(&format!("Failed to auto-persist project: {}", e));
-        }
-    }
-
-    Ok(res)
+    let target = match explicit_project_id {
+        Some(id) => ActiveProjectIdTarget::Explicit(id),
+        None => ActiveProjectIdTarget::ReuseActive,
+    };
+    analyze_project_for_state_with_target(project, target, state)
 }
 
 fn analyze_and_store(
@@ -2127,6 +2257,17 @@ fn analyze_and_store(
     state: &SharedAppState,
 ) -> Result<ProjectAnalysisResponse, String> {
     let res = analyze_project_for_state(project, explicit_project_id, state)?;
+    let _ = app.emit("skyduet://project-updated", &res);
+    Ok(res)
+}
+
+fn analyze_and_store_new(
+    app: &AppHandle,
+    project: SkyDuetProject,
+    state: &SharedAppState,
+) -> Result<ProjectAnalysisResponse, String> {
+    let res =
+        analyze_project_for_state_with_target(project, ActiveProjectIdTarget::ForceNew, state)?;
     let _ = app.emit("skyduet://project-updated", &res);
     Ok(res)
 }
@@ -3335,10 +3476,7 @@ fn spawn_audio_transcribe_task(
                     }
 
                     let state = app.state::<SharedAppState>();
-                    if let Ok(mut id_guard) = state.active_project_id.lock() {
-                        *id_guard = None;
-                    }
-                    analyze_and_store(&app, project, None, &state)
+                    analyze_and_store_new(&app, project, &state)
                 })();
 
                 match import_result {
@@ -4324,8 +4462,9 @@ mod tests {
             );
         }
 
-        save_instrument_sustain_override(&dir, "ocarina", true).unwrap();
-        save_instrument_sustain_override(&dir, "drum_fortune", true).unwrap();
+        let reg_snap = state.registry.lock().unwrap().clone();
+        save_instrument_sustain_override(&dir, "ocarina", true, &reg_snap).unwrap();
+        save_instrument_sustain_override(&dir, "drum_fortune", true, &reg_snap).unwrap();
 
         let reloaded = SharedAppState::new(dir.clone());
         let reg = reloaded.registry.lock().unwrap();
@@ -4946,7 +5085,8 @@ mod tests {
         );
 
         // 5. Existing manual override stays intact across auto-sampling and can be cleared back to default
-        save_instrument_sustain_override(&dir, "ocarina", true).unwrap();
+        let reg_for_save = state.registry.lock().unwrap().clone();
+        save_instrument_sustain_override(&dir, "ocarina", true, &reg_for_save).unwrap();
         let reloaded = SharedAppState::new(dir.clone());
         let (_, eff) = apply_auto_sampler_outcome(
             &reloaded,
@@ -5766,5 +5906,404 @@ mod tests {
             ),
             PathBuf::from(r"C:\Temp\skyduet-smoke-data")
         );
+    }
+
+    #[test]
+    fn test_save_instrument_sustain_override_strips_stale_legacy_alias_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_alias_override_cleanup_test_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Plant BOTH bare stale legacy alias (`drum_large`: true, which sorts AFTER `drum_fortune`
+        // in BTreeMap!) AND whitespace-padded legacy alias (` drum_large `: true) alongside
+        // canonical (`drum_fortune`: false).
+        // Previously, single-pass BTreeMap iteration applied `drum_large` AFTER `drum_fortune` on restart!
+        let stale_json = r#"{
+  "drum_fortune": false,
+  "drum_large": true,
+  " drum_large ": true
+}"#;
+        fs::write(dir.join(INSTRUMENT_OVERRIDES_FILENAME), stale_json).unwrap();
+
+        // Even before saving, startup must prioritize canonical `drum_fortune` over stale `drum_large`.
+        let boot_state = SharedAppState::new(dir.clone());
+        assert!(
+            !boot_state
+                .registry
+                .lock()
+                .unwrap()
+                .get("drum_fortune")
+                .unwrap()
+                .supports_sustain,
+            "canonical override must take precedence over stale legacy alias on startup"
+        );
+
+        // Saving `drum_fortune` must strip both bare `drum_large` and whitespace ` drum_large `.
+        let reg_snap = boot_state.registry.lock().unwrap().clone();
+        save_instrument_sustain_override(&dir, "drum_fortune", false, &reg_snap).unwrap();
+        let after_save = load_instrument_sustain_overrides(&dir);
+        assert_eq!(after_save.get("drum_fortune"), Some(&false));
+        assert!(
+            !after_save.keys().any(|k| k.trim() == "drum_large"),
+            "saving canonical drum_fortune must remove stale drum_large alias keys (bare and whitespace)"
+        );
+
+        // Also test saving via legacy alias `drum_large` canonicalizes to `drum_fortune` without leaving `drum_large`
+        save_instrument_sustain_override(&dir, "drum_large", true, &reg_snap).unwrap();
+        let after_alias_save = load_instrument_sustain_overrides(&dir);
+        assert_eq!(after_alias_save.get("drum_fortune"), Some(&true));
+        assert!(!after_alias_save.contains_key("drum_large"));
+
+        let restarted = SharedAppState::new(dir.clone());
+        assert!(
+            restarted
+                .registry
+                .lock()
+                .unwrap()
+                .get("drum_fortune")
+                .unwrap()
+                .supports_sustain
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_register_custom_instrument_rejects_builtin_alias_and_invalid_pitch_range() {
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_custom_inst_validation_test_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+
+        let base_profile = |id: &str, min_midi_c: u8, max_midi_c: u8| InstrumentProfile {
+            id: id.to_string(),
+            name_zh: "测试乐器".to_string(),
+            name_en: "Test Instrument".to_string(),
+            archetype: InstrumentArchetype::Melody15KeyNonsustain,
+            key_count: 15,
+            base_octave: 4,
+            min_midi_c,
+            max_midi_c,
+            supports_sustain: false,
+            recommended_roles: vec!["melody".to_string()],
+            synth_timbre: "plucked_warm".to_string(),
+            verified_on_steam: false,
+            icon_asset: None,
+            custom_pitches_c: None,
+        };
+
+        // 1. Empty / whitespace ID rejected
+        assert!(register_custom_instrument_in_state(&state, base_profile("", 60, 84)).is_err());
+        assert!(
+            register_custom_instrument_in_state(&state, base_profile("   \t ", 60, 84)).is_err()
+        );
+
+        // 2. Built-in IDs and legacy aliases rejected (including whitespace/case variants)
+        for forbidden in [
+            "piano_standard",
+            " piano_standard ",
+            "PIANO_STANDARD",
+            "drum_fortune",
+            "drum_large",
+            "piano_rhythm",
+            "harp_bass",
+            "synth_keyboard",
+            "oboe",
+        ] {
+            let err = register_custom_instrument_in_state(&state, base_profile(forbidden, 60, 84))
+                .expect_err(&format!(
+                    "built-in or alias id '{}' must be rejected",
+                    forbidden
+                ));
+            assert!(
+                err.contains("内置") || err.contains("别名"),
+                "unexpected error for '{}': {}",
+                forbidden,
+                err
+            );
+        }
+
+        // 3. Invalid pitch ranges rejected (min > max, max > 127, custom_pitches_c > 127)
+        assert!(register_custom_instrument_in_state(
+            &state,
+            base_profile("custom_inverted", 84, 60)
+        )
+        .is_err());
+        assert!(register_custom_instrument_in_state(
+            &state,
+            base_profile("custom_over_127", 60, 128)
+        )
+        .is_err());
+        let mut bad_pitches = base_profile("custom_pitches_over_127", 60, 84);
+        bad_pitches.custom_pitches_c = Some(vec![60, 128]);
+        assert!(register_custom_instrument_in_state(&state, bad_pitches).is_err());
+
+        // Neither disk nor memory should have been polluted by any failed registration
+        assert!(!dir.join("custom_instruments.json").exists());
+        assert!(state.registry.lock().unwrap().list_custom_only().is_empty());
+
+        // 4. Valid custom instrument succeeds (with ID trimmed)
+        let all = register_custom_instrument_in_state(
+            &state,
+            base_profile("  custom_lyre_valid  ", 60, 84),
+        )
+        .expect("valid custom instrument should register");
+        assert!(all.iter().any(|p| p.id == "custom_lyre_valid"));
+        assert!(dir.join("custom_instruments.json").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rename_saved_project_toctou_race_preserves_newly_switched_active_project() {
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_rename_toctou_test_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+
+        let demo_bytes = build_demo_midi_bytes();
+        let proj_a = MidiImporter
+            .import_bytes("Song A Original", &demo_bytes)
+            .unwrap();
+        let proj_b = MidiImporter
+            .import_bytes("Song B Active", &demo_bytes)
+            .unwrap();
+
+        state
+            .project_store
+            .save_project(Some("proj_b"), &proj_b, "F")
+            .unwrap();
+        analyze_project_for_state(proj_a, Some("proj_a".to_string()), &state).unwrap();
+
+        // Simulate the exact TOCTOU race: proj_a was active when rename started,
+        // then BEFORE rename commits active_project/active_analysis, the user switches to proj_b.
+        let state_for_hook = state.clone();
+        let proj_b_for_hook = proj_b.clone();
+        let resp =
+            rename_saved_project_in_state_inner(&state, "proj_a", "Song A Renamed", move || {
+                analyze_project_for_state(
+                    proj_b_for_hook,
+                    Some("proj_b".to_string()),
+                    &state_for_hook,
+                )
+                .unwrap();
+            })
+            .unwrap();
+
+        // Rename MUST NOT overwrite proj_b and MUST return active_analysis: None
+        assert!(
+            resp.active_analysis.is_none(),
+            "stale rename must return active_analysis=None after active_project_id switched"
+        );
+        assert_eq!(
+            state.active_project_id.lock().unwrap().as_deref(),
+            Some("proj_b")
+        );
+        assert_eq!(
+            state
+                .active_project
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .meta
+                .title,
+            "Song B Active"
+        );
+        assert_eq!(
+            state
+                .active_analysis
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .project
+                .meta
+                .title,
+            "Song B Active"
+        );
+
+        // Meanwhile, proj_a's rename on disk and in projects list succeeded cleanly
+        assert_eq!(
+            state
+                .project_store
+                .load_project("proj_a")
+                .unwrap()
+                .meta
+                .title,
+            "Song A Renamed"
+        );
+        assert_eq!(
+            resp.projects
+                .iter()
+                .find(|m| m.id == "proj_a")
+                .unwrap()
+                .title,
+            "Song A Renamed"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_duplicate_and_merge_tracks_collision_free_ids_and_percussion_safety() {
+        let demo_bytes = build_demo_midi_bytes();
+        let mut proj = MidiImporter
+            .import_bytes("Track Ops Test", &demo_bytes)
+            .unwrap();
+        // Demo has 3 tracks: [0]=Piano(Pitched), [1]=Drum(GmPercussion), [2]=Violin(Pitched)
+        assert_eq!(proj.tracks.len(), 3);
+        let piano_id = proj.tracks[0].id.clone();
+        let drum_id = proj.tracks[1].id.clone();
+        let violin_id = proj.tracks[2].id.clone();
+
+        // 1. Duplicate -> delete another track -> duplicate again MUST NOT collide on track.id!
+        duplicate_track_in_project(&mut proj, &piano_id);
+        let first_copy_id = proj.tracks.last().unwrap().id.clone();
+        proj.tracks.retain(|t| t.id != violin_id);
+        duplicate_track_in_project(&mut proj, &piano_id);
+        let second_copy_id = proj.tracks.last().unwrap().id.clone();
+        assert_ne!(
+            first_copy_id, second_copy_id,
+            "duplicate -> delete -> duplicate must never produce duplicate track IDs"
+        );
+        let unique_ids: std::collections::HashSet<&str> =
+            proj.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(unique_ids.len(), proj.tracks.len());
+
+        // 2. Merging a mix of Pitched and GmPercussion MUST return Err and leave tracks untouched
+        let before_failed_merge = proj.tracks.clone();
+        let err = merge_tracks_in_project(&mut proj, &[piano_id.clone(), drum_id.clone()])
+            .expect_err("merging pitched + percussion must error");
+        assert!(err.contains("打击乐"));
+        assert_eq!(proj.tracks, before_failed_merge);
+
+        // 3. Duplicate drum track and merge two GmPercussion tracks -> preserves GmPercussion & drum instrument
+        duplicate_track_in_project(&mut proj, &drum_id);
+        let drum_copy_id = proj.tracks.last().unwrap().id.clone();
+        let orig_drum_inst = proj
+            .tracks
+            .iter()
+            .find(|t| t.id == drum_id)
+            .unwrap()
+            .mapping
+            .target_instrument_id
+            .clone();
+        let orig_drum_note_count = proj
+            .tracks
+            .iter()
+            .find(|t| t.id == drum_id)
+            .unwrap()
+            .source_notes
+            .len();
+
+        merge_tracks_in_project(&mut proj, &[drum_id, drum_copy_id])
+            .expect("merging two percussion tracks must succeed");
+        let merged_drum = &proj.tracks[0];
+        assert_eq!(
+            merged_drum.source_kind,
+            skyduet_core::model::SourceKind::GmPercussion
+        );
+        assert_eq!(merged_drum.mapping.mode, MappingMode::GmDrum8Key);
+        assert_eq!(merged_drum.mapping.target_instrument_id, orig_drum_inst);
+        assert_eq!(merged_drum.source_notes.len(), orig_drum_note_count * 2);
+
+        // 4. Subsequent merge of two pitched tracks produces a distinct monotonic merged ID
+        let first_merged_id = merged_drum.id.clone();
+        merge_tracks_in_project(&mut proj, &[piano_id, first_copy_id])
+            .expect("merging two pitched tracks must succeed");
+        assert_ne!(proj.tracks[0].id, first_merged_id);
+        let final_unique_ids: std::collections::HashSet<&str> =
+            proj.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(final_unique_ids.len(), proj.tracks.len());
+    }
+
+    #[test]
+    fn test_analyze_project_for_state_atomic_commit_and_failed_save_preserves_active_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_active_atomicity_test_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+
+        let demo_bytes = build_demo_midi_bytes();
+        let proj_a = MidiImporter.import_bytes("Song A", &demo_bytes).unwrap();
+        let proj_b = MidiImporter.import_bytes("Song B", &demo_bytes).unwrap();
+
+        analyze_project_for_state(proj_a, Some("proj_a".to_string()), &state).unwrap();
+
+        // 1. Failed save_project (e.g. invalid ID or blocked target path) must return Err and leave
+        // (active_project_id, active_project, active_analysis) completely untouched and consistent!
+        fs::create_dir_all(dir.join("projects").join("proj_blocked.skyduet")).unwrap();
+        let err =
+            analyze_project_for_state(proj_b.clone(), Some("proj_blocked".to_string()), &state)
+                .expect_err("failed save_project must propagate error");
+        assert!(err.contains("保存工程到磁盘失败"));
+        assert_eq!(
+            state.active_project_id.lock().unwrap().as_deref(),
+            Some("proj_a")
+        );
+        assert_eq!(
+            state
+                .active_project
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .meta
+                .title,
+            "Song A"
+        );
+        assert_eq!(
+            state
+                .active_analysis
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .project
+                .meta
+                .title,
+            "Song A"
+        );
+
+        // 2. Concurrent analyze_project_for_state(proj_b) and rename_saved_project_in_state(proj_a)
+        // must NEVER leave (active_project_id, active_project, active_analysis) mismatched!
+        let s1 = state.clone();
+        let s2 = state.clone();
+        let pb = proj_b.clone();
+        let t1 = thread::spawn(move || {
+            for i in 0..10 {
+                let _ = rename_saved_project_in_state(&s1, "proj_a", &format!("Song A v{}", i));
+            }
+        });
+        let t2 = thread::spawn(move || {
+            for _ in 0..10 {
+                let _ = analyze_project_for_state(pb.clone(), Some("proj_b".to_string()), &s2);
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        // Read all three atomically under the canonical lock order and verify complete consistency
+        let id = state.active_project_id.lock().unwrap().clone();
+        let proj = state.active_project.lock().unwrap().clone().unwrap();
+        let analysis = state.active_analysis.lock().unwrap().clone().unwrap();
+        assert_eq!(proj.meta.title, analysis.project.meta.title);
+        match id.as_deref() {
+            Some("proj_b") => assert_eq!(proj.meta.title, "Song B"),
+            Some("proj_a") => assert!(proj.meta.title.starts_with("Song A")),
+            other => panic!("unexpected active_project_id: {:?}", other),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

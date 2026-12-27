@@ -12,6 +12,7 @@ pub use sampler::{
     run_auto_sampler, run_auto_sampler_with_options, run_auto_sampler_with_progress,
     AutoSampleResult, AutoSamplerOptions, SamplerProgressEvent,
 };
+pub use storage::write_file_atomic;
 pub use transcriber::probe_status_fast_for_diagnostics;
 
 #[cfg(test)]
