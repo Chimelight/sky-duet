@@ -496,4 +496,389 @@ describe("Issue #57: i18n error unification and en-US overlay zero-Chinese regre
       );
     });
   });
+
+  it("preserves English structured overlay banner when onCalibrateKey or onStartTrack emits a banner and then rejects with Chinese Rust Err (#66)", async () => {
+    const onCalibrateKey = vi.fn().mockImplementation(async () => {
+      for (const cb of mocks.bannerListeners) {
+        cb({
+          text: "未检测到游戏音频（峰值 0.0001），请确认输出设备正确且游戏未静音",
+          tone: "danger",
+          code: "calibrate_silent_audio",
+          params: { peak: "0.0001" },
+        });
+      }
+      throw new Error("未检测到游戏音频（峰值 0.0001），请确认输出设备正确且游戏未静音");
+    });
+
+    const onStartTrack = vi.fn().mockImplementation(async () => {
+      for (const cb of mocks.bannerListeners) {
+        cb({
+          text: "无法切换至 Sky.exe 窗口，请确认游戏已启动且权限一致",
+          tone: "danger",
+          code: "focus_target_failed",
+          params: { process: "Sky.exe" },
+        });
+      }
+      throw new Error("无法切换至 Sky.exe 窗口，请确认游戏已启动且权限一致");
+    });
+
+    render(
+      <I18nProvider localeMode="en-US">
+        <OverlayView
+          analysis={SAMPLE_ANALYSIS}
+          instruments={[SAMPLE_PIANO]}
+          settings={makeSettings("en-US")}
+          snapshot={{
+            state: "idle",
+            trackName: "",
+            instrumentName: "",
+            currentMs: 0,
+            totalMs: 30_000,
+            speed: 1,
+            activeKeys: [],
+            statusMessage: "待机中",
+            statusCode: "idle",
+          }}
+          isStandaloneWindow={true}
+          enableGlobalHotkeys={false}
+          onCloseOverlay={vi.fn()}
+          onCalibrateKey={onCalibrateKey}
+          onStartTrack={onStartTrack}
+          onTogglePause={vi.fn()}
+          onEmergencyStop={vi.fn()}
+          onChangeOffset={vi.fn()}
+        />
+      </I18nProvider>
+    );
+
+    await waitFor(() => {
+      expect(mocks.bannerListeners.size).toBeGreaterThan(0);
+    });
+
+    // 1. Calibration failure: structured banner preserved, raw Chinese Err NOT overwriting it
+    fireEvent.click(screen.getByRole("button", { name: /Calibrate/i }));
+    const calBanner = await screen.findByTestId("overlay-banner");
+    expect(calBanner).toHaveAttribute("data-tone", "danger");
+    expect(calBanner).toHaveTextContent(
+      "No game audio detected (peak 0.0001); verify output device and unmute the game"
+    );
+    expect(calBanner.textContent).not.toMatch(CJK_RE);
+
+    // 2. Playback start failure: focus_target_failed structured banner preserved with zero CJK
+    fireEvent.click(screen.getByTestId("overlay-primary-play-btn"));
+    await waitFor(() => {
+      const playBanner = screen.getByTestId("overlay-banner");
+      expect(playBanner).toHaveAttribute("data-tone", "danger");
+      expect(playBanner).toHaveTextContent(
+        "Could not focus Sky.exe; check that the game is running with matching privileges"
+      );
+      expect(playBanner.textContent).not.toMatch(CJK_RE);
+    });
+  });
+
+  it("falls back to localized English generic error on raw Chinese rejection without banner, while preserving IpcTimeoutError message (#66)", async () => {
+    const onCalibrateKey = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("底层的中文错误信息"))
+      .mockRejectedValueOnce(new IpcTimeoutError("calibrate_scene_key", 12_000));
+    const onStartTrack = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("后台演奏启动异常：中文详情"));
+
+    render(
+      <I18nProvider localeMode="en-US">
+        <OverlayView
+          analysis={SAMPLE_ANALYSIS}
+          instruments={[SAMPLE_PIANO]}
+          settings={makeSettings("en-US")}
+          snapshot={{
+            state: "idle",
+            trackName: "",
+            instrumentName: "",
+            currentMs: 0,
+            totalMs: 30_000,
+            speed: 1,
+            activeKeys: [],
+            statusMessage: "待机中",
+            statusCode: "idle",
+          }}
+          isStandaloneWindow={true}
+          enableGlobalHotkeys={false}
+          onCloseOverlay={vi.fn()}
+          onCalibrateKey={onCalibrateKey}
+          onStartTrack={onStartTrack}
+          onTogglePause={vi.fn()}
+          onEmergencyStop={vi.fn()}
+          onChangeOffset={vi.fn()}
+        />
+      </I18nProvider>
+    );
+
+    await waitFor(() => {
+      expect(mocks.bannerListeners.size).toBeGreaterThan(0);
+    });
+
+    // Raw Chinese error on calibrate without structured banner -> English generic fallback
+    fireEvent.click(screen.getByRole("button", { name: /Calibrate/i }));
+    await waitFor(() => {
+      const banner = screen.getByTestId("overlay-banner");
+      expect(banner).toHaveTextContent(
+        "Calibration failed; check your audio device and game window"
+      );
+      expect(banner.textContent).not.toMatch(CJK_RE);
+    });
+
+    // IpcTimeoutError on calibrate -> localized English timeout message preserved
+    fireEvent.click(screen.getByRole("button", { name: /Calibrate/i }));
+    await waitFor(() => {
+      const banner = screen.getByTestId("overlay-banner");
+      expect(banner).toHaveTextContent(
+        "Calibration failed: Request timed out (calibrate_scene_key, waited 12s). Please retry."
+      );
+      expect(banner.textContent).not.toMatch(CJK_RE);
+    });
+
+    // Raw Chinese error on startTrack without structured banner -> English generic fallback
+    fireEvent.click(screen.getByTestId("overlay-primary-play-btn"));
+    await waitFor(() => {
+      const banner = screen.getByTestId("overlay-banner");
+      expect(banner).toHaveTextContent(
+        "Playback action failed; check the game window and project state"
+      );
+      expect(banner.textContent).not.toMatch(CJK_RE);
+    });
+  });
+
+  it("never lets unrelated background banners or transport errors suppress calibration/playback errors (#66)", async () => {
+    const onCalibrateKey = vi
+      .fn()
+      // Unrelated overlay_recovered banner arrives during calibration failure -> must NOT suppress failure
+      .mockImplementationOnce(async () => {
+        for (const cb of mocks.bannerListeners) {
+          cb({
+            text: "悬浮窗已恢复并解除点击穿透",
+            tone: "info",
+            code: "overlay_recovered",
+          });
+        }
+        throw new Error("未预期的中文异常");
+      })
+      // Even if a calibration banner arrived earlier, IpcTimeoutError must ALWAYS surface
+      .mockImplementationOnce(async () => {
+        for (const cb of mocks.bannerListeners) {
+          cb({
+            text: "未检测到游戏音频",
+            tone: "danger",
+            code: "calibrate_silent_audio",
+            params: { peak: "0.0001" },
+          });
+        }
+        throw new IpcTimeoutError("calibrate_scene_key", 12_000);
+      });
+
+    const onStartTrack = vi.fn().mockImplementationOnce(async () => {
+      for (const cb of mocks.bannerListeners) {
+        cb({
+          text: "采音完成：15 键 · 48000Hz（支持延音）",
+          tone: "success",
+          code: "sampler_completed",
+          params: { keyCount: "15", sampleRate: "48000", sustain: "true" },
+        });
+      }
+      throw new DesktopRuntimeRequiredError();
+    });
+
+    render(
+      <I18nProvider localeMode="en-US">
+        <OverlayView
+          analysis={SAMPLE_ANALYSIS}
+          instruments={[SAMPLE_PIANO]}
+          settings={makeSettings("en-US")}
+          snapshot={{
+            state: "idle",
+            trackName: "",
+            instrumentName: "",
+            currentMs: 0,
+            totalMs: 30_000,
+            speed: 1,
+            activeKeys: [],
+            statusMessage: "待机中",
+            statusCode: "idle",
+          }}
+          isStandaloneWindow={true}
+          enableGlobalHotkeys={false}
+          onCloseOverlay={vi.fn()}
+          onCalibrateKey={onCalibrateKey}
+          onStartTrack={onStartTrack}
+          onTogglePause={vi.fn()}
+          onEmergencyStop={vi.fn()}
+          onChangeOffset={vi.fn()}
+        />
+      </I18nProvider>
+    );
+
+    await waitFor(() => {
+      expect(mocks.bannerListeners.size).toBeGreaterThan(0);
+    });
+
+    // 1. Unrelated overlay_recovered banner must NOT hide calibration failure
+    fireEvent.click(screen.getByRole("button", { name: /Calibrate/i }));
+    await waitFor(() => {
+      const banner = screen.getByTestId("overlay-banner");
+      expect(banner).toHaveAttribute("data-tone", "danger");
+      expect(banner).toHaveTextContent(
+        "Calibration failed; check your audio device and game window"
+      );
+      expect(banner.textContent).not.toMatch(CJK_RE);
+    });
+
+    // 2. IpcTimeoutError must NEVER be swallowed even if calibrate_silent_audio arrived
+    fireEvent.click(screen.getByRole("button", { name: /Calibrate/i }));
+    await waitFor(() => {
+      const banner = screen.getByTestId("overlay-banner");
+      expect(banner).toHaveTextContent(
+        "Calibration failed: Request timed out (calibrate_scene_key, waited 12s). Please retry."
+      );
+      expect(banner.textContent).not.toMatch(CJK_RE);
+    });
+
+    // 3. Unrelated sampler_completed + DesktopRuntimeRequiredError -> desktop runtime error surfaces
+    fireEvent.click(screen.getByTestId("overlay-primary-play-btn"));
+    await waitFor(() => {
+      const banner = screen.getByTestId("overlay-banner");
+      expect(banner).toHaveAttribute("data-tone", "danger");
+      expect(banner).toHaveTextContent(
+        "Playback action failed: This feature requires the Tauri desktop app"
+      );
+      expect(banner.textContent).not.toMatch(CJK_RE);
+    });
+  });
+
+  it("shows sampler_completed and sampler_failed structured banners immediately even after terminal samplerProgress (#66)", async () => {
+    render(
+      <I18nProvider localeMode="en-US">
+        <OverlayView
+          analysis={SAMPLE_ANALYSIS}
+          instruments={[SAMPLE_PIANO]}
+          settings={makeSettings("en-US")}
+          snapshot={{
+            state: "idle",
+            trackName: "",
+            instrumentName: "",
+            currentMs: 0,
+            totalMs: 30_000,
+            speed: 1,
+            activeKeys: [],
+            statusMessage: "待机中",
+            statusCode: "idle",
+          }}
+          isStandaloneWindow={true}
+          enableGlobalHotkeys={false}
+          onCloseOverlay={vi.fn()}
+          onCalibrateKey={vi.fn()}
+          onStartTrack={vi.fn()}
+          onTogglePause={vi.fn()}
+          onEmergencyStop={vi.fn()}
+          onChangeOffset={vi.fn()}
+        />
+      </I18nProvider>
+    );
+
+    await waitFor(() => {
+      expect(mocks.bannerListeners.size).toBeGreaterThan(0);
+      expect(mocks.samplerListeners.size).toBeGreaterThan(0);
+    });
+
+    // Terminal samplerProgress arrives first ("done"), then structured sampler_completed banner arrives
+    act(() => {
+      for (const cb of mocks.samplerListeners) {
+        cb({
+          instrumentId: "piano_standard",
+          currentKey: 15,
+          totalKeys: 15,
+          phase: "done",
+          message: "采音完成",
+        });
+      }
+    });
+    expect(screen.getByTestId("overlay-banner")).toHaveTextContent(
+      "Sampling complete (15 keys)"
+    );
+
+    act(() => {
+      for (const cb of mocks.bannerListeners) {
+        cb({
+          text: "采音完成：15 键 · 48000Hz（支持延音）",
+          tone: "success",
+          code: "sampler_completed",
+          params: { keyCount: "15", sampleRate: "48000", sustain: "true" },
+        });
+      }
+    });
+
+    const completedBanner = screen.getByTestId("overlay-banner");
+    expect(completedBanner).toHaveAttribute("data-tone", "success");
+    expect(completedBanner).toHaveTextContent(
+      "Sampling complete: 15-key · 48000Hz (Sustain)"
+    );
+    expect(completedBanner.textContent).not.toMatch(CJK_RE);
+
+    // Reverse order: sampler_failed arrives first, then terminal samplerProgress("error") arrives -> sampler_failed stays visible
+    act(() => {
+      for (const cb of mocks.bannerListeners) {
+        cb({
+          text: "自动采音失败：device busy",
+          tone: "danger",
+          code: "sampler_failed",
+          params: { error: "device busy" },
+        });
+      }
+      for (const cb of mocks.samplerListeners) {
+        cb({
+          instrumentId: "piano_standard",
+          currentKey: 3,
+          totalKeys: 15,
+          phase: "error",
+          message: "采音失败",
+        });
+      }
+    });
+
+    const failedBanner = screen.getByTestId("overlay-banner");
+    expect(failedBanner).toHaveAttribute("data-tone", "danger");
+    expect(failedBanner).toHaveTextContent("Auto-sampling failed: device busy");
+    expect(failedBanner.textContent).not.toMatch(CJK_RE);
+
+    // Starting a new non-terminal sampling run within 4s TTL clears the old sampler_* banner
+    // so the new run's progress and terminal completion render cleanly.
+    act(() => {
+      for (const cb of mocks.samplerListeners) {
+        cb({
+          instrumentId: "piano_standard",
+          currentKey: 1,
+          totalKeys: 15,
+          phase: "sampling",
+          message: "采样中",
+        });
+      }
+    });
+    expect(screen.getByTestId("overlay-banner")).toHaveTextContent(
+      "Sampling key 1/15"
+    );
+
+    act(() => {
+      for (const cb of mocks.samplerListeners) {
+        cb({
+          instrumentId: "piano_standard",
+          currentKey: 15,
+          totalKeys: 15,
+          phase: "done",
+          message: "采音完成",
+        });
+      }
+    });
+    expect(screen.getByTestId("overlay-banner")).toHaveTextContent(
+      "Sampling complete (15 keys)"
+    );
+  });
 });

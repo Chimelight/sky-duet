@@ -136,6 +136,7 @@
   "toast.tracksMergeFailed": "Failed to merge tracks: {{error}}",
   "toast.instrumentAddFailed": "Failed to add instrument: {{error}}",
   "toast.drumProfileSaveFailed": "Failed to save drum profile: {{error}}",
+  "toast.drumProfileSavedButRefreshFailed": "Drum profile saved, but refreshing the active project failed: {{error}}",
   "toast.customSpotsSaveFailed": "Failed to save custom realm spots: {{error}}",
   "toast.autoSampleFailed": "Auto-sampling failed: {{error}}",
 
@@ -640,5 +641,9 @@
   "overlay.miniStopTooltip": "Emergency Stop ({{hotkey}})",
   "overlay.unknownInstrument": "Unknown Instrument",
   "overlay.notice.playbackFailed": "Playback action failed: {{error}}",
-  "overlay.notice.emergencyStopFailed": "Emergency stop failed: {{error}}"
+  "overlay.notice.emergencyStopFailed": "Emergency stop failed: {{error}}",
+  "overlay.notice.calibrateFailedGeneric": "Calibration failed; check your audio device and game window",
+  "overlay.notice.playbackFailedGeneric": "Playback action failed; check the game window and project state",
+  "overlay.notice.emergencyStopFailedGeneric": "Emergency stop failed; check desktop app status",
+  "overlay.notice.saveSettingsFailedGeneric": "Failed to save settings; please retry"
 }
