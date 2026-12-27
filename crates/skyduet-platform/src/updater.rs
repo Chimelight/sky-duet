@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const RELEASES_API_URL: &str =
-    "https://api.github.com/repos/Chimelight/sky-duet/releases?per_page=15";
+    "https://api.github.com/repos/Chimelight/sky-duet/releases?per_page=50";
 
 const ALLOWED_ASSET_URL_PREFIXES: &[&str] = &[
     "https://github.com/Chimelight/sky-duet/",
@@ -307,6 +307,13 @@ fn now_utc_iso8601() -> String {
     )
 }
 
+fn has_downloadable_asset(assets: &[GithubAssetDto]) -> bool {
+    assets.iter().any(|asset| {
+        let lower = asset.name.to_ascii_lowercase();
+        lower.ends_with(".exe") || lower.ends_with(".zip")
+    })
+}
+
 pub fn select_latest_release_from_json(
     raw_json: &str,
     current_version: &str,
@@ -322,7 +329,7 @@ pub fn select_latest_release_from_json(
     let mut best: Option<(SemVer, GithubReleaseDto)> = None;
 
     for release in releases {
-        if release.draft {
+        if release.draft || release.assets.is_empty() || !has_downloadable_asset(&release.assets) {
             continue;
         }
         let Ok(ver) = parse_semver(&release.tag_name) else {
@@ -1082,6 +1089,103 @@ mod tests {
         assert_eq!(res_empty.latest_version, "0.1.0");
         assert_eq!(res_empty.release_name, "");
         assert!(res_empty.installer_asset.is_none());
+    }
+
+    #[test]
+    fn test_releases_api_url_per_page_50_and_skips_empty_asset_releases() {
+        assert!(
+            RELEASES_API_URL.contains("per_page=50"),
+            "RELEASES_API_URL must fetch at least 50 releases to look past prerelease bursts: {}",
+            RELEASES_API_URL
+        );
+
+        let mut items: Vec<serde_json::Value> = Vec::new();
+        // 1. Published stable release with empty assets (e.g. CI upload incomplete) -> MUST be skipped
+        items.push(serde_json::json!({
+            "tag_name": "v0.5.0",
+            "name": "SkyDuet v0.5.0 (empty assets)",
+            "body": "broken publish",
+            "html_url": "https://github.com/Chimelight/sky-duet/releases/tag/v0.5.0",
+            "draft": false,
+            "prerelease": false,
+            "published_at": "2026-12-27T00:00:00Z",
+            "assets": []
+        }));
+        // 2. Published stable release with ONLY SHA256SUMS.txt (no installer/zip) -> MUST be skipped
+        items.push(serde_json::json!({
+            "tag_name": "v0.4.5",
+            "name": "SkyDuet v0.4.5 (sums only)",
+            "body": "incomplete upload",
+            "html_url": "https://github.com/Chimelight/sky-duet/releases/tag/v0.4.5",
+            "draft": false,
+            "prerelease": false,
+            "published_at": "2026-12-26T00:00:00Z",
+            "assets": [
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/Chimelight/sky-duet/releases/download/v0.4.5/SHA256SUMS.txt",
+                    "size": 128
+                }
+            ]
+        }));
+        // 3. 20 prereleases (more than old per_page=15 limit)
+        for i in (1..=20).rev() {
+            items.push(serde_json::json!({
+                "tag_name": format!("v0.4.0-alpha.{}", i),
+                "name": format!("SkyDuet v0.4.0-alpha.{}", i),
+                "body": "prerelease notes",
+                "html_url": format!("https://github.com/Chimelight/sky-duet/releases/tag/v0.4.0-alpha.{}", i),
+                "draft": false,
+                "prerelease": true,
+                "published_at": "2026-12-20T00:00:00Z",
+                "assets": [
+                    {
+                        "name": format!("SkyDuet-v0.4.0-alpha.{}-win-x64-setup.exe", i),
+                        "browser_download_url": format!("https://github.com/Chimelight/sky-duet/releases/download/v0.4.0-alpha.{}/SkyDuet-v0.4.0-alpha.{}-win-x64-setup.exe", i, i),
+                        "size": 10000000
+                    }
+                ]
+            }));
+        }
+        // 4. Valid stable release at index 22 (past the old 15-entry window)
+        items.push(serde_json::json!({
+            "tag_name": "v0.2.5",
+            "name": "SkyDuet v0.2.5",
+            "body": "stable release notes",
+            "html_url": "https://github.com/Chimelight/sky-duet/releases/tag/v0.2.5",
+            "draft": false,
+            "prerelease": false,
+            "published_at": "2026-11-01T00:00:00Z",
+            "assets": [
+                {
+                    "name": "SkyDuet-v0.2.5-win-x64-setup.exe",
+                    "browser_download_url": "https://github.com/Chimelight/sky-duet/releases/download/v0.2.5/SkyDuet-v0.2.5-win-x64-setup.exe",
+                    "size": 12000000
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/Chimelight/sky-duet/releases/download/v0.2.5/SHA256SUMS.txt",
+                    "size": 256
+                }
+            ]
+        }));
+
+        let raw_json = serde_json::to_string(&items).unwrap();
+
+        // Stable channel: skips empty-asset v0.5.0/v0.4.5 and 20 prereleases, finds v0.2.5
+        let stable = select_latest_release_from_json(&raw_json, "0.1.0", false).unwrap();
+        assert_eq!(stable.latest_version, "0.2.5");
+        assert!(stable.has_update);
+        assert!(!stable.is_prerelease);
+        assert!(stable.installer_asset.is_some());
+        assert!(stable.sha256sums_url.is_some());
+
+        // Prerelease channel: still skips empty-asset v0.5.0/v0.4.5, picks v0.4.0-alpha.20
+        let pre = select_latest_release_from_json(&raw_json, "0.1.0", true).unwrap();
+        assert_eq!(pre.latest_version, "0.4.0-alpha.20");
+        assert!(pre.has_update);
+        assert!(pre.is_prerelease);
+        assert!(pre.installer_asset.is_some());
     }
 
     #[test]

@@ -159,6 +159,8 @@ impl TranscribeProgressLine {
 #[serde(rename_all = "camelCase")]
 struct SelfCheckJson {
     #[serde(default)]
+    fast: bool,
+    #[serde(default)]
     onnxruntime: bool,
     #[serde(default)]
     basic_pitch: bool,
@@ -186,6 +188,8 @@ struct VenvFingerprint {
 #[serde(rename_all = "camelCase")]
 struct ProbeCacheFile {
     fingerprint: VenvFingerprint,
+    #[serde(default)]
+    fast_probe: bool,
     status: AiTranscriberStatus,
 }
 
@@ -233,10 +237,24 @@ fn read_probe_cache(runtime_root: &Path) -> Option<ProbeCacheFile> {
 fn write_probe_cache(
     runtime_root: &Path,
     fingerprint: VenvFingerprint,
+    fast_probe: bool,
     status: &AiTranscriberStatus,
 ) {
+    // Never let a `--self-check --fast` result (which intentionally skips torch/ONNX GPU probing)
+    // downgrade a same-fingerprint verified full-probe cache entry.
+    if fast_probe {
+        if let Some(existing) = read_probe_cache(runtime_root) {
+            if existing.fingerprint == fingerprint
+                && existing.status.installed
+                && !existing.fast_probe
+            {
+                return;
+            }
+        }
+    }
     let cache = ProbeCacheFile {
         fingerprint,
+        fast_probe,
         status: status.clone(),
     };
     if let Ok(json) = serde_json::to_string_pretty(&cache) {
@@ -1058,16 +1076,25 @@ pub fn probe_status_cached(
         return status;
     }
 
+    let existing_positive_cache = read_probe_cache(&runtime_root);
+    let mut upgrade_from_fast_cache = false;
     if !force_refresh {
-        if let (Some(fp), Some(cached)) = (current_fp.as_ref(), read_probe_cache(&runtime_root)) {
+        if let (Some(fp), Some(cached)) = (current_fp.as_ref(), existing_positive_cache.as_ref()) {
             if &cached.fingerprint == fp && cached.status.installed {
-                return cached.status;
+                if !cached.fast_probe {
+                    return cached.status.clone();
+                }
+                // Cold-start previously ran `--self-check --fast` (which skips GPU probing);
+                // upgrade once via full `--self-check` so `gpu_available` is verified accurately.
+                upgrade_from_fast_cache = true;
             }
         }
-        if let Some(cached_neg) =
-            read_valid_negative_probe_cache(&runtime_root, true, current_fp.as_ref())
-        {
-            return cached_neg;
+        if !upgrade_from_fast_cache {
+            if let Some(cached_neg) =
+                read_valid_negative_probe_cache(&runtime_root, true, current_fp.as_ref())
+            {
+                return cached_neg;
+            }
         }
     }
 
@@ -1089,17 +1116,18 @@ pub fn probe_status_cached(
         run_command_with_timeout(&mut cmd, Duration::from_secs(15))
     };
 
-    let check_res = if !force_refresh {
+    let (used_fast_arg, check_res) = if !force_refresh && !upgrade_from_fast_cache {
         match run_check(true) {
             Ok((false, _out, ref err)) if err.contains("unrecognized arguments: --fast") => {
-                run_check(false)
+                (false, run_check(false))
             }
-            other => other,
+            other => (true, other),
         }
     } else {
-        run_check(false)
+        (false, run_check(false))
     };
 
+    let mut is_fast_probe = used_fast_arg;
     let status = match check_res {
         Ok((true, stdout, _stderr)) => {
             let parsed = stdout
@@ -1108,10 +1136,25 @@ pub fn probe_status_cached(
                 .find_map(|line| serde_json::from_str::<SelfCheckJson>(line.trim()).ok());
             match parsed {
                 Some(check) => {
+                    is_fast_probe = used_fast_arg || check.fast;
                     let core_installed =
                         check.onnxruntime && check.basic_pitch && check.ffmpeg_available;
+                    // `--self-check --fast` skips torch/CUDA probing and always emits gpuAvailable=false.
+                    // Only preserve `gpu_available` from a SAME-fingerprint verified full-probe cache;
+                    // never leak stale GPU status across `.venv` fingerprint rebuilds.
+                    let preserved_gpu = is_fast_probe
+                        && !check.gpu_available
+                        && current_fp.as_ref().is_some_and(|fp| {
+                            existing_positive_cache.as_ref().is_some_and(|c| {
+                                &c.fingerprint == fp
+                                    && c.status.installed
+                                    && !c.fast_probe
+                                    && c.status.gpu_available
+                            })
+                        });
+                    let effective_gpu = check.gpu_available || preserved_gpu;
                     let message = if core_installed && check.demucs {
-                        if check.gpu_available {
+                        if effective_gpu {
                             "AI 扒谱插件已就绪（支持 Demucs 四轨分离 + GPU 加速）".to_string()
                         } else {
                             "AI 扒谱插件已就绪（支持 Demucs 四轨分离与快速扒谱）".to_string()
@@ -1135,7 +1178,7 @@ pub fn probe_status_cached(
                         has_basic_pitch: check.basic_pitch,
                         has_onnx: check.onnxruntime,
                         has_ffmpeg: check.ffmpeg_available,
-                        gpu_available: check.gpu_available,
+                        gpu_available: effective_gpu,
                         message,
                     }
                 }
@@ -1197,7 +1240,7 @@ pub fn probe_status_cached(
     if status.installed {
         clear_negative_probe_cache(&runtime_root);
         if let Some(fp) = current_fp {
-            write_probe_cache(&runtime_root, fp, &status);
+            write_probe_cache(&runtime_root, fp, is_fast_probe, &status);
         }
     } else {
         clear_positive_probe_cache(&runtime_root);
@@ -2053,7 +2096,7 @@ mod tests {
             gpu_available: false,
             message: "AI 扒谱插件已就绪（缓存命中）".to_string(),
         };
-        write_probe_cache(&shared_dir, fp.clone(), &cached_status);
+        write_probe_cache(&shared_dir, fp.clone(), false, &cached_status);
 
         // 1. Cache hit: returns installed=true without spawning Python in < 200ms
         let start = Instant::now();
@@ -2080,7 +2123,7 @@ mod tests {
         assert!(!probe_cache_path_in(&shared_dir).exists());
 
         // 3. Re-seed valid cache, then mutate pyvenv.cfg -> fingerprint changes -> cache invalidates
-        write_probe_cache(&shared_dir, fp, &cached_status);
+        write_probe_cache(&shared_dir, fp, false, &cached_status);
         assert!(probe_status_with_shared(&data_dir, Some(&shared_dir)).installed);
 
         fs::write(
@@ -2251,7 +2294,7 @@ mod tests {
             gpu_available: false,
             message: "AI 扒谱插件已就绪（缓存命中）".to_string(),
         };
-        write_probe_cache(&shared_dir, fp, &cached_status);
+        write_probe_cache(&shared_dir, fp, false, &cached_status);
 
         let t2 = Instant::now();
         let st_cached = probe_status_fast_for_diagnostics(&data_dir, Some(&shared_dir));
@@ -2469,5 +2512,180 @@ mod tests {
             max_cancel_elapsed,
             elapsed
         );
+    }
+
+    #[test]
+    fn test_fast_probe_does_not_pollute_positive_gpu_cache_and_legacy_compat() {
+        let base = unique_temp_dir("skyduet_transcriber_fast_gpu_cache");
+        let _ = fs::remove_dir_all(&base);
+        let shared_dir = base.join("SkyDuet-AI");
+        fs::create_dir_all(shared_dir.join(".venv")).unwrap();
+        let pyvenv_cfg = shared_dir.join(".venv").join("pyvenv.cfg");
+        fs::write(&pyvenv_cfg, "home = /fake/python\nversion = 3.11.9\n").unwrap();
+        let fp = read_venv_fingerprint(&shared_dir).expect("fingerprint exists");
+
+        let make_status = |gpu: bool| AiTranscriberStatus {
+            installed: true,
+            installing: false,
+            busy: false,
+            python_path: Some(
+                venv_python_path_in(&shared_dir)
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+            uv_path: None,
+            script_dir: shared_dir.to_string_lossy().to_string(),
+            runtime_dir: shared_dir.to_string_lossy().to_string(),
+            disk_usage_bytes: 4096,
+            has_demucs: true,
+            has_basic_pitch: true,
+            has_onnx: true,
+            has_ffmpeg: true,
+            gpu_available: gpu,
+            message: if gpu {
+                "AI 扒谱插件已就绪（支持 Demucs 四轨分离 + GPU 加速）".to_string()
+            } else {
+                "AI 扒谱插件已就绪（支持 Demucs 四轨分离与快速扒谱）".to_string()
+            },
+        };
+
+        // 1. Backward compatibility (NG-6): legacy probe_cache.json without `fastProbe` field loads cleanly
+        let legacy_json = serde_json::json!({
+            "fingerprint": fp,
+            "status": make_status(true),
+        });
+        fs::write(
+            probe_cache_path_in(&shared_dir),
+            serde_json::to_string_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+        let loaded_legacy = read_probe_cache(&shared_dir).expect("legacy cache must deserialize");
+        assert!(!loaded_legacy.fast_probe);
+        assert!(loaded_legacy.status.gpu_available);
+
+        // 2. Fast probe returning gpu_available=false MUST NOT overwrite existing gpu_available=true cache
+        write_probe_cache(&shared_dir, fp.clone(), true, &make_status(false));
+        let after_fast = read_probe_cache(&shared_dir).expect("cache must still exist");
+        assert!(
+            after_fast.status.gpu_available,
+            "--self-check --fast must never pollute positive gpu_available=true cache"
+        );
+        assert!(!after_fast.fast_probe);
+
+        // 3. Authoritative full probe (fast_probe=false) CAN update gpu_available=false if CUDA was removed
+        write_probe_cache(&shared_dir, fp.clone(), false, &make_status(false));
+        let after_full_false = read_probe_cache(&shared_dir).expect("cache must exist");
+        assert!(!after_full_false.status.gpu_available);
+        assert!(!after_full_false.fast_probe);
+
+        // 4. Cold fast probe marks fast_probe=true explicitly in probe_cache.json
+        clear_probe_cache(&shared_dir);
+        write_probe_cache(&shared_dir, fp.clone(), true, &make_status(false));
+        let cold_fast = read_probe_cache(&shared_dir).expect("cold fast cache must exist");
+        assert!(cold_fast.fast_probe);
+        assert!(!cold_fast.status.gpu_available);
+
+        // 5. Full probe upgrades cold fast cache to fast_probe=false, gpu_available=true
+        write_probe_cache(&shared_dir, fp, false, &make_status(true));
+        let upgraded = read_probe_cache(&shared_dir).expect("upgraded cache must exist");
+        assert!(!upgraded.fast_probe);
+        assert!(upgraded.status.gpu_available);
+
+        // 6. On Unix, verify end-to-end probe_status_cached:
+        //    (a) Cold GPU machine: first non-forced probe runs `--fast` (fast_probe=true),
+        //        second non-forced probe automatically upgrades via full `--self-check` to
+        //        `gpu_available=true` + `fast_probe=false`, third hits instant cache (<50ms)
+        //        without spawning!
+        //    (b) Fingerprint change when rebuilt as CPU-only venv MUST NOT leak stale gpu_available=true!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let data_dir = base.join("app_data");
+            let python_exe = venv_python_path_in(&shared_dir);
+            fs::create_dir_all(python_exe.parent().unwrap()).unwrap();
+            let call_log = base.join("probe_calls.log");
+            let mock_py = format!(
+                r#"#!/bin/sh
+echo "$*" >> "{log}"
+if echo "$*" | grep -q -- "--fast"; then
+  echo '{{"ok":true,"fast":true,"onnxruntime":true,"basicPitch":true,"demucs":true,"ffmpegAvailable":true,"gpuAvailable":false}}'
+else
+  echo '{{"ok":true,"fast":false,"onnxruntime":true,"basicPitch":true,"demucs":true,"ffmpegAvailable":true,"gpuAvailable":true}}'
+fi
+"#,
+                log = call_log.display()
+            );
+            fs::write(&python_exe, mock_py).unwrap();
+            let mut perms = fs::metadata(&python_exe).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&python_exe, perms).unwrap();
+
+            clear_probe_cache(&shared_dir);
+
+            // Call 1 (cold start): runs `--fast`, marks fast_probe=true
+            let first = probe_status_cached(&data_dir, Some(&shared_dir), false);
+            assert!(first.installed);
+            assert!(!first.gpu_available);
+            assert!(read_probe_cache(&shared_dir).unwrap().fast_probe);
+            assert_eq!(fs::read_to_string(&call_log).unwrap().lines().count(), 1);
+
+            // Diagnostics fast path still returns cached installed=true without spawning
+            let diag = probe_status_fast_for_diagnostics(&data_dir, Some(&shared_dir));
+            assert!(diag.installed);
+            assert_eq!(fs::read_to_string(&call_log).unwrap().lines().count(), 1);
+
+            // Call 2 (non-forced): sees fast_probe=true -> auto-upgrades via full `--self-check`!
+            let second = probe_status_cached(&data_dir, Some(&shared_dir), false);
+            assert!(second.installed);
+            assert!(
+                second.gpu_available,
+                "second probe must auto-upgrade fast_probe cache via full self-check"
+            );
+            let upgraded_cache = read_probe_cache(&shared_dir).unwrap();
+            assert!(!upgraded_cache.fast_probe);
+            assert!(upgraded_cache.status.gpu_available);
+            assert_eq!(fs::read_to_string(&call_log).unwrap().lines().count(), 2);
+
+            // Call 3 (non-forced): verified full-probe cache hit (<50ms, zero spawn)
+            let t_hit = Instant::now();
+            let third = probe_status_cached(&data_dir, Some(&shared_dir), false);
+            assert!(t_hit.elapsed() < Duration::from_millis(50));
+            assert!(third.installed);
+            assert!(third.gpu_available);
+            assert_eq!(
+                fs::read_to_string(&call_log).unwrap().lines().count(),
+                2,
+                "verified full-probe cache hit must not spawn Python"
+            );
+
+            // Now rebuild `.venv` as CPU-only (different pyvenv.cfg fingerprint + python returns gpuAvailable=false even on full check)
+            let mock_cpu_py = r#"#!/bin/sh
+if echo "$*" | grep -q -- "--fast"; then
+  echo '{"ok":true,"fast":true,"onnxruntime":true,"basicPitch":true,"demucs":true,"ffmpegAvailable":true,"gpuAvailable":false}'
+else
+  echo '{"ok":true,"fast":false,"onnxruntime":true,"basicPitch":true,"demucs":true,"ffmpegAvailable":true,"gpuAvailable":false}'
+fi
+"#;
+            fs::write(&python_exe, mock_cpu_py).unwrap();
+            let mut perms2 = fs::metadata(&python_exe).unwrap().permissions();
+            perms2.set_mode(0o755);
+            fs::set_permissions(&python_exe, perms2).unwrap();
+            fs::write(
+                &pyvenv_cfg,
+                "home = /fake/python\nversion = 3.11.11\ninclude-system-site-packages = false\n",
+            )
+            .unwrap();
+
+            let rebuilt = probe_status_cached(&data_dir, Some(&shared_dir), false);
+            assert!(rebuilt.installed);
+            assert!(
+                !rebuilt.gpu_available,
+                "stale gpu_available=true must NEVER leak across a pyvenv.cfg fingerprint rebuild"
+            );
+            assert!(!read_probe_cache(&shared_dir).unwrap().status.gpu_available);
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
