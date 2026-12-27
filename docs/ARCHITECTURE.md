@@ -42,7 +42,7 @@
 | **`INV-4`** | **Tauri 2 主线程零阻塞、异步建窗与退出零残留**：耗时 IPC 与悬浮窗建窗统一走 `async fn` + `spawn_blocking`（串行 `overlay_window_lock`），运行时路径零 `.lock().unwrap()`，主窗口关闭干净退出并释放资源。 | `apps/desktop/src-tauri/src/lib.rs` 源码契约单测（拦截同步重命令、`test_dispatch_toggle_overlay_does_not_build_window_synchronously`、`test_no_lock_unwrap_in_runtime_paths`）+ Windows 实机巡检（`pnpm test:desktop:win`）验证多状态退出零残留。 |
 | **`INV-5`** | **前端全量 `invokeWithTimeout` 与事件驱动防泄漏**：全部 Tauri IPC 调用经 `apps/desktop/src/lib/bridge.ts` 超时兜底，状态同步走事件驱动、严禁高频空闲轮询，资源释放零泄漏。 | `apps/desktop/src/lib/__tests__/bridge.test.ts` + Vitest 核心模块 `>= 75%` 覆盖率门禁（`pnpm test:coverage`）+ Playwright `E2E-9`（零空闲轮询）与 `E2E-10`（Chromium CDP 堆/DOM/监听器 0 泄漏门禁）。 |
 | **`INV-6`** | **双语文案对等与独立盲审门禁**：`zh-CN.json` / `en-US.json` 键位与语义对等、无硬编码遗漏；双语文案、仓库文档及关键 UX / 回归测试提交前必经干净上下文的只读 **Gemini Helium** 独立审校。 | TypeScript 编译期双语字典类型校验（`pnpm build`）+ Windows 实机巡检 i18n 漏键扫描 + 干净上下文 Helium Reviewer 独立审校门禁。 |
-| **`INV-7`** | **机器门禁优先与提交隐私红线**：Commit / PR 标题遵守中文为主 Conventional Commits 与 8 模块 scope 白名单，严禁本机绝对用户路径泄露；新增红线凡可自动化校验者须同步补入脚本或测试门禁。 | 本地 `.githooks/commit-msg`（`pnpm install` 经 `scripts/setup-githooks.mjs` 自动配置）+ `node scripts/check-commit-msg.mjs --self-test` + CI `governance-check`（PR `--title`、`main` `--range` 及全仓绝对路径扫描）。 |
+| **`INV-7`** | **机器门禁优先与提交隐私红线**：Commit / PR 标题遵守中文为主 Conventional Commits 与 8 模块 scope 白名单，严禁本机绝对用户路径泄露及公开文档硬编码具体个人邮箱/数字 noreply ID；复杂单未获维护者确认前禁止直接动码；新增红线凡可自动化校验者须同步补入脚本或测试门禁。 | 本地 `.githooks/commit-msg`（`pnpm install` 经 `scripts/setup-githooks.mjs` 自动配置）+ `node scripts/check-commit-msg.mjs --self-test` + CI `governance-check`（PR `--title`、PR 关联 Issue 分诊门禁、`main` `--range`、全仓绝对路径扫描与公开文档隐私邮箱/ID 扫描）。 |
 
 ## 四、条款维护规则
 

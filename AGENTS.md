@@ -57,7 +57,7 @@ sky-duet/
 - **严禁本机绝对路径泄露**：禁止在提交信息、源码、测试或文档中写入包含真实用户名的 macOS / Linux / Windows 本机绝对用户路径，统一使用仓库相对路径、`$HOME` 或 `%USERPROFILE%`。
 - **Hook 自动生效与 PR 流程**：
   - `apps/desktop/package.json` 的 `prepare` 脚本会在 `pnpm install` 时自动运行 `scripts/setup-githooks.mjs` 配置 `git config core.hooksPath .githooks`（`.githooks/commit-msg` 调用 `scripts/check-commit-msg.mjs`）。
-  - 日常优先走「分支 + PR Squash Merge」，云端 CI（`governance-check`）在 PR 阶段校验 `--title`、合入 `main` 时校验最终提交范围与路径隐私。
+  - 日常优先走「分支 + PR Squash Merge」，云端 CI（`governance-check`）在 PR 阶段校验 `--title` 与关联 Issue 分诊门禁（未获 `triage: ready` 且非 `complexity: low` 的 `triage: needs-diagnosis` 单将被拦截），并在全仓扫描本机绝对路径及公开文档硬编码私人邮箱/具体数字 noreply ID。
 
 ## 4. Issue 复杂度分级与多 Agent 四角色上下文隔离
 
@@ -65,8 +65,8 @@ sky-duet/
 
 ### 4.1 复杂度分级
 
-- **简单 Bug / 明确小改动**：黑盒提单（只写现象，不强制标题前缀，类型与模块由表单标签驱动）→ 直接修复 → `Fixes #<N>` + 简短说明关单，不强制写初诊报告。
-- **复杂 Bug / 跨端并发 / 调研型 Issue（如 `#41`）**：走完整只读诊断与方案确认流程；长周期深度调研沉淀至 `docs/` 并在 Issue 贴精简结论与文档链接，严禁在评论区连续刷数千字。
+- **简单 Bug / 明确小改动**：黑盒提单（只写现象，不强制标题前缀，类型与模块由表单标签驱动；可贴 `complexity: low` 放行 PR 门禁）→ 直接修复 → `Fixes #<N>` + 简短说明关单，不强制写初诊报告。
+- **复杂 Bug / 跨端并发 / 调研型 Issue（如 `#41`）**：走完整只读诊断与方案确认流程；**发完诊断评论后必须暂停，把 4 选 1 结论与改动范围汇总给维护者确认，未获明确批准严禁派发 Implementer**；长周期深度调研沉淀至 `docs/` 并在 Issue 贴精简结论与文档链接，严禁在评论区连续刷数千字。
 
 ### 4.2 多 Agent 四角色与上下文隔离铁律
 

@@ -116,9 +116,13 @@ description: Standardized GitHub Issue workflow for SkyDuet covering complexity 
 - 提及界面按钮、设置项或提示文案前，必须先核对 `apps/desktop/src/locales/zh-CN.json`（及 `en-US.json`）实际文本，不直接抛出内部 i18n key。
 - 对外公开 Issue 可在文末附 `<details><summary>English Summary</summary>...</details>`；需移交 Implementer 接力时，可额外附折叠块列出 `现象 / 关键证据 / 待验证线索`。
 
-### 5. 标签流转
+### 5. 标签流转与强制审批停顿红线
 
-复杂 Issue 回写初诊报告后：若裁决为 `推进`，移除 `triage: needs-diagnosis`、添加 `triage: ready`（二者严格互斥，严禁同时挂载），等待维护者确认方案后再新开 Implementer 会话；若裁决为 `改道` / `暂缓或合并` / `建议拒绝`，不自行关单，保留待维护者拍板状态并等待指令。
+- **复杂 Issue 必停待批红线**：无论裁决是 `推进` 还是 `改道` / `暂缓或合并` / `建议拒绝`，回写初诊评论后**必须立即暂停流程**，把 4 选 1 结论与 `In Scope / Not in Scope` 范围汇总给维护者确认；**未获维护者明确批准前，严禁派发 Implementer 动码（禁止自说自话发完评论拿 URL 就直接开工）**。
+- **标签与 PR 门禁联动**：
+  - 简单小修可由维护者贴 `complexity: low`（或直接 `triage: ready`），CI PR 检查将自动放行；
+  - 复杂单须待维护者明确批准后切为 `triage: ready`（移除互斥的 `triage: needs-diagnosis`）再新开 Implementer 会话；若 PR 关联了仍挂着 `triage: needs-diagnosis` 且无 `triage: ready` / `complexity: low` 的 Issue，CI `governance-check` 将自动拦截；
+  - 裁决为 `改道` / `暂缓或合并` / `建议拒绝` 时严禁自行关单，保留待维护者拍板状态。
 
 ## 五、表达排版纪律与长调研沉淀
 
