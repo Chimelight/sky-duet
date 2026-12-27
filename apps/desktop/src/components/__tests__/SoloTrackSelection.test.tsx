@@ -11,14 +11,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../lib/i18n";
 import {
   SOLO_MIXDOWN_TRACK_ID,
-  type AppSettings,
   type HotkeyAction,
   type InstrumentProfile,
   type PlayMode,
-  type PlaybackSnapshot,
   type ProjectAnalysisResponse,
   type TrackMappingReport,
 } from "../../types";
+import {
+  SAMPLE_DRUM,
+  SAMPLE_HARP,
+  SAMPLE_PIANO,
+  installMatchMediaMock,
+  makeMockIdleSnapshot,
+  makeMockSettings,
+} from "./testFixtures";
 
 const bridgeMocks = vi.hoisted(() => ({
   hotkeyListeners: new Set<(action: HotkeyAction) => void>(),
@@ -131,113 +137,14 @@ import { App } from "../../App";
 import { OverlayView } from "../OverlayView";
 
 const SAMPLE_INSTRUMENTS: InstrumentProfile[] = [
-  {
-    id: "piano_standard",
-    nameZh: "常规钢琴",
-    nameEn: "Piano Keyboard",
-    archetype: "melody_15key_nonsustain",
-    keyCount: 15,
-    baseOctave: 4,
-    minMidiC: 60,
-    maxMidiC: 84,
-    supportsSustain: false,
-    recommendedRoles: ["melody", "harmony"],
-    synthTimbre: "piano",
-    verifiedOnSteam: true,
-    iconAsset: "piano_standard.webp",
-  },
-  {
-    id: "harp_standard",
-    nameZh: "竖琴",
-    nameEn: "Harp",
-    archetype: "melody_15key_nonsustain",
-    keyCount: 15,
-    baseOctave: 4,
-    minMidiC: 60,
-    maxMidiC: 84,
-    supportsSustain: false,
-    recommendedRoles: ["harmony", "bass"],
-    synthTimbre: "harp",
-    verifiedOnSteam: true,
-    iconAsset: "harp_standard.webp",
-  },
-  {
-    id: "drum_standard",
-    nameZh: "常规手鼓",
-    nameEn: "Drum",
-    archetype: "unpitched_8key_percussion",
-    keyCount: 8,
-    baseOctave: 3,
-    minMidiC: 36,
-    maxMidiC: 60,
-    supportsSustain: false,
-    recommendedRoles: ["percussion"],
-    synthTimbre: "drum",
-    verifiedOnSteam: true,
-    iconAsset: "drum_standard.webp",
-  },
+  SAMPLE_PIANO,
+  SAMPLE_HARP,
+  SAMPLE_DRUM,
 ];
 
-const OVERLAY_SETTINGS: AppSettings = {
-  theme: "dark",
-  locale: "zh-CN",
-  overlayOpacity: 0.86,
-  keybindPresetName: "standard_right_hand",
-  keys15: [
-    "Y",
-    "U",
-    "I",
-    "O",
-    "P",
-    "H",
-    "J",
-    "K",
-    "L",
-    ";",
-    "N",
-    "M",
-    ",",
-    ".",
-    "/",
-  ],
-  keys8: ["Y", "U", "I", "O", "P", "H", "J", "K"],
-  humanize: {
-    enabled: true,
-    onsetJitterMs: 8,
-    durationJitterMs: 5,
-    chordSpreadMs: 3,
-  },
-  sync: {
-    userOffsetMs: -35,
-    sustainReleaseGapMs: 35,
-    keyAdaptMode: "local_harmonious",
-    detectedSceneKey: 0,
-    detectedSceneOctave: 4,
-  },
-  hotkeys: {
-    calibrateKey: "F7",
-    toggleOverlay: "F8",
-    playOrArm: "F9",
-    emergencyStop: "F10",
-    prevTrack: "Alt+[",
-    nextTrack: "Alt+]",
-    toggleGuide: "Alt+V",
-  },
-  targetProcessName: "Sky.exe",
-  enforceFocusGuard: true,
-  autoCheckUpdates: false,
-};
+const OVERLAY_SETTINGS = makeMockSettings();
 
-const IDLE_SNAPSHOT: PlaybackSnapshot = {
-  state: "idle",
-  trackName: "",
-  instrumentName: "",
-  currentMs: 0,
-  totalMs: 180_000,
-  speed: 1.0,
-  activeKeys: [],
-  statusMessage: "",
-};
+const IDLE_SNAPSHOT = makeMockIdleSnapshot({ totalMs: 180_000 });
 
 function makeReport(
   trackId: string,
@@ -419,6 +326,7 @@ function emitHotkey(action: HotkeyAction) {
 
 describe("Public Solo mode track selection (GitHub Issue #37)", () => {
   const originalSearch = window.location.search;
+  let restoreMatchMedia: (() => void) | null = null;
 
   beforeEach(() => {
     bridgeMocks.hotkeyListeners.clear();
@@ -432,23 +340,13 @@ describe("Public Solo mode track selection (GitHub Issue #37)", () => {
     bridgeMocks.setOverlayVisibility.mockResolvedValue(undefined);
     bridgeMocks.startCurrentWindowDragging.mockResolvedValue(undefined);
 
-    Object.defineProperty(window, "matchMedia", {
-      writable: true,
-      value: vi.fn().mockImplementation((query: string) => ({
-        matches: true,
-        media: query,
-        onchange: null,
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
-        addListener: vi.fn(),
-        removeListener: vi.fn(),
-        dispatchEvent: vi.fn(),
-      })),
-    });
+    restoreMatchMedia = installMatchMediaMock(true);
   });
 
   afterEach(() => {
     cleanup();
+    restoreMatchMedia?.();
+    restoreMatchMedia = null;
     vi.clearAllMocks();
     window.history.replaceState({}, "", `/${originalSearch}`);
   });

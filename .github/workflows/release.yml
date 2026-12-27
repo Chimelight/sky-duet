@@ -12,12 +12,141 @@ on:
         default: "v0.1.0-dev"
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
+  preflight:
+    name: Pre-Release Quality Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run commit validator self-test
+        run: node scripts/check-commit-msg.mjs --self-test
+
+      - name: Scan repository for leaked local absolute user paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          MATCHES=$(git grep -n -E '(/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|[A-Za-z]:[/\\]{1,2}[Uu]sers[/\\]{1,2}[A-Za-z0-9._-]+[/\\])' -- . ':!docs/' ':!scripts/check-commit-msg.mjs' || true)
+          if [ -z "$MATCHES" ]; then
+            echo "No leaked local absolute user paths found."
+            exit 0
+          fi
+
+          printf '%s\n' "$MATCHES" | node -e '
+            const fs = require("node:fs");
+            const input = fs.readFileSync(0, "utf8");
+            const lines = input.split(/\r?\n/).filter(Boolean);
+
+            const fixtureFiles = new Set([
+              "crates/skyduet-platform/src/diagnostics.rs",
+              "crates/skyduet-platform/src/transcriber.rs",
+              "apps/desktop/src-tauri/src/lib.rs",
+              "apps/desktop/scripts/win-desktop-audit.mjs",
+            ]);
+
+            const urlRe = /https?:\/\/[^\s"\x27`<>()]+/gi;
+            const fixtureTokenRe =
+              /(?:\/Users\/(?:alice|Carol|demo|tester|SecretMac)\/|\/home\/(?:bob_dev|dev_user)\/|(?<![A-Za-z0-9])[A-Za-z]:(?:\/|\\{1,2})[Uu]sers(?:\/|\\{1,2})(?:Alice|Bob|Carol|Dave|SecretWin|alice\.test)(?:\/|\\{1,2}))/g;
+            const leakRe =
+              /(?:\/Users\/[A-Za-z0-9._-]+\/|\/home\/[A-Za-z0-9._-]+\/|(?<![A-Za-z0-9])[A-Za-z]:(?:\/|\\{1,2})[Uu]sers(?:\/|\\{1,2})[A-Za-z0-9._-]+(?:\/|\\{1,2}))/;
+
+            const leaks = [];
+            for (const line of lines) {
+              const firstColon = line.indexOf(":");
+              const secondColon = line.indexOf(":", firstColon + 1);
+              if (firstColon < 0 || secondColon < 0) continue;
+              const file = line.slice(0, firstColon);
+              let content = line.slice(secondColon + 1).replace(urlRe, " ");
+              if (fixtureFiles.has(file)) {
+                content = content.replace(fixtureTokenRe, " ");
+              }
+              if (leakRe.test(content)) {
+                leaks.push(line);
+              }
+            }
+
+            if (leaks.length > 0) {
+              console.error("Leaked local absolute user paths detected:");
+              for (const l of leaks) console.error(l);
+              process.exit(1);
+            }
+            console.log("No leaked local absolute user paths found.");
+          '
+
+      - name: Scan public docs for hardcoded numeric GitHub noreply IDs or personal emails
+        shell: bash
+        run: |
+          set -euo pipefail
+          DOC_TARGETS=(AGENTS.md CLAUDE.md CONTRIBUTING.md CONTRIBUTING.en.md README.md README.en.md .agents/skills docs)
+          EXISTING=()
+          for p in "${DOC_TARGETS[@]}"; do
+            if [ -e "$p" ]; then
+              EXISTING+=("$p")
+            fi
+          done
+          if [ "${#EXISTING[@]}" -eq 0 ]; then
+            echo "No public doc targets found."
+            exit 0
+          fi
+
+          NUMERIC_NOREPLY=$(git grep -n -E '\b[0-9]+\+[A-Za-z0-9._-]+@users\.noreply\.github\.com\b' -- "${EXISTING[@]}" || true)
+          PERSONAL_EMAIL=$(git grep -n -i -E '[A-Za-z0-9._%+-]+@(gmail|qq|163|126|outlook|hotmail|live|icloud|me|yahoo|foxmail|sina)\.com\b' -- "${EXISTING[@]}" || true)
+
+          if [ -n "$NUMERIC_NOREPLY" ] || [ -n "$PERSONAL_EMAIL" ]; then
+            echo "Public docs must use generic placeholders (<id>+<username>@users.noreply.github.com) instead of hardcoded personal IDs/emails:"
+            [ -n "$NUMERIC_NOREPLY" ] && printf '%s\n' "$NUMERIC_NOREPLY"
+            [ -n "$PERSONAL_EMAIL" ] && printf '%s\n' "$PERSONAL_EMAIL"
+            exit 1
+          fi
+          echo "No hardcoded personal emails or numeric GitHub noreply IDs found in public docs."
+
+      - name: Run Python plugin unit tests
+        run: python -m unittest discover -s plugins/audio-transcriber/tests -v
+
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: pnpm install --frozen-lockfile
+
+      - name: Frontend typecheck, build & coverage gate
+        working-directory: apps/desktop
+        run: |
+          pnpm build
+          pnpm test:coverage
+          pnpm test:desktop:win:self-test
+
   build-and-release:
     name: Build Windows Installer & Portable Archive
+    needs: preflight
     runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
     steps:
       - name: Checkout with full git history
         uses: actions/checkout@v4
@@ -41,13 +170,20 @@ jobs:
       - name: Determine release metadata
         id: meta
         shell: bash
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
+          set -euo pipefail
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
             IS_TAG="true"
           else
-            TAG="${{ github.event.inputs.tag || 'v0.1.0-dev' }}"
+            TAG="${INPUT_TAG:-v0.1.0-dev}"
             IS_TAG="false"
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format (expected semver vX.Y.Z[-prerelease]): ${TAG}" >&2
+            exit 1
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "is_tag=${IS_TAG}" >> "$GITHUB_OUTPUT"
@@ -66,18 +202,26 @@ jobs:
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: "skyduet-win-release"
           cache-on-failure: true
-          save-if: "true"
+          save-if: true
 
       - name: Sync version from release tag
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
+          $ErrorActionPreference = "Stop"
+          $tag = $env:RELEASE_TAG
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            throw "RELEASE_TAG environment variable is empty."
+          }
           $ver = $tag -replace '^v', ''
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
@@ -117,38 +261,98 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
 
-      # ci.yml 已在推送 main 时对 windows-latest 执行全量 fmt / clippy / cargo test --workspace，
-      # 发版流程不再重复编译 debug profile，直接专注 release 构建。
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Rust Clippy (Windows full workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust unit tests (Windows full workspace)
+        run: cargo test --workspace
+
       - name: Build Tauri NSIS installer
         working-directory: apps/desktop
         run: pnpm tauri build --bundles nsis
 
-      - name: Package portable archive and SHA256SUMS
+      - name: Package portable archive, generate SHA256SUMS, and verify assets
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
+          $ErrorActionPreference = "Stop"
+          $tag = $env:RELEASE_TAG
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            throw "RELEASE_TAG environment variable is empty."
+          }
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $setupName = "SkyDuet-$tag-win-x64-setup.exe"
+          $portableName = "SkyDuet-$tag-win-x64-portable.zip"
+          $setupPath = "release-assets/$setupName"
+          $portablePath = "release-assets/$portableName"
+          $sumsPath = "release-assets/SHA256SUMS.txt"
+
+          if (Test-Path "release-assets") {
+            Remove-Item -Recurse -Force "release-assets"
+          }
           New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
 
-          # Copy NSIS installer
-          Get-ChildItem "target/release/bundle/nsis/*.exe" | ForEach-Object {
-            Copy-Item $_.FullName "release-assets/SkyDuet-$tag-win-x64-setup.exe"
+          # Copy NSIS installer (strictly require exact single match)
+          $nsisInstallers = @(Get-ChildItem -Path "target/release/bundle/nsis/*.exe" -File -ErrorAction SilentlyContinue)
+          if ($nsisInstallers.Count -ne 1) {
+            $matched = if ($nsisInstallers.Count -gt 0) {
+              ($nsisInstallers | ForEach-Object { $_.Name }) -join ", "
+            } else {
+              "none"
+            }
+            throw "Expected exactly 1 NSIS installer matching 'target/release/bundle/nsis/*.exe', found $($nsisInstallers.Count) ($matched)."
           }
+          Copy-Item -Path $nsisInstallers[0].FullName -Destination $setupPath -Force
 
           # Build portable zip
+          $desktopExe = "target/release/skyduet-desktop.exe"
+          if (-not (Test-Path -Path $desktopExe -PathType Leaf)) {
+            throw "Expected desktop binary '$desktopExe' was not produced."
+          }
           $portableDir = "release-assets/portable-staging"
           New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
-          Copy-Item "target/release/skyduet-desktop.exe" "$portableDir/SkyDuet.exe"
-          Copy-Item "README.md" "$portableDir/README.md"
-          Copy-Item "LICENSE" "$portableDir/LICENSE"
-          Compress-Archive -Path "$portableDir/*" -DestinationPath "release-assets/SkyDuet-$tag-win-x64-portable.zip" -Force
+          Copy-Item -Path $desktopExe -Destination "$portableDir/SkyDuet.exe" -Force
+          Copy-Item -Path "README.md" -Destination "$portableDir/README.md" -Force
+          Copy-Item -Path "LICENSE" -Destination "$portableDir/LICENSE" -Force
+          Compress-Archive -Path "$portableDir/*" -DestinationPath $portablePath -Force
           Remove-Item -Recurse -Force $portableDir
 
-          # Generate SHA256SUMS.txt
-          $hashes = Get-ChildItem "release-assets/*" -File | ForEach-Object {
-            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
-            "$h  $($_.Name)"
+          # Generate SHA256SUMS.txt (deterministic order, excluding SHA256SUMS.txt itself)
+          $hashes = Get-ChildItem -Path "release-assets/*" -File |
+            Where-Object { $_.Name -ne "SHA256SUMS.txt" } |
+            Sort-Object Name |
+            ForEach-Object {
+              $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+              "$h  $($_.Name)"
+            }
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "release-assets").Path "SHA256SUMS.txt"), (($hashes -join "`n") + "`n"), $utf8NoBom)
+
+          # Strict non-empty artifact & checksum assertions
+          foreach ($requiredPath in @($setupPath, $portablePath, $sumsPath)) {
+            if (-not (Test-Path -Path $requiredPath -PathType Leaf)) {
+              throw "Missing required release artifact: $requiredPath"
+            }
+            $fileLength = (Get-Item -Path $requiredPath).Length
+            if ($fileLength -le 0) {
+              throw "Release artifact is empty (0 bytes): $requiredPath"
+            }
+            Write-Host "Verified artifact: $requiredPath ($fileLength bytes)"
           }
-          $hashes | Out-File -FilePath "release-assets/SHA256SUMS.txt" -Encoding utf8
+
+          $sumsLines = @(Get-Content -Path $sumsPath)
+          foreach ($expectedFile in @($setupName, $portableName)) {
+            $pattern = "^[0-9a-f]{64}  " + [regex]::Escape($expectedFile) + "$"
+            if (-not ($sumsLines | Where-Object { $_ -match $pattern })) {
+              throw "SHA256SUMS.txt is missing a valid SHA-256 entry for '$expectedFile'."
+            }
+          }
+          Write-Host "Verified SHA256SUMS.txt entries:"
+          $sumsLines | ForEach-Object { Write-Host "  $_" }
 
       - name: Generate Changelog via git-cliff
         id: cliff

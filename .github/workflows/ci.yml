@@ -18,6 +18,7 @@ jobs:
   governance-check:
     name: Governance & Commit Policy Check
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       issues: read
@@ -192,6 +193,7 @@ jobs:
   frontend-check:
     name: Frontend Typecheck & Build
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -234,6 +236,7 @@ jobs:
 
   python-plugin-test:
     name: AI Audio Plugin Unit Tests (${{ matrix.os }})
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -253,10 +256,11 @@ jobs:
 
   rust-check:
     name: Rust Check & Test (${{ matrix.os }})
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -289,6 +293,7 @@ jobs:
           cache-on-failure: true
 
       - name: Prepare frontendDist placeholder for Tauri context macro
+        if: runner.os == 'Windows'
         shell: bash
         run: |
           mkdir -p apps/desktop/dist
@@ -297,8 +302,18 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy
+      - name: Run Clippy (Windows full workspace)
+        if: runner.os == 'Windows'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run unit tests
+      - name: Run unit tests (Windows full workspace)
+        if: runner.os == 'Windows'
         run: cargo test --workspace
+
+      - name: Run Clippy (Ubuntu platform-independent crates)
+        if: runner.os == 'Linux'
+        run: cargo clippy -p skyduet-core -p skyduet-platform --all-targets -- -D warnings
+
+      - name: Run unit tests (Ubuntu platform-independent crates)
+        if: runner.os == 'Linux'
+        run: cargo test -p skyduet-core -p skyduet-platform

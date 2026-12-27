@@ -1,6 +1,17 @@
-import { describe, expect, it } from "vitest";
+import "@testing-library/jest-dom/vitest";
+import React from "react";
+import { cleanup, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import zhCN from "../../locales/zh-CN.json";
 import enUS from "../../locales/en-US.json";
+import type { InstrumentProfile, LocaleMode } from "../../types";
+import {
+  I18nProvider,
+  resolveLang,
+  useI18n,
+  type I18nContextValue,
+  type TranslationKey,
+} from "../i18n";
 
 const BANNED_ZH_PHRASES = ["绝不", "彻底", "杜绝", "严丝合缝"] as const;
 
@@ -92,5 +103,211 @@ describe("i18n locale dictionaries (V4)", () => {
 
     expect(zhMap["settings.diag.title"]).toBeUndefined();
     expect(enMap["settings.diag.title"]).toBeUndefined();
+  });
+});
+
+describe("I18nProvider, useI18n & resolveLang runtime behavior", () => {
+  const originalNavigatorLangDescriptor = Object.getOwnPropertyDescriptor(
+    window.navigator,
+    "language"
+  );
+  const originalHtmlLang = document.documentElement.lang;
+
+  afterEach(() => {
+    cleanup();
+    if (originalNavigatorLangDescriptor) {
+      Object.defineProperty(
+        window.navigator,
+        "language",
+        originalNavigatorLangDescriptor
+      );
+    } else {
+      delete (window.navigator as { language?: unknown }).language;
+    }
+    document.documentElement.lang = originalHtmlLang;
+    vi.restoreAllMocks();
+  });
+
+  function setNavigatorLanguage(lang: string) {
+    Object.defineProperty(window.navigator, "language", {
+      configurable: true,
+      value: lang,
+    });
+  }
+
+  it("resolves explicit locales and auto-detects navigator.language accurately", () => {
+    setNavigatorLanguage("en-US");
+    expect(resolveLang("zh-CN")).toBe("zh-CN");
+    expect(resolveLang("en-US")).toBe("en-US");
+    expect(resolveLang("system")).toBe("en-US");
+    expect(resolveLang(undefined)).toBe("en-US");
+
+    setNavigatorLanguage("zh-TW");
+    expect(resolveLang("system")).toBe("zh-CN");
+    expect(resolveLang(undefined)).toBe("zh-CN");
+
+    setNavigatorLanguage("ZH-CN");
+    expect(resolveLang("system")).toBe("zh-CN");
+
+    setNavigatorLanguage("ja-JP");
+    expect(resolveLang("system")).toBe("en-US");
+
+    setNavigatorLanguage("");
+    expect(resolveLang("system")).toBe("en-US");
+  });
+
+  it("throws a clear error when useI18n is called outside I18nProvider", () => {
+    const consoleErrorSpy = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+
+    const BareConsumer: React.FC = () => {
+      useI18n();
+      return null;
+    };
+
+    expect(() => render(React.createElement(BareConsumer))).toThrow(
+      "useI18n must be used within an I18nProvider"
+    );
+    expect(consoleErrorSpy).toHaveBeenCalled();
+  });
+
+  it("syncs document.documentElement.lang, interpolates {{var}}, and falls back cleanly on missing vars/keys", () => {
+    let latestCtx: I18nContextValue | null = null;
+
+    const Probe: React.FC = () => {
+      const ctx = useI18n();
+      latestCtx = ctx;
+      return React.createElement(
+        "div",
+        { "data-testid": "i18n-probe" },
+        ctx.t("common.ipcTimeout", { command: "read_logs", seconds: 12 })
+      );
+    };
+
+    setNavigatorLanguage("zh-CN");
+    const { rerender } = render(
+      React.createElement(I18nProvider, {
+        localeMode: "zh-CN" as LocaleMode,
+        children: React.createElement(Probe),
+      })
+    );
+
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(screen.getByTestId("i18n-probe")).toHaveTextContent(
+      "请求超时（read_logs，等待 12 秒），请稍后重试"
+    );
+    expect(latestCtx!.lang).toBe("zh-CN");
+    expect(latestCtx!.localeMode).toBe("zh-CN");
+    // Unmatched placeholder stays intact
+    expect(
+      latestCtx!.t("common.ipcTimeout", { command: "only_cmd" })
+    ).toContain("{{seconds}}");
+    // Unknown runtime key falls back to the key string itself
+    expect(latestCtx!.t("nonexistent.runtime.key" as TranslationKey)).toBe(
+      "nonexistent.runtime.key"
+    );
+
+    // Switching locale updates documentElement.lang and translations
+    rerender(
+      React.createElement(I18nProvider, {
+        localeMode: "en-US" as LocaleMode,
+        children: React.createElement(Probe),
+      })
+    );
+
+    expect(document.documentElement.lang).toBe("en-US");
+    expect(screen.getByTestId("i18n-probe")).toHaveTextContent(
+      "Request timed out (read_logs, waited 12s). Please retry."
+    );
+    expect(latestCtx!.t("common.keyCount", { count: 15 })).toBe("15-key");
+
+    // Switching to system picks up navigator.language ("zh-CN")
+    rerender(
+      React.createElement(I18nProvider, {
+        localeMode: "system" as LocaleMode,
+        children: React.createElement(Probe),
+      })
+    );
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(latestCtx!.lang).toBe("zh-CN");
+  });
+
+  it("formats instrumentName, drumPadLabel, and quietnessLabel across both locales with safe fallbacks", () => {
+    let ctx!: I18nContextValue;
+    const Capture: React.FC = () => {
+      ctx = useI18n();
+      return null;
+    };
+
+    const fullInst = {
+      id: "piano_standard",
+      nameZh: "常规钢琴",
+      nameEn: "Piano Keyboard",
+    } as InstrumentProfile;
+    const enOnlyInst = {
+      id: "custom_en",
+      nameZh: "",
+      nameEn: "Custom Synth",
+    } as InstrumentProfile;
+    const zhOnlyInst = {
+      id: "custom_zh",
+      nameZh: "自定义笛子",
+      nameEn: "",
+    } as InstrumentProfile;
+    const emptyNameInst = {
+      id: "nameless",
+      nameZh: "",
+      nameEn: "",
+    } as InstrumentProfile;
+
+    const { rerender } = render(
+      React.createElement(I18nProvider, {
+        localeMode: "zh-CN" as LocaleMode,
+        children: React.createElement(Capture),
+      })
+    );
+
+    expect(ctx.instrumentName(fullInst, "fallback")).toBe("常规钢琴");
+    expect(ctx.instrumentName(enOnlyInst, "fallback")).toBe("Custom Synth");
+    expect(ctx.instrumentName(emptyNameInst, "fallback_id")).toBe(
+      "fallback_id"
+    );
+    expect(ctx.instrumentName(emptyNameInst)).toBe("");
+    expect(ctx.instrumentName(null, "missing_id")).toBe("missing_id");
+    expect(ctx.instrumentName(undefined)).toBe("");
+
+    expect(ctx.drumPadLabel("底鼓")).toBe("底鼓");
+    expect(ctx.drumPadLabel("  军鼓  ")).toBe("军鼓");
+    expect(ctx.drumPadLabel("Custom Pad")).toBe("Custom Pad");
+
+    expect(ctx.quietnessLabel("high")).toBe("高");
+    expect(ctx.quietnessLabel("  medium_high ")).toBe("中高");
+    expect(ctx.quietnessLabel("低")).toBe("低");
+    expect(ctx.quietnessLabel("unknown_level")).toBe("unknown_level");
+
+    rerender(
+      React.createElement(I18nProvider, {
+        localeMode: "en-US" as LocaleMode,
+        children: React.createElement(Capture),
+      })
+    );
+
+    expect(ctx.instrumentName(fullInst, "fallback")).toBe("Piano Keyboard");
+    expect(ctx.instrumentName(zhOnlyInst, "fallback")).toBe("自定义笛子");
+    expect(ctx.instrumentName(emptyNameInst, "fallback_id")).toBe(
+      "fallback_id"
+    );
+    expect(ctx.instrumentName(emptyNameInst)).toBe("");
+
+    expect(ctx.drumPadLabel("底鼓")).toBe("Kick");
+    expect(ctx.drumPadLabel("  军鼓  ")).toBe("Snare");
+    expect(ctx.drumPadLabel("Custom Pad")).toBe("Custom Pad");
+
+    expect(ctx.quietnessLabel("high")).toBe("High");
+    expect(ctx.quietnessLabel("medium_high")).toBe("Medium-High");
+    expect(ctx.quietnessLabel("中")).toBe("Medium");
+    expect(ctx.quietnessLabel("低")).toBe("Low");
+    expect(ctx.quietnessLabel("unknown_level")).toBe("unknown_level");
   });
 });
