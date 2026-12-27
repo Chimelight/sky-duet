@@ -213,7 +213,7 @@ function renderStudio(options?: {
           customInstrumentIcons={{}}
           sampledIds={new Set()}
           drumProfiles={{}}
-          onUpdateProject={vi.fn().mockResolvedValue(undefined)}
+          onUpdateProject={vi.fn().mockResolvedValue(true)}
           onRenameProject={onRenameProject}
           onSplitTrack={vi.fn().mockResolvedValue(undefined)}
           onDuplicateTrack={vi.fn().mockResolvedValue(undefined)}
@@ -221,7 +221,7 @@ function renderStudio(options?: {
           onExportProject={vi.fn().mockResolvedValue(undefined)}
           onCopyProjectPath={vi.fn().mockResolvedValue(undefined)}
           onReloadFromDisk={vi.fn().mockResolvedValue(undefined)}
-          onSaveDrumProfile={vi.fn().mockResolvedValue(undefined)}
+          onSaveDrumProfile={vi.fn().mockResolvedValue(true)}
           onOpenOverlay={vi.fn()}
         />
       </I18nProvider>
@@ -584,7 +584,7 @@ describe("Project Rename UI (GitHub Issue #28)", () => {
             customInstrumentIcons={{}}
             sampledIds={new Set()}
             drumProfiles={{}}
-            onUpdateProject={vi.fn().mockResolvedValue(undefined)}
+            onUpdateProject={vi.fn().mockResolvedValue(true)}
             onRenameProject={onRenameProject}
             onSplitTrack={vi.fn().mockResolvedValue(undefined)}
             onDuplicateTrack={vi.fn().mockResolvedValue(undefined)}
@@ -592,7 +592,7 @@ describe("Project Rename UI (GitHub Issue #28)", () => {
             onExportProject={vi.fn().mockResolvedValue(undefined)}
             onCopyProjectPath={vi.fn().mockResolvedValue(undefined)}
             onReloadFromDisk={vi.fn().mockResolvedValue(undefined)}
-            onSaveDrumProfile={vi.fn().mockResolvedValue(undefined)}
+            onSaveDrumProfile={vi.fn().mockResolvedValue(true)}
             onOpenOverlay={vi.fn()}
           />
         </I18nProvider>
@@ -614,7 +614,7 @@ describe("Project Rename UI (GitHub Issue #28)", () => {
             customInstrumentIcons={{}}
             sampledIds={new Set()}
             drumProfiles={{}}
-            onUpdateProject={vi.fn().mockResolvedValue(undefined)}
+            onUpdateProject={vi.fn().mockResolvedValue(true)}
             onRenameProject={onRenameProject}
             onSplitTrack={vi.fn().mockResolvedValue(undefined)}
             onDuplicateTrack={vi.fn().mockResolvedValue(undefined)}
@@ -622,7 +622,7 @@ describe("Project Rename UI (GitHub Issue #28)", () => {
             onExportProject={vi.fn().mockResolvedValue(undefined)}
             onCopyProjectPath={vi.fn().mockResolvedValue(undefined)}
             onReloadFromDisk={vi.fn().mockResolvedValue(undefined)}
-            onSaveDrumProfile={vi.fn().mockResolvedValue(undefined)}
+            onSaveDrumProfile={vi.fn().mockResolvedValue(true)}
             onOpenOverlay={vi.fn()}
           />
         </I18nProvider>
@@ -657,7 +657,7 @@ describe("Project Rename UI (GitHub Issue #28)", () => {
             customInstrumentIcons={{}}
             sampledIds={new Set()}
             drumProfiles={{}}
-            onUpdateProject={vi.fn().mockResolvedValue(undefined)}
+            onUpdateProject={vi.fn().mockResolvedValue(true)}
             onRenameProject={onRenameProject}
             onSplitTrack={vi.fn().mockResolvedValue(undefined)}
             onDuplicateTrack={vi.fn().mockResolvedValue(undefined)}
@@ -665,7 +665,7 @@ describe("Project Rename UI (GitHub Issue #28)", () => {
             onExportProject={vi.fn().mockResolvedValue(undefined)}
             onCopyProjectPath={vi.fn().mockResolvedValue(undefined)}
             onReloadFromDisk={vi.fn().mockResolvedValue(undefined)}
-            onSaveDrumProfile={vi.fn().mockResolvedValue(undefined)}
+            onSaveDrumProfile={vi.fn().mockResolvedValue(true)}
             onOpenOverlay={vi.fn()}
           />
         </I18nProvider>
@@ -688,7 +688,7 @@ describe("Project Rename UI (GitHub Issue #28)", () => {
             customInstrumentIcons={{}}
             sampledIds={new Set()}
             drumProfiles={{}}
-            onUpdateProject={vi.fn().mockResolvedValue(undefined)}
+            onUpdateProject={vi.fn().mockResolvedValue(true)}
             onRenameProject={onRenameProject}
             onSplitTrack={vi.fn().mockResolvedValue(undefined)}
             onDuplicateTrack={vi.fn().mockResolvedValue(undefined)}
@@ -696,7 +696,7 @@ describe("Project Rename UI (GitHub Issue #28)", () => {
             onExportProject={vi.fn().mockResolvedValue(undefined)}
             onCopyProjectPath={vi.fn().mockResolvedValue(undefined)}
             onReloadFromDisk={vi.fn().mockResolvedValue(undefined)}
-            onSaveDrumProfile={vi.fn().mockResolvedValue(undefined)}
+            onSaveDrumProfile={vi.fn().mockResolvedValue(true)}
             onOpenOverlay={vi.fn()}
           />
         </I18nProvider>

@@ -50,6 +50,7 @@ import { InstrumentIcon } from "./InstrumentIcon";
 type PickerFilter = "all" | "15key" | "8key" | "sustain" | "sampled";
 
 const SPEED_PRESETS = [0.5, 0.75, 0.85, 1.0, 1.15, 1.25, 1.5] as const;
+const HIGHLIGHT_SLIDER_DEBOUNCE_MS = 180;
 
 interface StudioPageProps {
   analysis: ProjectAnalysisResponse | null;
@@ -59,7 +60,7 @@ interface StudioPageProps {
   sampledIds: Set<string>;
   drumProfiles: Record<string, DrumInstrumentProfile>;
   developerMode?: boolean;
-  onUpdateProject: (project: SkyDuetProject) => Promise<void>;
+  onUpdateProject: (project: SkyDuetProject) => Promise<boolean>;
   onRenameProject?: (projectId: string, newTitle: string) => Promise<boolean>;
   onSplitTrack: (trackId: string) => Promise<void>;
   onDuplicateTrack: (trackId: string) => Promise<void>;
@@ -67,7 +68,7 @@ interface StudioPageProps {
   onExportProject: () => Promise<void>;
   onCopyProjectPath: () => Promise<void>;
   onReloadFromDisk: () => Promise<void>;
-  onSaveDrumProfile: (profile: DrumInstrumentProfile) => Promise<void>;
+  onSaveDrumProfile: (profile: DrumInstrumentProfile) => Promise<boolean>;
   onOpenOverlay: () => void;
 }
 
@@ -203,16 +204,88 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const [draftTitle, setDraftTitle] = useState("");
   const [renameError, setRenameError] = useState<string | null>(null);
   const [renamingTitle, setRenamingTitle] = useState(false);
+  const [trackNameDraft, setTrackNameDraft] = useState("");
+  const [draftClipStartMs, setDraftClipStartMs] = useState<number | null>(null);
   const activeProjectIdRef = useRef<string | null>(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
+  const lastProjectSignatureRef = useRef<string | null>(null);
+  const lastCommittedTrackNameRef = useRef<{
+    trackId: string;
+    name: string;
+  } | null>(null);
+  const clipDebounceTimerRef = useRef<number | null>(null);
+  const clipCommitSeqRef = useRef(0);
+  const mountedRef = useRef(true);
 
-  // Reset inline title editor cleanly when switching active project
+  const project = analysis?.project ?? null;
+  const latestProjectRef = useRef<SkyDuetProject | null>(project);
+  latestProjectRef.current = project;
+  const onUpdateProjectRef = useRef(onUpdateProject);
+  onUpdateProjectRef.current = onUpdateProject;
+
+  const cancelClipDebounce = useCallback(() => {
+    clipCommitSeqRef.current += 1;
+    if (clipDebounceTimerRef.current !== null) {
+      window.clearTimeout(clipDebounceTimerRef.current);
+      clipDebounceTimerRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cancelClipDebounce();
+    };
+  }, [cancelClipDebounce]);
+
+  const projectSignature = useMemo(() => {
+    if (!project) return null;
+    if (activeProjectId) return `id:${activeProjectId}`;
+    return `anon:${project.meta.sourceType}_${project.meta.durationMs}_${project.meta.bpm}`;
+  }, [activeProjectId, project]);
+
+  // Reset per-project UI state cleanly on genuine project switches (preserving state across title/track edits)
+  useEffect(() => {
+    if (projectSignature === lastProjectSignatureRef.current) return;
+    lastProjectSignatureRef.current = projectSignature;
     setEditingTitle(false);
     setDraftTitle("");
     setRenameError(null);
     setRenamingTitle(false);
-  }, [activeProjectId]);
+    setSoloTrackId(null);
+    setCheckedMergeIds([]);
+    setSelectedTrackId(null);
+    lastCommittedTrackNameRef.current = null;
+    cancelClipDebounce();
+    setDraftClipStartMs(null);
+  }, [projectSignature, cancelClipDebounce]);
+
+  // Prune stale track references whenever tracks are deleted or merged
+  useEffect(() => {
+    const validIds = new Set((project?.tracks ?? []).map((tr) => tr.id));
+    setSoloTrackId((prev) => (prev && !validIds.has(prev) ? null : prev));
+    setCheckedMergeIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+    setSelectedTrackId((prev) => (prev && !validIds.has(prev) ? null : prev));
+  }, [project?.tracks]);
+
+  // Clear local clip preview when backend clip range updates and no debounce is pending
+  useEffect(() => {
+    if (clipDebounceTimerRef.current === null) {
+      setDraftClipStartMs(null);
+    }
+  }, [project?.duetClip.startMs, project?.duetClip.endMs]);
+
+  // Cancel any pending clip slider debounce when leaving duet mode
+  useEffect(() => {
+    if (project?.playMode !== "duet") {
+      cancelClipDebounce();
+      setDraftClipStartMs(null);
+    }
+  }, [project?.playMode, cancelClipDebounce]);
 
   const instMap = useMemo(
     () => new Map(instruments.map((i) => [i.id, i])),
@@ -246,14 +319,17 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     });
   }, [instruments, pickerFilter, pickerQuery, sampledIds]);
 
-  const project = analysis?.project ?? null;
-
   const activeTrack: Track | null = useMemo(() => {
     if (!project || project.tracks.length === 0) return null;
     return (
       project.tracks.find((tr) => tr.id === selectedTrackId) ?? project.tracks[0]
     );
   }, [project, selectedTrackId]);
+
+  useEffect(() => {
+    setTrackNameDraft(activeTrack?.name ?? "");
+    lastCommittedTrackNameRef.current = null;
+  }, [activeTrack?.id, activeTrack?.name, projectSignature]);
 
   const activeReport = useMemo(() => {
     if (!analysis || !activeTrack) return null;
@@ -305,23 +381,26 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const auditionContentSignature = useMemo(() => {
     if (!analysis || !project) return "";
     const parts = [
-      project.meta.title,
+      activeProjectId ?? "",
+      project.meta.sourceType,
+      String(project.meta.durationMs),
       project.playMode,
       String(project.tuning.targetKey),
       String(project.duetClip.startMs),
       String(project.duetClip.endMs),
     ];
     if (project.playMode === "solo" && analysis.soloMixdownReport) {
-      parts.push(`solo:${analysis.soloMixdownReport.events.length}`);
-    } else {
-      for (const rep of analysis.mappedTracks) {
-        parts.push(
-          `${rep.trackId}:${rep.instrumentId}:${rep.events.length}:${rep.chosenOctaveShift}`
-        );
-      }
+      parts.push(
+        `solo:${analysis.soloMixdownReport.instrumentId}:${analysis.soloMixdownReport.events.length}`
+      );
+    }
+    for (const rep of analysis.mappedTracks) {
+      parts.push(
+        `${rep.trackId}:${rep.instrumentId}:${rep.events.length}:${rep.chosenOctaveShift}`
+      );
     }
     return parts.join("|");
-  }, [analysis, project]);
+  }, [activeProjectId, analysis, project]);
 
   // Sync tracks into AuditionEngine when song structure / instrument / key changes
   useEffect(() => {
@@ -334,41 +413,25 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       1000,
       project.playMode === "duet" ? clipDur : project.meta.durationMs
     );
-
-    if (project.playMode === "solo" && analysis.soloMixdownReport) {
-      const piano =
-        resolveInstrument(instMap, "piano_standard") ?? instruments[0];
-      const soloTracks: AuditionTrack[] = [
-        {
-          id: "solo_mixdown",
-          muted: false,
-          solo: false,
-          instrumentId: piano?.id ?? "piano_standard",
-          instrument: piano,
-          events: analysis.soloMixdownReport.events.map((e) => ({
-            timeMs: e.timeMs,
-            durationMs: e.durationMs,
-            keyIndex: e.keyIndex,
-            sourceMidi: e.sourceMidi,
-            velocity: e.velocity,
-          })),
-        },
-      ];
-      auditionEngine.load({
-        tracks: soloTracks,
-        durationMs: windowMs,
-        targetKey: project.tuning.targetKey,
-      });
-      return;
-    }
+    const hasSoloMixdown =
+      project.playMode === "solo" && Boolean(analysis.soloMixdownReport);
+    const effectiveSoloId =
+      soloTrackId && project.tracks.some((tr) => tr.id === soloTrackId)
+        ? soloTrackId
+        : null;
+    const hasTrackOverride =
+      Boolean(effectiveSoloId) || project.tracks.some((tr) => tr.muted);
 
     const multiTracks: AuditionTrack[] = analysis.mappedTracks.map((rep) => {
       const tr = project.tracks.find((x) => x.id === rep.trackId);
       const inst = resolveInstrument(instMap, rep.instrumentId) ?? instruments[0];
       return {
         id: rep.trackId,
-        muted: Boolean(tr?.muted),
-        solo: soloTrackId === rep.trackId,
+        muted: hasSoloMixdown && !hasTrackOverride ? true : Boolean(tr?.muted),
+        solo:
+          hasSoloMixdown && !hasTrackOverride
+            ? false
+            : effectiveSoloId === rep.trackId,
         instrumentId: rep.instrumentId,
         instrument: inst,
         events: rep.events.map((e) => ({
@@ -381,8 +444,39 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       };
     });
 
+    const tracksToLoad: AuditionTrack[] =
+      hasSoloMixdown && analysis.soloMixdownReport
+        ? [
+            {
+              id: "solo_mixdown",
+              muted: hasTrackOverride,
+              solo: false,
+              instrumentId:
+                resolveInstrument(
+                  instMap,
+                  analysis.soloMixdownReport.instrumentId || "piano_standard"
+                )?.id ??
+                analysis.soloMixdownReport.instrumentId ??
+                "piano_standard",
+              instrument:
+                resolveInstrument(
+                  instMap,
+                  analysis.soloMixdownReport.instrumentId || "piano_standard"
+                ) ?? instruments[0],
+              events: analysis.soloMixdownReport.events.map((e) => ({
+                timeMs: e.timeMs,
+                durationMs: e.durationMs,
+                keyIndex: e.keyIndex,
+                sourceMidi: e.sourceMidi,
+                velocity: e.velocity,
+              })),
+            },
+            ...multiTracks,
+          ]
+        : multiTracks;
+
     auditionEngine.load({
-      tracks: multiTracks,
+      tracks: tracksToLoad,
       durationMs: windowMs,
       targetKey: project.tuning.targetKey,
     });
@@ -392,21 +486,30 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   // Real-time Mute / Solo synchronization without interrupting playback
   useEffect(() => {
     if (!project) return;
-    if (project.playMode === "solo") {
-      auditionEngine.setTrackMix({
-        solo_mixdown: { muted: false, solo: false },
-      });
-      return;
-    }
+    const hasSoloMixdown =
+      project.playMode === "solo" && Boolean(analysis?.soloMixdownReport);
+    const effectiveSoloId =
+      soloTrackId && project.tracks.some((tr) => tr.id === soloTrackId)
+        ? soloTrackId
+        : null;
+    const hasTrackOverride =
+      Boolean(effectiveSoloId) || project.tracks.some((tr) => tr.muted);
+
     const mix: Record<string, { muted: boolean; solo: boolean }> = {};
+    if (hasSoloMixdown) {
+      mix.solo_mixdown = { muted: hasTrackOverride, solo: false };
+    }
     for (const tr of project.tracks) {
       mix[tr.id] = {
-        muted: Boolean(tr.muted),
-        solo: soloTrackId === tr.id,
+        muted: hasSoloMixdown && !hasTrackOverride ? true : Boolean(tr.muted),
+        solo:
+          hasSoloMixdown && !hasTrackOverride
+            ? false
+            : effectiveSoloId === tr.id,
       };
     }
     auditionEngine.setTrackMix(mix);
-  }, [project, soloTrackId]);
+  }, [analysis?.soloMixdownReport, project, soloTrackId]);
 
   if (!analysis || !project) {
     return (
@@ -425,16 +528,94 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     1000,
     project.duetClip.endMs - project.duetClip.startMs
   );
+  const effectiveClipStartMs = draftClipStartMs ?? project.duetClip.startMs;
+  const effectiveClipEndMs =
+    draftClipStartMs !== null
+      ? Math.min(project.meta.durationMs, draftClipStartMs + clipDuration)
+      : project.duetClip.endMs;
+  const effectiveSoloTrackId =
+    soloTrackId && project.tracks.some((tr) => tr.id === soloTrackId)
+      ? soloTrackId
+      : null;
   const stripWindowMs = Math.max(
     1000,
     project.playMode === "duet" ? clipDuration : project.meta.durationMs
   );
   const playheadScoreMs = auditionMs;
 
-  const mutateProject = (fn: (draft: SkyDuetProject) => void) => {
+  const mutateProject = (
+    fn: (draft: SkyDuetProject) => void
+  ): Promise<boolean> => {
     const draft: SkyDuetProject = JSON.parse(JSON.stringify(project));
     fn(draft);
-    void onUpdateProject(draft);
+    return Promise.resolve(onUpdateProject(draft)).catch(() => false);
+  };
+
+  const handleClipStartSliderChange = (nextStartMs: number) => {
+    setDraftClipStartMs(nextStartMs);
+    cancelClipDebounce();
+    clipDebounceTimerRef.current = window.setTimeout(() => {
+      clipDebounceTimerRef.current = null;
+      const curProject = latestProjectRef.current;
+      if (!curProject || curProject.playMode !== "duet") {
+        if (mountedRef.current) {
+          setDraftClipStartMs(null);
+        }
+        return;
+      }
+      const curClipDur = Math.max(
+        1000,
+        curProject.duetClip.endMs - curProject.duetClip.startMs
+      );
+      const draft: SkyDuetProject = JSON.parse(JSON.stringify(curProject));
+      draft.duetClip.startMs = nextStartMs;
+      draft.duetClip.endMs = Math.min(
+        draft.meta.durationMs,
+        nextStartMs + curClipDur
+      );
+      const seq = ++clipCommitSeqRef.current;
+      void Promise.resolve(onUpdateProjectRef.current(draft))
+        .catch(() => false)
+        .finally(() => {
+          if (
+            mountedRef.current &&
+            clipDebounceTimerRef.current === null &&
+            seq === clipCommitSeqRef.current
+          ) {
+            setDraftClipStartMs(null);
+          }
+        });
+    }, HIGHLIGHT_SLIDER_DEBOUNCE_MS);
+  };
+
+  const commitTrackNameDraft = async (rawValue: string) => {
+    if (!activeTrack) return;
+    const trimmed = rawValue.trim();
+    if (!trimmed) {
+      setTrackNameDraft(activeTrack.name);
+      return;
+    }
+    if (
+      trimmed === activeTrack.name ||
+      (lastCommittedTrackNameRef.current?.trackId === activeTrack.id &&
+        lastCommittedTrackNameRef.current.name === trimmed)
+    ) {
+      setTrackNameDraft(trimmed);
+      return;
+    }
+    const commitToken = {
+      trackId: activeTrack.id,
+      name: trimmed,
+    };
+    lastCommittedTrackNameRef.current = commitToken;
+    setTrackNameDraft(trimmed);
+    const ok = await mutateProject((d) => {
+      const tr = d.tracks.find((x) => x.id === activeTrack.id);
+      if (tr) tr.name = trimmed;
+    });
+    if (!ok && lastCommittedTrackNameRef.current === commitToken) {
+      lastCommittedTrackNameRef.current = null;
+    }
   };
 
   const handleToggleAudition = async () => {
@@ -822,8 +1003,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                 <div className="flex items-center gap-2 text-xs font-medium">
                   <span>{t("studio.clip.title")}</span>
                   <span className="text-[var(--text-muted)] font-mono-num">
-                    ({formatTimeMs(project.duetClip.startMs)} –{" "}
-                    {formatTimeMs(project.duetClip.endMs)},{" "}
+                    ({formatTimeMs(effectiveClipStartMs)} –{" "}
+                    {formatTimeMs(effectiveClipEndMs)},{" "}
                     {t("studio.clip.effectiveDuration", {
                       seconds: Math.round(clipDuration / 1000),
                     })}
@@ -837,7 +1018,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   {[60_000, 30_000].map((lim) => (
                     <button
                       key={lim}
-                      onClick={() =>
+                      onClick={() => {
+                        cancelClipDebounce();
+                        setDraftClipStartMs(null);
                         mutateProject((d) => {
                           d.duetClip.maxLimitMs = lim;
                           const win =
@@ -848,8 +1031,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                             d.meta.durationMs,
                             d.duetClip.startMs + win
                           );
-                        })
-                      }
+                        });
+                      }}
                       className={`px-2 py-0.5 rounded border text-xs cursor-pointer ${
                         project.duetClip.maxLimitMs === lim
                           ? "border-[var(--accent-primary)] text-[var(--accent-primary)] bg-[var(--accent-primary)]/10"
@@ -866,17 +1049,19 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               <div className="flex flex-wrap gap-2">
                 {analysis.highlights.map((h) => {
                   const isActive =
-                    h.startMs === project.duetClip.startMs &&
-                    h.endMs === project.duetClip.endMs;
+                    h.startMs === effectiveClipStartMs &&
+                    h.endMs === effectiveClipEndMs;
                   return (
                     <button
                       key={h.rank}
-                      onClick={() =>
+                      onClick={() => {
+                        cancelClipDebounce();
+                        setDraftClipStartMs(null);
                         mutateProject((d) => {
                           d.duetClip.startMs = h.startMs;
                           d.duetClip.endMs = h.endMs;
-                        })
-                      }
+                        });
+                      }}
                       className={`text-left rounded-md border px-2.5 py-1.5 text-xs transition cursor-pointer ${
                         isActive
                           ? "border-[var(--accent-primary)] bg-[var(--accent-primary)]/10"
@@ -908,7 +1093,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   <div
                     className="absolute top-0 bottom-0 bg-[var(--accent-primary)]/25 border-x-2 border-[var(--accent-primary)]"
                     style={{
-                      left: `${(project.duetClip.startMs / totalDuration) * 100}%`,
+                      left: `${(effectiveClipStartMs / totalDuration) * 100}%`,
                       width: `${Math.max(4, (clipDuration / totalDuration) * 100)}%`,
                     }}
                   />
@@ -917,24 +1102,18 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   <span>{t("studio.clip.startOffset")}</span>
                   <input
                     type="range"
+                    data-testid="studio-clip-start-slider"
                     min={0}
                     max={Math.max(0, project.meta.durationMs - clipDuration)}
                     step={1000}
-                    value={project.duetClip.startMs}
-                    onChange={(e) => {
-                      const s = Number(e.target.value);
-                      mutateProject((d) => {
-                        d.duetClip.startMs = s;
-                        d.duetClip.endMs = Math.min(
-                          d.meta.durationMs,
-                          s + clipDuration
-                        );
-                      });
-                    }}
+                    value={effectiveClipStartMs}
+                    onChange={(e) =>
+                      handleClipStartSliderChange(Number(e.target.value))
+                    }
                     className="flex-1 mx-3 accent-[var(--accent-primary)]"
                   />
                   <span>
-                    {formatTimeMs(project.duetClip.startMs)} /{" "}
+                    {formatTimeMs(effectiveClipStartMs)} /{" "}
                     {formatTimeMs(project.meta.durationMs)}
                   </span>
                 </div>
@@ -1017,9 +1196,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   ? Math.max(...events.map((e) => e.timeMs + e.durationMs))
                   : 0;
               const rowTotalMs = Math.max(stripWindowMs, maxEventEnd);
-              const isEffectivelyMuted = soloTrackId
-                ? tr.id !== soloTrackId
-                : tr.muted;
+              const isEffectivelyMuted =
+                tr.muted ||
+                (Boolean(effectiveSoloTrackId) && tr.id !== effectiveSoloTrackId);
               const playheadPct = Math.max(
                 0,
                 Math.min(100, (playheadScoreMs / rowTotalMs) * 100)
@@ -1150,7 +1329,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                           )
                         }
                         className={`px-2 py-1 rounded border text-xs font-mono-num cursor-pointer ${
-                          soloTrackId === tr.id
+                          effectiveSoloTrackId === tr.id
                             ? "border-amber-500 bg-amber-500/15 text-amber-500 font-semibold"
                             : "border-[var(--border-subtle)] text-[var(--text-muted)]"
                         }`}
@@ -1358,13 +1537,26 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                   {t("studio.inspector.selectedTrack")}
                 </div>
                 <input
-                  value={activeTrack.name}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    mutateProject((d) => {
-                      const tr = d.tracks.find((x) => x.id === activeTrack.id);
-                      if (tr) tr.name = val;
-                    });
+                  data-testid="studio-track-name-input"
+                  value={trackNameDraft}
+                  onChange={(e) => setTrackNameDraft(e.target.value)}
+                  onBlur={() => void commitTrackNameDraft(trackNameDraft)}
+                  onKeyDown={(e) => {
+                    if (
+                      e.nativeEvent.isComposing ||
+                      e.keyCode === 229 ||
+                      e.nativeEvent.keyCode === 229
+                    ) {
+                      return;
+                    }
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void commitTrackNameDraft(trackNameDraft);
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      setTrackNameDraft(activeTrack.name);
+                      lastCommittedTrackNameRef.current = null;
+                    }
                   }}
                   className="mt-1 w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-sm font-medium outline-none focus:border-[var(--accent-primary)]"
                 />

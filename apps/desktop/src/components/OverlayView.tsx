@@ -183,7 +183,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   }, [hasSoloMixdownOption, tracks, t]);
 
   // Keep selected track valid whenever project or playMode updates from Main Window.
-  // Use a title-independent project signature so renaming mid-session never wipes recordedIds.
+  // Use a title-independent project signature so renaming mid-session never wipes selectedTrackId/recordedIds.
   useEffect(() => {
     if (tracks.length === 0) {
       if (selectedTrackId) setSelectedTrackId("");
@@ -193,15 +193,9 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       }
       return;
     }
-    const validIds = hasSoloMixdownOption
-      ? [SOLO_MIXDOWN_TRACK_ID, ...tracks.map((tr) => tr.id)]
-      : tracks.map((tr) => tr.id);
-    const stillValid = validIds.includes(selectedTrackId);
-    if (!stillValid) {
-      setSelectedTrackId(
-        hasSoloMixdownOption ? SOLO_MIXDOWN_TRACK_ID : tracks[0].id
-      );
-    }
+    const defaultTrackId = hasSoloMixdownOption
+      ? SOLO_MIXDOWN_TRACK_ID
+      : tracks[0].id;
     const projectKey =
       activeProjectId ??
       (project
@@ -211,8 +205,30 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
         : null);
     if (projectKey !== lastProjectSignatureRef.current) {
       lastProjectSignatureRef.current = projectKey;
-      setRecordedIds(new Set());
+      setRecordedIds((prev) => (prev.size === 0 ? prev : new Set()));
+      if (selectedTrackId !== defaultTrackId) {
+        setSelectedTrackId(defaultTrackId);
+      }
+      return;
     }
+    const validIds = hasSoloMixdownOption
+      ? [SOLO_MIXDOWN_TRACK_ID, ...tracks.map((tr) => tr.id)]
+      : tracks.map((tr) => tr.id);
+    if (!validIds.includes(selectedTrackId)) {
+      setSelectedTrackId(defaultTrackId);
+    }
+    const trackIdSet = new Set(tracks.map((tr) => tr.id));
+    setRecordedIds((prev) => {
+      let changed = false;
+      for (const id of prev) {
+        if (!trackIdSet.has(id)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      return new Set(Array.from(prev).filter((id) => trackIdSet.has(id)));
+    });
   }, [tracks, selectedTrackId, project, activeProjectId, hasSoloMixdownOption]);
 
   // Subscribe to sampler progress and non-focus-stealing overlay banners

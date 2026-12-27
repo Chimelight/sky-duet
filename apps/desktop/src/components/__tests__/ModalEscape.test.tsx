@@ -169,14 +169,14 @@ function renderStudio() {
         customInstrumentIcons={{}}
         sampledIds={new Set()}
         drumProfiles={{}}
-        onUpdateProject={vi.fn().mockResolvedValue(undefined)}
+        onUpdateProject={vi.fn().mockResolvedValue(true)}
         onSplitTrack={vi.fn().mockResolvedValue(undefined)}
         onDuplicateTrack={vi.fn().mockResolvedValue(undefined)}
         onMergeTracks={vi.fn().mockResolvedValue(undefined)}
         onExportProject={vi.fn().mockResolvedValue(undefined)}
         onCopyProjectPath={vi.fn().mockResolvedValue(undefined)}
         onReloadFromDisk={vi.fn().mockResolvedValue(undefined)}
-        onSaveDrumProfile={vi.fn().mockResolvedValue(undefined)}
+        onSaveDrumProfile={vi.fn().mockResolvedValue(true)}
         onOpenOverlay={vi.fn()}
       />
     </I18nProvider>
@@ -188,7 +188,7 @@ function renderAtlas(
     profile: Parameters<
       React.ComponentProps<typeof AtlasPage>["onSaveDrumProfile"]
     >[0]
-  ) => Promise<void> = vi.fn().mockResolvedValue(undefined)
+  ) => Promise<boolean> = vi.fn().mockResolvedValue(true)
 ) {
   return render(
     <I18nProvider localeMode="zh-CN">
@@ -216,13 +216,13 @@ function renderAtlas(
           "/",
         ]}
         keys8Labels={["Y", "U", "I", "O", "P", "H", "J", "K"]}
-        onRegisterInstrument={vi.fn().mockResolvedValue(undefined)}
+        onRegisterInstrument={vi.fn().mockResolvedValue(true)}
         onToggleInstrumentSustain={vi.fn().mockResolvedValue(undefined)}
         onUploadInstrumentIcon={vi.fn().mockResolvedValue(true)}
         onResetInstrumentIcon={vi.fn().mockResolvedValue(undefined)}
-        onAutoSampleInstrument={vi.fn().mockResolvedValue(undefined)}
+        onAutoSampleInstrument={vi.fn().mockResolvedValue(true)}
         onSaveDrumProfile={onSaveDrumProfile}
-        onSaveCustomSpots={vi.fn().mockResolvedValue(undefined)}
+        onSaveCustomSpots={vi.fn().mockResolvedValue(true)}
       />
     </I18nProvider>
   );
@@ -379,10 +379,10 @@ describe("Modal Escape key handling & listener cleanup (Issue #34)", () => {
     const addSpy = vi.spyOn(window, "addEventListener");
     const removeSpy = vi.spyOn(window, "removeEventListener");
 
-    let resolveSave!: () => void;
+    let resolveSave!: (ok: boolean) => void;
     const deferredSave = vi.fn(
       () =>
-        new Promise<void>((resolve) => {
+        new Promise<boolean>((resolve) => {
           resolveSave = resolve;
         })
     );
@@ -419,7 +419,7 @@ describe("Modal Escape key handling & listener cleanup (Issue #34)", () => {
 
     // Finish save -> wizard closes and all exact keydown handler references are removed
     act(() => {
-      resolveSave();
+      resolveSave(true);
     });
     await waitFor(() => {
       expect(
@@ -436,7 +436,7 @@ describe("Modal Escape key handling & listener cleanup (Issue #34)", () => {
     let rejectSave!: (reason?: unknown) => void;
     const failingSave = vi.fn(
       () =>
-        new Promise<void>((_, reject) => {
+        new Promise<boolean>((_, reject) => {
           rejectSave = reject;
         })
     );
