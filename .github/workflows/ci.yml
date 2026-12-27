@@ -15,6 +15,107 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  governance-check:
+    name: Governance & Commit Policy Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (full history for commit range check)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
+      - name: Run commit validator self-test
+        run: node scripts/check-commit-msg.mjs --self-test
+
+      - name: Check commit messages and author email privacy
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ZERO_SHA="0000000000000000000000000000000000000000"
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            RANGE="${PR_BASE_SHA}..${PR_HEAD_SHA}"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "$ZERO_SHA" ] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+              RANGE="${PUSH_BEFORE_SHA}..${CURRENT_SHA}"
+            elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              RANGE="HEAD~1..HEAD"
+            else
+              RANGE="HEAD"
+            fi
+          else
+            if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              RANGE="HEAD~1..HEAD"
+            else
+              RANGE="HEAD"
+            fi
+          fi
+
+          echo "Validating commits in range: $RANGE"
+          node scripts/check-commit-msg.mjs --range "$RANGE"
+
+      - name: Scan repository for leaked local absolute user paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          MATCHES=$(git grep -n -E '(/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|[A-Za-z]:[/\\]{1,2}[Uu]sers[/\\]{1,2}[A-Za-z0-9._-]+[/\\])' -- . ':!docs/' ':!scripts/check-commit-msg.mjs' || true)
+          if [ -z "$MATCHES" ]; then
+            echo "No leaked local absolute user paths found."
+            exit 0
+          fi
+
+          printf '%s\n' "$MATCHES" | node -e '
+            const fs = require("node:fs");
+            const input = fs.readFileSync(0, "utf8");
+            const lines = input.split(/\r?\n/).filter(Boolean);
+
+            const fixtureFiles = new Set([
+              "crates/skyduet-platform/src/diagnostics.rs",
+              "crates/skyduet-platform/src/transcriber.rs",
+              "apps/desktop/src-tauri/src/lib.rs",
+              "apps/desktop/scripts/win-desktop-audit.mjs",
+            ]);
+
+            const urlRe = /https?:\/\/[^\s"\x27`<>()]+/gi;
+            const fixtureTokenRe =
+              /(?:\/Users\/(?:alice|Carol|demo|tester|SecretMac)\/|\/home\/(?:bob_dev|dev_user)\/|(?<![A-Za-z0-9])[A-Za-z]:(?:\/|\\{1,2})[Uu]sers(?:\/|\\{1,2})(?:Alice|Bob|Carol|Dave|SecretWin|alice\.test)(?:\/|\\{1,2}))/g;
+            const leakRe =
+              /(?:\/Users\/[A-Za-z0-9._-]+\/|\/home\/[A-Za-z0-9._-]+\/|(?<![A-Za-z0-9])[A-Za-z]:(?:\/|\\{1,2})[Uu]sers(?:\/|\\{1,2})[A-Za-z0-9._-]+(?:\/|\\{1,2}))/;
+
+            const leaks = [];
+            for (const line of lines) {
+              const firstColon = line.indexOf(":");
+              const secondColon = line.indexOf(":", firstColon + 1);
+              if (firstColon < 0 || secondColon < 0) continue;
+              const file = line.slice(0, firstColon);
+              let content = line.slice(secondColon + 1).replace(urlRe, " ");
+              if (fixtureFiles.has(file)) {
+                content = content.replace(fixtureTokenRe, " ");
+              }
+              if (leakRe.test(content)) {
+                leaks.push(line);
+              }
+            }
+
+            if (leaks.length > 0) {
+              console.error("Leaked local absolute user paths detected:");
+              for (const l of leaks) console.error(l);
+              process.exit(1);
+            }
+            console.log("No leaked local absolute user paths found.");
+          '
+
   frontend-check:
     name: Frontend Typecheck & Build
     runs-on: ubuntu-latest

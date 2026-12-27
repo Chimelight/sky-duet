@@ -1,0 +1,23 @@
+#!/usr/bin/env sh
+set -eu
+
+if [ "$#" -lt 1 ] || [ -z "$1" ]; then
+  echo "[commit-msg] Missing commit message file path argument." >&2
+  exit 1
+fi
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "[commit-msg] Node.js is required to validate commit messages, but 'node' was not found in PATH." >&2
+  echo "[commit-msg] 需要 Node.js 校验提交信息，但在 PATH 中未找到 'node'，请先安装 Node.js 22+。" >&2
+  exit 1
+fi
+
+REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+CHECKER="$REPO_ROOT/scripts/check-commit-msg.mjs"
+
+if [ ! -f "$CHECKER" ]; then
+  echo "[commit-msg] Validator script not found: $CHECKER" >&2
+  exit 1
+fi
+
+exec node "$CHECKER" --file "$1"

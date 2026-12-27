@@ -2,12 +2,16 @@ name: Issue Triage & Log Check
 
 on:
   issues:
-    types: [opened, edited]
+    types: [opened, edited, labeled, closed]
   issue_comment:
     types: [created, edited]
 
 permissions:
   issues: write
+
+concurrency:
+  group: issue-triage-${{ github.event.issue.number || github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   triage:
@@ -25,14 +29,20 @@ jobs:
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const issue_number = issue.number;
+            const eventName = context.eventName;
+            const action = context.payload.action;
+            const isOpened = eventName === "issues" && action === "opened";
+            const isClosed = eventName === "issues" && action === "closed";
+            const isOpen = issue.state === "open";
+
             const title = issue.title || "";
             const body = issue.body || "";
-            const commentBody = context.payload.comment?.body || "";
-            const combined = `${title}\n${body}\n${commentBody}`;
-            const lower = combined.toLowerCase();
+            const isBotComment = context.payload.comment?.user?.type === "Bot";
+            const commentBody = isBotComment ? "" : (context.payload.comment?.body || "");
 
             const existingLabels = new Set((issue.labels || []).map((l) => l.name));
             const labelsToAdd = [];
+            const labelsToRemove = new Set();
 
             // Ensure standard labels exist cleanly on first run
             const labelDefs = {
@@ -66,50 +76,102 @@ jobs:
               }
             }
 
-            // 1. Module area routing
-            if (/(\bmp3\b|\bwav\b|\bflac\b|\bm4a\b|demucs|basic.?pitch|\bai\b|扒谱|转谱|sidecar)/i.test(lower)) {
-              labelsToAdd.push("area: ai-audio");
-            }
-            if (/(\bi18n\b|多语言|双语|英文|文案|\bui\b|界面|悬浮窗|overlay|studio|卷帘)/i.test(lower)) {
-              labelsToAdd.push("area: ui-i18n");
-            }
-            if (/(windows|wasapi|sendinput|热键|hotkey|采音|sampler|驱动|校\s*key|对拍)/i.test(lower)) {
-              labelsToAdd.push("area: platform-win");
-            }
-            if (/(\bmidi\b|highlight|移调|八度|分轨|合奏|留影|鼓|\.skyduet|精修|重载)/i.test(lower)) {
-              labelsToAdd.push("area: core-music");
-            }
-            if (/(日志|上报|feedback|\bissue\b|\bbot\b|workflow|\bci\b|\brelease\b)/i.test(lower)) {
-              labelsToAdd.push("area: feedback-ops");
-            }
-
-            // 2. Bug diagnostic log check
-            const isBug = existingLabels.has("bug") || /^\[bug\]/i.test(title.trim());
-            const hasLogEvidence =
-              /(skyduet\.log|\[INFO\]|\[WARN\]|\[ERROR\]|诊断报告|diagnostic|https:\/\/github\.com\/.+\/files\/\d+\/)/i.test(
-                combined
-              );
-
-            if (isBug && !hasLogEvidence) {
-              labelsToAdd.push("status: needs-logs");
-            } else if (isBug && hasLogEvidence && existingLabels.has("status: needs-logs")) {
+            async function safeRemoveLabel(name) {
+              if (!existingLabels.has(name)) return;
               try {
                 await github.rest.issues.removeLabel({
                   owner,
                   repo,
                   issue_number,
-                  name: "status: needs-logs",
+                  name,
                 });
-              } catch {}
-            }
-
-            // 3. Initial triage state on opened issue
-            if (context.eventName === "issues" && context.payload.action === "opened") {
-              if (!existingLabels.has("triage: ready")) {
-                labelsToAdd.push("triage: needs-diagnosis");
+                existingLabels.delete(name);
+              } catch {
+                // Ignore if already removed
               }
             }
 
+            // 1. Auto-cleanup residual triage/status labels when issue is closed
+            if (isClosed) {
+              labelsToRemove.add("triage: needs-diagnosis");
+              labelsToRemove.add("status: needs-logs");
+            }
+
+            // 2. Label mutual exclusion: triage: ready supersedes triage: needs-diagnosis
+            if (existingLabels.has("triage: ready") && existingLabels.has("triage: needs-diagnosis")) {
+              labelsToRemove.add("triage: needs-diagnosis");
+            }
+
+            // 3. Module area routing: ONLY on issue opened, scanning title + body (never issue_comment)
+            const matchedAreaLabels = [];
+            if (isOpened) {
+              const issueLower = `${title}\n${body}`.toLowerCase();
+              if (/(\bmp3\b|\bwav\b|\bflac\b|\bm4a\b|demucs|basic.?pitch|\bai\b|扒谱|转谱|sidecar)/i.test(issueLower)) {
+                matchedAreaLabels.push("area: ai-audio");
+              }
+              if (/(\bi18n\b|多语言|双语|英文|文案|\bui\b|界面|悬浮窗|overlay|studio|卷帘)/i.test(issueLower)) {
+                matchedAreaLabels.push("area: ui-i18n");
+              }
+              if (/(windows|wasapi|sendinput|热键|hotkey|采音|sampler|驱动|校\s*key|对拍)/i.test(issueLower)) {
+                matchedAreaLabels.push("area: platform-win");
+              }
+              if (/(\bmidi\b|highlight|移调|八度|分轨|合奏|留影|鼓|\.skyduet|精修|重载)/i.test(issueLower)) {
+                matchedAreaLabels.push("area: core-music");
+              }
+              if (/(日志|上报|feedback|\bissue\b|\bbot\b|workflow|\bci\b|\brelease\b)/i.test(issueLower)) {
+                matchedAreaLabels.push("area: feedback-ops");
+              }
+              labelsToAdd.push(...matchedAreaLabels);
+            }
+
+            // 4. Bug diagnostic log check (only for open Bug issues)
+            function hasDiagnosticLogEvidence(text) {
+              const source = String(text || "");
+              // Real structured log line with level tag ([INFO]/[WARN]/[ERROR]/[DEBUG]/[TRACE]) + message
+              if (/(?:^|\n)\s*(?:\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\]?\s+)?\[(INFO|WARN|ERROR|DEBUG|TRACE)\]\s+\S+/m.test(source)) {
+                return true;
+              }
+              // Log timestamp line (ISO-8601 or YYYY-MM-DD HH:MM:SS)
+              if (/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/.test(source)) {
+                return true;
+              }
+              // Fenced code block containing skyduet.log or non-empty ```log block
+              if (/```[^\n]*\n[\s\S]*?skyduet\.log[\s\S]*?```/i.test(source)) {
+                return true;
+              }
+              if (/```log\s*\n(?!\s*\(no log lines recorded\)\s*\n)\s*\S[\s\S]*?```/i.test(source)) {
+                return true;
+              }
+              // GitHub uploaded file attachment URL (repo /files/ or /user-attachments/files/)
+              if (/https:\/\/github\.com\/(?:user-attachments\/files\/|[^/\s]+\/[^/\s]+\/files\/)\d+\//i.test(source)) {
+                return true;
+              }
+              return false;
+            }
+
+            const isBug = existingLabels.has("bug") || /^\[bug\]/i.test(title.trim());
+            const logCheckText = `${title}\n${body}\n${commentBody}`;
+            const hasLogEvidence = hasDiagnosticLogEvidence(logCheckText);
+
+            if (isOpen && isBug) {
+              if (isOpened && !hasLogEvidence) {
+                labelsToAdd.push("status: needs-logs");
+              } else if (hasLogEvidence && existingLabels.has("status: needs-logs")) {
+                labelsToRemove.add("status: needs-logs");
+              }
+            }
+
+            // 5. Initial triage state on opened issue
+            if (isOpened && isOpen && !existingLabels.has("triage: ready")) {
+              labelsToAdd.push("triage: needs-diagnosis");
+            }
+
+            // Apply label removals
+            for (const name of labelsToRemove) {
+              await safeRemoveLabel(name);
+            }
+
+            // Apply label additions
             const uniqueNew = [...new Set(labelsToAdd)].filter((l) => !existingLabels.has(l));
             for (const name of uniqueNew) {
               await ensureLabel(name);
@@ -123,21 +185,32 @@ jobs:
               });
             }
 
-            // 4. First-time acknowledgment comment on opened issue
-            if (context.eventName === "issues" && context.payload.action === "opened") {
+            // 6. First-time acknowledgment comment on opened issue
+            if (isOpened) {
+              const titleValid = /^\[(Bug|Feat|Docs|Test)\]:\s+\S+/.test(title.trim());
+              const displayedAreaLabels = [...new Set(matchedAreaLabels)];
               const lines = [
                 "### SkyDuet Issue 自动分拣已就绪",
                 "",
-                `- **自动分配模块标签**：${uniqueNew.length > 0 ? uniqueNew.map((l) => "`" + l + "`").join("、") : "暂无（待人工补充）"}`,
+                `- **自动分配模块标签**：${displayedAreaLabels.length > 0 ? displayedAreaLabels.map((l) => "`" + l + "`").join("、") : "暂无（待人工补充）"}`,
               ];
-              if (isBug && !hasLogEvidence) {
+
+              if (!titleValid) {
+                lines.push(
+                  "- **标题格式提醒**：当前标题未匹配标准前缀，建议调整为 `[Bug]: ...`、`[Feat]: ...`、`[Docs]: ...` 或 `[Test]: ...`，便于后续分类检索。"
+                );
+              }
+
+              if (isOpen && isBug && !hasLogEvidence) {
                 lines.push(
                   "- **日志校验提醒**：未检测到 `skyduet.log` 摘要或附件，请使用软件内「一键脱敏上报」或在评论补充最近日志，补齐后会自动移除 `status: needs-logs`。"
                 );
               }
+
               lines.push(
-                "- **下一步**：主控 AI 将按 `.agents/skills/issue-diagnosis/SKILL.md` 完成源码定位与初诊报告并回写到本 Issue 评论区，经确认后派发 Subagent 实现并关联 PR / `Closes #" + issue_number + "`。"
+                "- **下一步**：主控 AI 将按 `.agents/skills/issue-diagnosis/SKILL.md` 完成源码定位与初诊报告并回写到本 Issue 评论区，经确认后派发实现并关联 PR / `Closes #" + issue_number + "`。"
               );
+
               await github.rest.issues.createComment({
                 owner,
                 repo,
