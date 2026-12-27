@@ -102,26 +102,39 @@ jobs:
               labelsToRemove.add("triage: needs-diagnosis");
             }
 
-            // 3. Module area routing: ONLY on issue opened, scanning title + body (never issue_comment)
-            const matchedAreaLabels = [];
+            // 3. Module area routing: ONLY on issues.opened (never scan issue_comment)
             if (isOpened) {
-              const issueLower = `${title}\n${body}`.toLowerCase();
-              if (/(\bmp3\b|\bwav\b|\bflac\b|\bm4a\b|demucs|basic.?pitch|\bai\b|扒谱|转谱|sidecar)/i.test(issueLower)) {
-                matchedAreaLabels.push("area: ai-audio");
+              const formAreaLabels = [];
+              const moduleSectionMatch = body.match(/###\s+涉及模块(?:（Module）)?\s*\r?\n([\s\S]*?)(?=\r?\n###\s+|$)/);
+              const moduleSectionText = moduleSectionMatch ? moduleSectionMatch[1] : "";
+              const formAreaRe = /\(area:\s*(ai-audio|ui-i18n|platform-win|core-music|feedback-ops)\)/gi;
+              for (const match of moduleSectionText.matchAll(formAreaRe)) {
+                formAreaLabels.push(`area: ${match[1].toLowerCase()}`);
               }
-              if (/(\bi18n\b|多语言|双语|英文|文案|\bui\b|界面|悬浮窗|overlay|studio|卷帘)/i.test(issueLower)) {
-                matchedAreaLabels.push("area: ui-i18n");
+
+              const hasExistingAreaLabel = [...existingLabels].some((l) => l.startsWith("area:"));
+
+              if (formAreaLabels.length > 0) {
+                labelsToAdd.push(...new Set(formAreaLabels));
+              } else if (!hasExistingAreaLabel) {
+                // Lightweight keyword fallback only when form area is absent and issue has no area:* label
+                const issueLower = `${title}\n${body}`.toLowerCase();
+                if (/(\bmp3\b|\bwav\b|\bflac\b|\bm4a\b|demucs|basic.?pitch|\bai\b|扒谱|转谱|sidecar)/i.test(issueLower)) {
+                  labelsToAdd.push("area: ai-audio");
+                }
+                if (/(\bi18n\b|多语言|双语|英文|文案|\bui\b|界面|悬浮窗|overlay|studio|卷帘)/i.test(issueLower)) {
+                  labelsToAdd.push("area: ui-i18n");
+                }
+                if (/(windows|wasapi|sendinput|热键|hotkey|采音|sampler|驱动|校\s*key|对拍)/i.test(issueLower)) {
+                  labelsToAdd.push("area: platform-win");
+                }
+                if (/(\bmidi\b|highlight|移调|八度|分轨|合奏|留影|鼓|\.skyduet|精修|重载)/i.test(issueLower)) {
+                  labelsToAdd.push("area: core-music");
+                }
+                if (/(日志|上报|feedback|\bissue\b|\bbot\b|workflow|\bci\b|\brelease\b)/i.test(issueLower)) {
+                  labelsToAdd.push("area: feedback-ops");
+                }
               }
-              if (/(windows|wasapi|sendinput|热键|hotkey|采音|sampler|驱动|校\s*key|对拍)/i.test(issueLower)) {
-                matchedAreaLabels.push("area: platform-win");
-              }
-              if (/(\bmidi\b|highlight|移调|八度|分轨|合奏|留影|鼓|\.skyduet|精修|重载)/i.test(issueLower)) {
-                matchedAreaLabels.push("area: core-music");
-              }
-              if (/(日志|上报|feedback|\bissue\b|\bbot\b|workflow|\bci\b|\brelease\b)/i.test(issueLower)) {
-                matchedAreaLabels.push("area: feedback-ops");
-              }
-              labelsToAdd.push(...matchedAreaLabels);
             }
 
             // 4. Bug diagnostic log check (only for open Bug issues)
@@ -131,8 +144,12 @@ jobs:
               if (/(?:^|\n)\s*(?:\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\]?\s+)?\[(INFO|WARN|ERROR|DEBUG|TRACE)\]\s+\S+/m.test(source)) {
                 return true;
               }
-              // Log timestamp line (ISO-8601 or YYYY-MM-DD HH:MM:SS)
-              if (/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/.test(source)) {
+              // Require structured timestamp log lines (ISO millisecond/Z or at least 2 timestamped lines)
+              if (/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+Z?|Z)\b/.test(source)) {
+                return true;
+              }
+              const timestampLines = source.match(/(?:^|\n)\s*\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}\b/g);
+              if (timestampLines && timestampLines.length >= 2) {
                 return true;
               }
               // Fenced code block containing skyduet.log or non-empty ```log block
@@ -152,9 +169,10 @@ jobs:
             const isBug = existingLabels.has("bug") || /^\[bug\]/i.test(title.trim());
             const logCheckText = `${title}\n${body}\n${commentBody}`;
             const hasLogEvidence = hasDiagnosticLogEvidence(logCheckText);
+            const shouldRequestLogs = isOpen && isBug && isOpened && !hasLogEvidence;
 
             if (isOpen && isBug) {
-              if (isOpened && !hasLogEvidence) {
+              if (shouldRequestLogs) {
                 labelsToAdd.push("status: needs-logs");
               } else if (hasLogEvidence && existingLabels.has("status: needs-logs")) {
                 labelsToRemove.add("status: needs-logs");
@@ -185,36 +203,12 @@ jobs:
               });
             }
 
-            // 6. First-time acknowledgment comment on opened issue
-            if (isOpened) {
-              const titleValid = /^\[(Bug|Feat|Docs|Test)\]:\s+\S+/.test(title.trim());
-              const displayedAreaLabels = [...new Set(matchedAreaLabels)];
-              const lines = [
-                "### SkyDuet Issue 自动分拣已就绪",
-                "",
-                `- **自动分配模块标签**：${displayedAreaLabels.length > 0 ? displayedAreaLabels.map((l) => "`" + l + "`").join("、") : "暂无（待人工补充）"}`,
-              ];
-
-              if (!titleValid) {
-                lines.push(
-                  "- **标题格式提醒**：当前标题未匹配标准前缀，建议调整为 `[Bug]: ...`、`[Feat]: ...`、`[Docs]: ...` 或 `[Test]: ...`，便于后续分类检索。"
-                );
-              }
-
-              if (isOpen && isBug && !hasLogEvidence) {
-                lines.push(
-                  "- **日志校验提醒**：未检测到 `skyduet.log` 摘要或附件，请使用软件内「一键脱敏上报」或在评论补充最近日志，补齐后会自动移除 `status: needs-logs`。"
-                );
-              }
-
-              lines.push(
-                "- **下一步**：主控 AI 将按 `.agents/skills/issue-diagnosis/SKILL.md` 完成源码定位与初诊报告并回写到本 Issue 评论区，经确认后派发实现并关联 PR / `Closes #" + issue_number + "`。"
-              );
-
+            // 6. Only post a concise reminder when a newly opened Bug lacks diagnostic logs
+            if (shouldRequestLogs) {
               await github.rest.issues.createComment({
                 owner,
                 repo,
                 issue_number,
-                body: lines.join("\n"),
+                body: "未检测到脱敏诊断日志，已暂标 `status: needs-logs`。请通过软件内「一键脱敏上报」或在评论补充 `skyduet.log` 片段/日志附件，补齐后会自动移除该标签。",
               });
             }

@@ -32,12 +32,11 @@ jobs:
       - name: Run commit validator self-test
         run: node scripts/check-commit-msg.mjs --self-test
 
-      - name: Check commit messages and author email privacy
+      - name: Check commit messages and PR title policy
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
           CURRENT_SHA: ${{ github.sha }}
         run: |
@@ -45,7 +44,8 @@ jobs:
           ZERO_SHA="0000000000000000000000000000000000000000"
 
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            RANGE="${PR_BASE_SHA}..${PR_HEAD_SHA}"
+            echo "Validating PR title: $PR_TITLE"
+            node scripts/check-commit-msg.mjs --title "$PR_TITLE"
           elif [ "$EVENT_NAME" = "push" ]; then
             if [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "$ZERO_SHA" ] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
               RANGE="${PUSH_BEFORE_SHA}..${CURRENT_SHA}"
@@ -54,16 +54,17 @@ jobs:
             else
               RANGE="HEAD"
             fi
+            echo "Validating commits in range: $RANGE"
+            node scripts/check-commit-msg.mjs --range "$RANGE"
           else
             if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
               RANGE="HEAD~1..HEAD"
             else
               RANGE="HEAD"
             fi
+            echo "Validating commits in range: $RANGE"
+            node scripts/check-commit-msg.mjs --range "$RANGE"
           fi
-
-          echo "Validating commits in range: $RANGE"
-          node scripts/check-commit-msg.mjs --range "$RANGE"
 
       - name: Scan repository for leaked local absolute user paths
         shell: bash

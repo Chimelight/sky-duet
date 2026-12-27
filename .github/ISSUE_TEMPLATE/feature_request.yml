@@ -1,8 +1,21 @@
 name: Feature Request（功能建议）
 description: 提出新功能想法、乐器元数据补充或交互优化建议
-title: "[Feat]: "
+title: ""
 labels: ["enhancement"]
 body:
+  - type: dropdown
+    id: module
+    attributes:
+      label: 涉及模块（Module）
+      options:
+        - "桌面界面 / 悬浮窗 / 多语言 (area: ui-i18n)"
+        - "Windows 驱动 / 热键 / 采音 / 音频 (area: platform-win)"
+        - "离线 AI 音频扒谱 (area: ai-audio)"
+        - "曲谱映射 / 移调 / 编配引擎 (area: core-music)"
+        - "工程治理 / CI / 上报反馈 (area: feedback-ops)"
+    validations:
+      required: true
+
   - type: textarea
     id: problem
     attributes:

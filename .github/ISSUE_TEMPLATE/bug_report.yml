@@ -1,8 +1,13 @@
 name: Bug Report（问题反馈）
-description: 反馈演奏、音频对拍、听音校 Key、采音或界面异常
-title: "[Bug]: "
+description: 反馈演奏、音频对拍、听音校 Key、采音、AI 扒谱或界面异常
+title: ""
 labels: ["bug"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        > **填写说明（黑盒视角）**：请如实填写看到的现象、版本环境、复现步骤与脱敏日志即可，**无需提前分析源码根因**。请勿在日志或截图中暴露本机用户名绝对路径或隐私信息。
+
   - type: input
     id: version
     attributes:
@@ -24,27 +29,32 @@ body:
   - type: dropdown
     id: module
     attributes:
-      label: 涉及模块
+      label: 涉及模块（Module）
       options:
-        - MIDI / SkyJSON 导入与分轨
-        - 60s 留影切片 / Highlight 推荐
-        - 音频回环自动对拍 / 听音校 Key
-        - 一键自动采音 / 本地试听
-        - 8 键鼓轨 / 旋律转鼓
-        - 悬浮窗穿透 / 按键发送 / 热键
+        - "桌面界面 / 悬浮窗 / 多语言 (area: ui-i18n)"
+        - "Windows 驱动 / 热键 / 采音 / 音频 (area: platform-win)"
+        - "离线 AI 音频扒谱 (area: ai-audio)"
+        - "曲谱映射 / 移调 / 编配引擎 (area: core-music)"
+        - "工程治理 / CI / 上报反馈 (area: feedback-ops)"
     validations:
       required: true
 
   - type: textarea
     id: description
     attributes:
-      label: 问题描述与复现步骤
-      placeholder: 清晰描述发生了什么、期望是什么，以及复现步骤（如涉及特定 MIDI 或地图 Key 请注明）
+      label: 现象与复现步骤
+      description: 黑盒视角描述即可：只写实际现象、期望结果、环境条件与稳定复现步骤，无需提前分析源码根因。
+      placeholder: |
+        1. 打开曲谱 / 执行的操作：
+        2. 实际看到的现象：
+        3. 期望的正常表现：
+        4. 是否稳定复现（及是否以管理员权限运行）：
     validations:
       required: true
 
   - type: textarea
-    id: extra
+    id: logs
     attributes:
-      label: 补充信息（截图 / 偏移值 / 管理员权限状态）
-      placeholder: 可粘贴报错文本、WASAPI 设备名或是否以管理员权限运行
+      label: 脱敏诊断日志与补充信息（建议提供）
+      description: 推荐使用软件内「一键脱敏上报」，或粘贴脱敏后的 `skyduet.log` 片段 / 上传日志附件（请隐藏本机路径）。
+      placeholder: 可粘贴报错堆栈、脱敏日志片段、WASAPI 设备名、偏移值或截图
