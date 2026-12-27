@@ -224,7 +224,7 @@ fn map_melody_15key(
     };
 
     let mut events: Vec<MappedEvent> = Vec::with_capacity(track.source_notes.len());
-    let mut accidental_count = 0usize;
+    let mut skipped_accidental_count = 0usize;
 
     for note in &track.source_notes {
         let Some(raw_midi) = note.midi else { continue };
@@ -244,10 +244,10 @@ fn map_melody_15key(
 
         let rel_semitones = (shifted - base_min) as u8; // 0..=24
         let (key_opt, is_accidental) = semitone_to_15key(rel_semitones, tuning.accidental_policy);
-        if is_accidental {
-            accidental_count += 1;
-        }
         let Some(key_index) = key_opt else {
+            if is_accidental {
+                skipped_accidental_count += 1;
+            }
             continue;
         };
 
@@ -286,6 +286,8 @@ fn map_melody_15key(
     }
 
     let mapped_notes = events.len();
+    let accidental_count =
+        skipped_accidental_count + events.iter().filter(|e| e.was_accidental).count();
     let folded_count = events.iter().filter(|e| e.was_folded).count();
     let fold_ratio = if mapped_notes > 0 {
         (folded_count as f64) / (mapped_notes as f64)
@@ -860,5 +862,85 @@ mod tests {
         let report = map_track(&track, &corrupted_inst, &tuning, 120.0, 35);
         assert_eq!(report.events.len(), 1);
         assert!(report.events[0].key_index < 15);
+    }
+
+    #[test]
+    fn test_map_melody_15key_recomputes_accidental_count_after_dedup_and_preserves_skip_count() {
+        let inst = make_sustain_violin();
+
+        // 1. NearestDiatonic: colliding accidental beaten by diatonic note on same (time, key)
+        //    must not count as accidental, and two colliding accidentals collapse to 1.
+        let tuning_nearest = TuningConfig {
+            target_key: 0,
+            accidental_policy: AccidentalPolicy::NearestDiatonic,
+        };
+        let track = make_pitched_track(vec![
+            // Anchor high notes so auto octave shift stays at 0
+            SourceNote {
+                time_ms: 0,
+                duration_ms: 200,
+                midi: Some(84), // C6 diatonic -> key 14
+                gm_drum: None,
+                velocity: 90,
+            },
+            SourceNote {
+                time_ms: 50,
+                duration_ms: 200,
+                midi: Some(76), // E5 diatonic -> key 9
+                gm_drum: None,
+                velocity: 90,
+            },
+            // At t=100ms, key 0 collision: C4 (diatonic, dur=500) beats C#4 (accidental, dur=200)
+            SourceNote {
+                time_ms: 100,
+                duration_ms: 500,
+                midi: Some(60),
+                gm_drum: None,
+                velocity: 100,
+            },
+            SourceNote {
+                time_ms: 100,
+                duration_ms: 200,
+                midi: Some(61), // snaps to key 0, dropped by dedup
+                gm_drum: None,
+                velocity: 80,
+            },
+            // At t=200ms, two accidentals both collide on key 1 (D4): D#4 (63) and D#3 folded (51)
+            SourceNote {
+                time_ms: 200,
+                duration_ms: 300,
+                midi: Some(63),
+                gm_drum: None,
+                velocity: 95,
+            },
+            SourceNote {
+                time_ms: 200,
+                duration_ms: 150,
+                midi: Some(51), // folds to 63 -> snaps to key 1, dropped by dedup
+                gm_drum: None,
+                velocity: 85,
+            },
+        ]);
+
+        let report = map_track(&track, &inst, &tuning_nearest, 120.0, 35);
+        assert_eq!(report.chosen_octave_shift, 0);
+        assert_eq!(report.mapped_notes, 4);
+        assert_eq!(
+            report.accidental_count, 1,
+            "accidental_count must reflect post-dedup surviving accidental events"
+        );
+        assert!(report.accidental_count <= report.mapped_notes);
+
+        // 2. Skip mode: skipped accidentals remain counted while mapped_notes only counts kept diatonics
+        let tuning_skip = TuningConfig {
+            target_key: 0,
+            accidental_policy: AccidentalPolicy::Skip,
+        };
+        let report_skip = map_track(&track, &inst, &tuning_skip, 120.0, 35);
+        assert_eq!(report_skip.mapped_notes, 3); // C6 at t=0, E5 at t=50, C4 at t=100
+        assert_eq!(
+            report_skip.accidental_count, 3,
+            "Skip mode must still report all skipped accidental source notes"
+        );
     }
 }

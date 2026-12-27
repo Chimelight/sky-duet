@@ -900,6 +900,12 @@ fn collect_pipe_until(rx: Option<mpsc::Receiver<Vec<u8>>>, deadline: Instant) ->
     (String::from_utf8_lossy(&bytes).into_owned(), timed_out)
 }
 
+const SELF_CHECK_TIMEOUT_PREFIX: &str = "self-check timed out";
+
+fn is_self_check_timeout_error(err: &PlatformError) -> bool {
+    matches!(err, PlatformError::Transcriber(msg) if msg.starts_with(SELF_CHECK_TIMEOUT_PREFIX))
+}
+
 /// Runs a short-lived command with a hard timeout so status probing never blocks the UI,
 /// even if a grandchild process inherits stdout/stderr pipe handles and keeps them open.
 fn run_command_with_timeout(
@@ -1039,6 +1045,20 @@ pub fn probe_status_cached(
     shared_root: Option<&Path>,
     force_refresh: bool,
 ) -> AiTranscriberStatus {
+    probe_status_cached_with_timeout(
+        data_dir,
+        shared_root,
+        force_refresh,
+        Duration::from_secs(15),
+    )
+}
+
+fn probe_status_cached_with_timeout(
+    data_dir: &Path,
+    shared_root: Option<&Path>,
+    force_refresh: bool,
+    probe_timeout: Duration,
+) -> AiTranscriberStatus {
     let runtime_root = plugin_root_dir_with_shared(data_dir, shared_root);
     let runtime_dir_str = runtime_root.to_string_lossy().to_string();
     let python_exe = venv_python_path_in(&runtime_root);
@@ -1113,7 +1133,7 @@ pub fn probe_status_cached(
             cmd.arg("--fast");
         }
         apply_runtime_env(&mut cmd, &runtime_root);
-        run_command_with_timeout(&mut cmd, Duration::from_secs(15))
+        run_command_with_timeout(&mut cmd, probe_timeout)
     };
 
     let (used_fast_arg, check_res) = if !force_refresh && !upgrade_from_fast_cache {
@@ -1126,6 +1146,25 @@ pub fn probe_status_cached(
     } else {
         (false, run_check(false))
     };
+
+    // If a background upgrade from a valid same-fingerprint `fast_probe: true` cache times out
+    // during full `--self-check` (e.g. cold HDD / antivirus scanning torch import), preserve the
+    // existing valid positive cache rather than clearing it or writing a negative cache.
+    if upgrade_from_fast_cache {
+        if let Err(ref err) = check_res {
+            if is_self_check_timeout_error(err) {
+                if let (Some(fp), Some(cached)) =
+                    (current_fp.as_ref(), existing_positive_cache.as_ref())
+                {
+                    if &cached.fingerprint == fp && cached.status.installed {
+                        let mut preserved = cached.status.clone();
+                        preserved.disk_usage_bytes = disk_usage_bytes;
+                        return preserved;
+                    }
+                }
+            }
+        }
+    }
 
     let mut is_fast_probe = used_fast_arg;
     let status = match check_res {
@@ -2687,5 +2726,113 @@ fi
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_fast_cache_upgrade_timeout_preserves_positive_cache_without_negative_cache() {
+        // Platform-independent timeout classifier check
+        assert!(is_self_check_timeout_error(&PlatformError::Transcriber(
+            "self-check timed out".to_string()
+        )));
+        assert!(is_self_check_timeout_error(&PlatformError::Transcriber(
+            "self-check timed out (pipe drain aborted because child/grandchild kept stdio open)"
+                .to_string()
+        )));
+        assert!(!is_self_check_timeout_error(&PlatformError::Transcriber(
+            "failed to spawn self-check process: not found".to_string()
+        )));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let base = unique_temp_dir("skyduet_transcriber_upgrade_timeout");
+            let _ = fs::remove_dir_all(&base);
+            let data_dir = base.join("app_data");
+            let shared_dir = base.join("SkyDuet-AI");
+            let python_exe = venv_python_path_in(&shared_dir);
+            fs::create_dir_all(python_exe.parent().unwrap()).unwrap();
+            let pyvenv_cfg = shared_dir.join(".venv").join("pyvenv.cfg");
+            fs::write(&pyvenv_cfg, "home = /fake/python\nversion = 3.11.9\n").unwrap();
+
+            // Mock python: `--fast` succeeds immediately; full `--self-check` hangs (> timeout)
+            let mock_slow_full = r#"#!/bin/sh
+if echo "$*" | grep -q -- "--fast"; then
+  echo '{"ok":true,"fast":true,"onnxruntime":true,"basicPitch":true,"demucs":true,"ffmpegAvailable":true,"gpuAvailable":false}'
+  exit 0
+fi
+sleep 4
+"#;
+            fs::write(&python_exe, mock_slow_full).unwrap();
+            let mut perms = fs::metadata(&python_exe).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&python_exe, perms).unwrap();
+
+            // 1. Cold probe succeeds with fast_probe=true
+            let first = probe_status_cached_with_timeout(
+                &data_dir,
+                Some(&shared_dir),
+                false,
+                Duration::from_millis(300),
+            );
+            assert!(first.installed);
+            let cached_before = read_probe_cache(&shared_dir).expect("fast positive cache written");
+            assert!(cached_before.fast_probe);
+            assert!(cached_before.status.installed);
+
+            // 2. Second probe attempts full-probe upgrade and times out ->
+            //    MUST preserve existing fast_probe=true positive cache and return installed=true,
+            //    with NO negative cache written!
+            let second = probe_status_cached_with_timeout(
+                &data_dir,
+                Some(&shared_dir),
+                false,
+                Duration::from_millis(250),
+            );
+            assert!(
+                second.installed,
+                "full-probe timeout during fast-cache upgrade must return installed=true"
+            );
+            assert!(second.has_demucs);
+            let cached_after = read_probe_cache(&shared_dir)
+                .expect("existing fast_probe positive cache must be preserved on timeout");
+            assert!(cached_after.fast_probe);
+            assert!(cached_after.status.installed);
+            assert!(
+                !negative_probe_cache_path_in(&shared_dir).exists(),
+                "full-probe timeout during fast-cache upgrade must NOT write negative cache"
+            );
+
+            // 3. Real non-zero exit (broken venv, NOT timeout) during upgrade STILL invalidates cache
+            let mock_broken_full = r#"#!/bin/sh
+echo "ModuleNotFoundError: No module named onnxruntime" >&2
+exit 1
+"#;
+            fs::write(&python_exe, mock_broken_full).unwrap();
+            let mut perms2 = fs::metadata(&python_exe).unwrap().permissions();
+            perms2.set_mode(0o755);
+            fs::set_permissions(&python_exe, perms2).unwrap();
+
+            let broken = probe_status_cached_with_timeout(
+                &data_dir,
+                Some(&shared_dir),
+                false,
+                Duration::from_secs(2),
+            );
+            assert!(
+                !broken.installed,
+                "real non-zero self-check failure must invalidate fast_probe cache"
+            );
+            assert!(
+                !probe_cache_path_in(&shared_dir).exists(),
+                "positive cache must be cleared on real non-zero self-check error"
+            );
+            assert!(
+                negative_probe_cache_path_in(&shared_dir).is_file(),
+                "negative cache must be written on real non-zero self-check error"
+            );
+
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 }

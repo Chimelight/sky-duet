@@ -7,8 +7,14 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub const RELEASES_PER_PAGE: usize = 50;
+pub const MAX_RELEASE_PAGES: usize = 3;
 pub const RELEASES_API_URL: &str =
     "https://api.github.com/repos/Chimelight/sky-duet/releases?per_page=50";
+
+pub fn releases_page_url(page: usize) -> String {
+    format!("{}&page={}", RELEASES_API_URL, page.max(1))
+}
 
 const ALLOWED_ASSET_URL_PREFIXES: &[&str] = &[
     "https://github.com/Chimelight/sky-duet/",
@@ -314,19 +320,26 @@ fn has_downloadable_asset(assets: &[GithubAssetDto]) -> bool {
     })
 }
 
-pub fn select_latest_release_from_json(
-    raw_json: &str,
-    current_version: &str,
-    include_prereleases: bool,
-) -> Result<UpdateCheckResult, String> {
-    let current_ver = parse_semver(current_version)?;
-    let normalized_current = normalize_version_string(current_version);
-    let checked_at = now_utc_iso8601();
+fn has_next_release_page(link_header: Option<&str>, page_len: usize) -> bool {
+    if page_len < RELEASES_PER_PAGE {
+        return false;
+    }
+    match link_header {
+        Some(header) => header
+            .split(',')
+            .any(|part| part.to_ascii_lowercase().contains("rel=\"next\"")),
+        None => true,
+    }
+}
 
+fn select_best_release_in_page(
+    raw_json: &str,
+    include_prereleases: bool,
+    best: &mut Option<(SemVer, GithubReleaseDto)>,
+) -> Result<usize, String> {
     let releases: Vec<GithubReleaseDto> = serde_json::from_str(raw_json)
         .map_err(|e| format!("解析 GitHub Releases JSON 失败: {}", e))?;
-
-    let mut best: Option<(SemVer, GithubReleaseDto)> = None;
+    let page_len = releases.len();
 
     for release in releases {
         if release.draft || release.assets.is_empty() || !has_downloadable_asset(&release.assets) {
@@ -339,17 +352,26 @@ pub fn select_latest_release_from_json(
         if !include_prereleases && is_pre {
             continue;
         }
-        let should_replace = match &best {
+        let should_replace = match best {
             None => true,
             Some((best_ver, _)) => ver > *best_ver,
         };
         if should_replace {
-            best = Some((ver, release));
+            *best = Some((ver, release));
         }
     }
 
+    Ok(page_len)
+}
+
+fn build_update_check_result(
+    best: Option<(SemVer, GithubReleaseDto)>,
+    current_ver: &SemVer,
+    normalized_current: String,
+    checked_at: String,
+) -> UpdateCheckResult {
     let Some((best_ver, release)) = best else {
-        return Ok(UpdateCheckResult {
+        return UpdateCheckResult {
             current_version: normalized_current.clone(),
             latest_version: normalized_current,
             has_update: false,
@@ -362,7 +384,7 @@ pub fn select_latest_release_from_json(
             portable_asset: None,
             sha256sums_url: None,
             checked_at,
-        });
+        };
     };
 
     let mut installer_exact: Option<UpdateAssetInfo> = None;
@@ -415,7 +437,7 @@ pub fn select_latest_release_from_json(
     }
 
     let latest_version = normalize_version_string(&release.tag_name);
-    let has_update = best_ver > current_ver;
+    let has_update = best_ver > *current_ver;
     let is_prerelease = release.prerelease || best_ver.is_prerelease();
     let release_name = release
         .name
@@ -425,7 +447,7 @@ pub fn select_latest_release_from_json(
         .unwrap_or(&release.tag_name)
         .to_string();
 
-    Ok(UpdateCheckResult {
+    UpdateCheckResult {
         current_version: normalized_current,
         latest_version,
         has_update,
@@ -438,6 +460,65 @@ pub fn select_latest_release_from_json(
         portable_asset: portable_exact.or(portable_fallback),
         sha256sums_url,
         checked_at,
+    }
+}
+
+fn select_latest_release_across_pages_with_links<F>(
+    current_version: &str,
+    include_prereleases: bool,
+    max_pages: usize,
+    mut fetch_page: F,
+) -> Result<UpdateCheckResult, String>
+where
+    F: FnMut(usize) -> Result<(String, Option<String>), String>,
+{
+    let current_ver = parse_semver(current_version)?;
+    let normalized_current = normalize_version_string(current_version);
+    let checked_at = now_utc_iso8601();
+    let page_limit = max_pages.clamp(1, MAX_RELEASE_PAGES);
+
+    let mut best: Option<(SemVer, GithubReleaseDto)> = None;
+
+    for page in 1..=page_limit {
+        let (raw_json, link_header) = fetch_page(page)?;
+        let page_len = select_best_release_in_page(&raw_json, include_prereleases, &mut best)?;
+        if best.is_some() || !has_next_release_page(link_header.as_deref(), page_len) {
+            break;
+        }
+    }
+
+    Ok(build_update_check_result(
+        best,
+        &current_ver,
+        normalized_current,
+        checked_at,
+    ))
+}
+
+pub fn select_latest_release_across_pages<F>(
+    current_version: &str,
+    include_prereleases: bool,
+    max_pages: usize,
+    mut fetch_page: F,
+) -> Result<UpdateCheckResult, String>
+where
+    F: FnMut(usize) -> Result<String, String>,
+{
+    select_latest_release_across_pages_with_links(
+        current_version,
+        include_prereleases,
+        max_pages,
+        |page| fetch_page(page).map(|json| (json, None)),
+    )
+}
+
+pub fn select_latest_release_from_json(
+    raw_json: &str,
+    current_version: &str,
+    include_prereleases: bool,
+) -> Result<UpdateCheckResult, String> {
+    select_latest_release_across_pages(current_version, include_prereleases, 1, |_| {
+        Ok(raw_json.to_string())
     })
 }
 
@@ -454,31 +535,41 @@ pub fn check_for_updates(
         .timeout(Duration::from_secs(12))
         .build();
 
-    let response = agent
-        .get(RELEASES_API_URL)
-        .set("User-Agent", &user_agent)
-        .set("Accept", "application/vnd.github+json")
-        .set("X-GitHub-Api-Version", "2022-11-28")
-        .call();
+    select_latest_release_across_pages_with_links(
+        current_version,
+        include_prereleases,
+        MAX_RELEASE_PAGES,
+        |page| {
+            let url = releases_page_url(page);
+            let response = agent
+                .get(&url)
+                .set("User-Agent", &user_agent)
+                .set("Accept", "application/vnd.github+json")
+                .set("X-GitHub-Api-Version", "2022-11-28")
+                .call();
 
-    let raw_json = match response {
-        Ok(resp) => resp
-            .into_string()
-            .map_err(|e| format!("读取 GitHub Releases 响应内容失败: {}", e))?,
-        Err(ureq::Error::Status(status, _)) => {
-            let hint = match status {
-                403 | 429 => "GitHub API 访问频率受限，请稍后再试",
-                404 => "未找到对应的 GitHub 仓库或发布记录",
-                _ => "GitHub API 返回异常状态码",
-            };
-            return Err(format!("检查更新失败 (HTTP {}): {}", status, hint));
-        }
-        Err(ureq::Error::Transport(err)) => {
-            return Err(format!("无法连接 GitHub Releases API: {}", err));
-        }
-    };
-
-    select_latest_release_from_json(&raw_json, current_version, include_prereleases)
+            match response {
+                Ok(resp) => {
+                    let link_header = resp.header("link").map(ToString::to_string);
+                    let body = resp
+                        .into_string()
+                        .map_err(|e| format!("读取 GitHub Releases 响应内容失败: {}", e))?;
+                    Ok((body, link_header))
+                }
+                Err(ureq::Error::Status(status, _)) => {
+                    let hint = match status {
+                        403 | 429 => "GitHub API 访问频率受限，请稍后再试",
+                        404 => "未找到对应的 GitHub 仓库或发布记录",
+                        _ => "GitHub API 返回异常状态码",
+                    };
+                    Err(format!("检查更新失败 (HTTP {}): {}", status, hint))
+                }
+                Err(ureq::Error::Transport(err)) => {
+                    Err(format!("无法连接 GitHub Releases API: {}", err))
+                }
+            }
+        },
+    )
 }
 
 pub fn parse_sha256sums(content: &str, target_filename: &str) -> Option<String> {
@@ -1356,5 +1447,130 @@ mod tests {
         assert_eq!(ev_val["downloadedBytes"], 100);
         assert_eq!(ev_val["totalBytes"], 238);
         assert!(ev_val["savedPath"].is_null());
+    }
+
+    #[test]
+    fn test_select_latest_release_across_pages_finds_stable_past_100_prereleases_and_bounds_pages()
+    {
+        let make_release = |tag: &str, prerelease: bool| {
+            serde_json::json!({
+                "tag_name": tag,
+                "name": format!("SkyDuet {}", tag),
+                "body": format!("notes for {}", tag),
+                "html_url": format!("https://github.com/Chimelight/sky-duet/releases/tag/{}", tag),
+                "draft": false,
+                "prerelease": prerelease,
+                "published_at": "2026-12-27T00:00:00Z",
+                "assets": [
+                    {
+                        "name": format!("SkyDuet-{}-win-x64-setup.exe", tag),
+                        "browser_download_url": format!("https://github.com/Chimelight/sky-duet/releases/download/{}/SkyDuet-{}-win-x64-setup.exe", tag, tag),
+                        "size": 12000000
+                    }
+                ]
+            })
+        };
+
+        let make_prerelease_page = |start: usize, count: usize| -> String {
+            let items: Vec<serde_json::Value> = (0..count)
+                .map(|i| make_release(&format!("v0.4.0-alpha.{}", start - i), true))
+                .collect();
+            serde_json::to_string(&items).unwrap()
+        };
+
+        // 1. Page 1 & Page 2 are full (50 prereleases each = 100 prereleases), Page 3 has stable v0.2.5
+        let page1 = make_prerelease_page(200, RELEASES_PER_PAGE);
+        let page2 = make_prerelease_page(150, RELEASES_PER_PAGE);
+        let mut page3_items: Vec<serde_json::Value> = (0..5)
+            .map(|i| make_release(&format!("v0.4.0-alpha.{}", 100 - i), true))
+            .collect();
+        page3_items.push(make_release("v0.2.5", false));
+        let page3 = serde_json::to_string(&page3_items).unwrap();
+
+        let mut fetched_pages = Vec::new();
+        let res_page3 =
+            select_latest_release_across_pages("0.1.0", false, MAX_RELEASE_PAGES, |page| {
+                fetched_pages.push(page);
+                match page {
+                    1 => Ok(page1.clone()),
+                    2 => Ok(page2.clone()),
+                    3 => Ok(page3.clone()),
+                    _ => unreachable!("must never fetch beyond MAX_RELEASE_PAGES"),
+                }
+            })
+            .unwrap();
+        assert_eq!(fetched_pages, vec![1, 2, 3]);
+        assert_eq!(res_page3.latest_version, "0.2.5");
+        assert!(res_page3.has_update);
+        assert!(!res_page3.is_prerelease);
+
+        // 2. Stops early at Page 2 when a matching stable release is found on Page 2 (never fetches Page 3)
+        let mut page2_with_stable: Vec<serde_json::Value> = (0..RELEASES_PER_PAGE - 1)
+            .map(|i| make_release(&format!("v0.4.0-alpha.{}", 150 - i), true))
+            .collect();
+        page2_with_stable.push(make_release("v0.2.4", false));
+        let page2_with_stable_json = serde_json::to_string(&page2_with_stable).unwrap();
+
+        let mut fetched_early = Vec::new();
+        let res_page2 =
+            select_latest_release_across_pages("0.1.0", false, MAX_RELEASE_PAGES, |page| {
+                fetched_early.push(page);
+                match page {
+                    1 => Ok(page1.clone()),
+                    2 => Ok(page2_with_stable_json.clone()),
+                    _ => panic!("must stop as soon as page 2 finds a matching stable release"),
+                }
+            })
+            .unwrap();
+        assert_eq!(fetched_early, vec![1, 2]);
+        assert_eq!(res_page2.latest_version, "0.2.4");
+
+        // 3. Stops early when a page returns fewer than RELEASES_PER_PAGE entries
+        let short_page1 = make_prerelease_page(20, 12);
+        let mut fetched_short = Vec::new();
+        let res_short =
+            select_latest_release_across_pages("0.1.0", false, MAX_RELEASE_PAGES, |page| {
+                fetched_short.push(page);
+                match page {
+                    1 => Ok(short_page1.clone()),
+                    _ => panic!("must stop when page 1 has < RELEASES_PER_PAGE releases"),
+                }
+            })
+            .unwrap();
+        assert_eq!(fetched_short, vec![1]);
+        assert!(!res_short.has_update);
+
+        // 4. Hard upper bound: even if max_pages > MAX_RELEASE_PAGES and all pages are full prereleases,
+        //    never fetches more than MAX_RELEASE_PAGES (3) pages.
+        let mut fetched_bounded = Vec::new();
+        let res_bounded = select_latest_release_across_pages("0.1.0", false, 10, |page| {
+            fetched_bounded.push(page);
+            Ok(make_prerelease_page(300 - page * 50, RELEASES_PER_PAGE))
+        })
+        .unwrap();
+        assert_eq!(fetched_bounded, vec![1, 2, 3]);
+        assert!(!res_bounded.has_update);
+
+        // 5. Link header without rel="next" stops pagination immediately without unnecessary page 2
+        let mut fetched_link = Vec::new();
+        let res_link = select_latest_release_across_pages_with_links(
+            "0.1.0",
+            false,
+            MAX_RELEASE_PAGES,
+            |page| {
+                fetched_link.push(page);
+                Ok((
+                    page1.clone(),
+                    Some(
+                        r#"<https://api.github.com/repos/Chimelight/sky-duet/releases?per_page=50&page=1>; rel="last""#
+                            .to_string(),
+                    ),
+                ))
+            },
+        )
+        .unwrap();
+        assert_eq!(fetched_link, vec![1]);
+        assert!(!res_link.has_update);
+        assert_eq!(releases_page_url(2), format!("{}&page=2", RELEASES_API_URL));
     }
 }

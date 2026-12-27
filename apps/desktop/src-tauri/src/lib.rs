@@ -107,9 +107,20 @@ struct OverlayBannerPayload {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LiveStatusMeta {
-    pub code: Option<String>,
-    pub params: Option<BTreeMap<String, String>>,
+pub struct LiveStatusState {
+    message: String,
+    code: Option<String>,
+    params: Option<BTreeMap<String, String>>,
+}
+
+impl LiveStatusState {
+    fn idle() -> Self {
+        Self {
+            message: "待机中".to_string(),
+            code: Some("idle".to_string()),
+            params: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -203,6 +214,30 @@ fn shutdown_runtime_before_exit(
             let _ = overlay.destroy();
         }
     }
+}
+
+/// Two-phase NSIS update launch sequence guarded by `overlay_window_lock`:
+/// 1. Reversibly quiesces active runtime tasks (playback/AI/sampler) and destroys any existing
+///    overlay window BEFORE spawning the installer, without latching irreversible shutdown flags.
+/// 2. Spawns the installer while `overlay_window_lock` prevents concurrent overlay creation.
+/// 3. Latches irreversible `mark_shutting_down` ONLY after `spawn_installer` succeeds; if spawn
+///    fails (e.g., Defender/SmartScreen block), the live app remains fully functional.
+fn quiesce_and_spawn_update_installer<D, S, E>(
+    state: &SharedAppState,
+    reason: &str,
+    destroy_overlay: D,
+    spawn_installer: S,
+) -> Result<(), E>
+where
+    D: FnOnce(),
+    S: FnOnce() -> Result<(), E>,
+{
+    let _overlay_guard = state.overlay_window_lock.lock().ok();
+    state.quiesce_runtime_for_update_launch(reason);
+    destroy_overlay();
+    spawn_installer()?;
+    state.mark_shutting_down(reason);
+    Ok(())
 }
 
 fn emit_overlay_banner(
@@ -642,8 +677,7 @@ pub struct SharedAppState {
     pub live_track_name: Arc<Mutex<String>>,
     pub live_instrument_name: Arc<Mutex<String>>,
     pub live_speed: Arc<Mutex<f64>>,
-    pub live_status_msg: Arc<Mutex<String>>,
-    pub live_status_meta: Arc<Mutex<LiveStatusMeta>>,
+    live_status: Arc<Mutex<LiveStatusState>>,
     pub stop_flag: Arc<AtomicBool>,
     pub active_run_stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub playback_run_id: Arc<AtomicU64>,
@@ -694,11 +728,23 @@ impl SharedAppState {
         if let Ok(raw) = fs::read_to_string(&custom_inst_path) {
             if let Ok(list) = serde_json::from_str::<Vec<InstrumentProfile>>(&raw) {
                 let mut had_legacy_or_builtin = false;
+                let mut seen_custom_ids: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 let mut clean_customs = Vec::new();
-                for inst in list {
-                    if registry.is_builtin(&inst.id) {
+                for mut inst in list {
+                    let trimmed_id = inst.id.trim().to_string();
+                    let normalized_lower = trimmed_id.to_ascii_lowercase();
+                    if trimmed_id.is_empty()
+                        || registry.is_builtin(&trimmed_id)
+                        || registry.is_builtin(&normalized_lower)
+                        || !seen_custom_ids.insert(normalized_lower)
+                    {
                         had_legacy_or_builtin = true;
                         continue;
+                    }
+                    if inst.id != trimmed_id {
+                        inst.id = trimmed_id;
+                        had_legacy_or_builtin = true;
                     }
                     clean_customs.push(inst.clone());
                     registry.register_custom(inst);
@@ -765,11 +811,7 @@ impl SharedAppState {
             live_track_name: Arc::new(Mutex::new(String::new())),
             live_instrument_name: Arc::new(Mutex::new(String::new())),
             live_speed: Arc::new(Mutex::new(1.0)),
-            live_status_msg: Arc::new(Mutex::new("待机中".to_string())),
-            live_status_meta: Arc::new(Mutex::new(LiveStatusMeta {
-                code: Some("idle".to_string()),
-                params: None,
-            })),
+            live_status: Arc::new(Mutex::new(LiveStatusState::idle())),
             stop_flag: Arc::new(AtomicBool::new(false)),
             active_run_stop: Arc::new(Mutex::new(None)),
             playback_run_id: Arc::new(AtomicU64::new(0)),
@@ -834,13 +876,18 @@ impl SharedAppState {
         status_code: &str,
         params: Option<BTreeMap<String, String>>,
     ) {
-        if let Ok(mut msg) = self.live_status_msg.lock() {
-            *msg = status_message.into();
+        if let Ok(mut live) = self.live_status.lock() {
+            live.message = status_message.into();
+            live.code = Some(status_code.to_string());
+            live.params = params.filter(|p| !p.is_empty());
         }
-        if let Ok(mut meta) = self.live_status_meta.lock() {
-            meta.code = Some(status_code.to_string());
-            meta.params = params.filter(|p| !p.is_empty());
-        }
+    }
+
+    fn live_status_snapshot(&self) -> (String, Option<String>, Option<BTreeMap<String, String>>) {
+        self.live_status
+            .lock()
+            .map(|g| (g.message.clone(), g.code.clone(), g.params.clone()))
+            .unwrap_or_default()
     }
 
     fn finish_playback_run_if_current(
@@ -892,6 +939,12 @@ impl SharedAppState {
         log_warn_nonblocking(&self.logger, reason);
     }
 
+    fn quiesce_runtime_for_update_launch(&self, reason: &str) {
+        self.ai_cancel_flag.store(true, Ordering::SeqCst);
+        self.sampler_cancel_flag.store(true, Ordering::SeqCst);
+        self.trigger_emergency_stop(reason);
+    }
+
     fn mark_shutting_down(&self, reason: &str) {
         self.app_shutting_down.store(true, Ordering::SeqCst);
         self.hotkey_shutdown.store(true, Ordering::SeqCst);
@@ -912,12 +965,26 @@ impl SharedAppState {
         {
             return Err("已有自动采音任务正在进行中，请等待完成或按 F10 急停".to_string());
         }
+        let guard = AtomicFlagGuard(Arc::clone(&self.sampler_running));
         self.sampler_cancel_flag.store(false, Ordering::SeqCst);
-        Ok(AtomicFlagGuard(Arc::clone(&self.sampler_running)))
+        if self.app_shutting_down.load(Ordering::SeqCst) {
+            self.sampler_cancel_flag.store(true, Ordering::SeqCst);
+            drop(guard);
+            return Err("应用正在退出，已取消自动采音".to_string());
+        }
+        Ok(guard)
     }
 
-    fn try_acquire_ai_state(&self, target_state: u8) -> Result<AiTaskStateGuard, u8> {
-        self.ai_task_state
+    fn try_acquire_ai_state(
+        &self,
+        target_state: u8,
+        requested_action: &str,
+    ) -> Result<AiTaskStateGuard, String> {
+        if self.app_shutting_down.load(Ordering::SeqCst) {
+            return Err("应用正在退出，无法启动离线 AI 任务".to_string());
+        }
+        let guard = self
+            .ai_task_state
             .compare_exchange(
                 AI_STATE_IDLE,
                 target_state,
@@ -928,6 +995,20 @@ impl SharedAppState {
                 state: Arc::clone(&self.ai_task_state),
                 expected_state: target_state,
             })
+            .map_err(|cur| ai_state_busy_error(cur, requested_action))?;
+
+        // Reset cancellation only after acquiring exclusive AI state ownership, then re-verify
+        // `app_shutting_down` with SeqCst ordering so a concurrent `mark_shutting_down()` can
+        // never have its cancellation signal cleared.
+        if target_state != AI_STATE_UNINSTALLING {
+            self.ai_cancel_flag.store(false, Ordering::SeqCst);
+        }
+        if self.app_shutting_down.load(Ordering::SeqCst) {
+            self.ai_cancel_flag.store(true, Ordering::SeqCst);
+            drop(guard);
+            return Err("应用正在退出，无法启动离线 AI 任务".to_string());
+        }
+        Ok(guard)
     }
 }
 
@@ -1279,14 +1360,39 @@ fn save_settings_in_state(
 ) -> Result<AppSettings, String> {
     let path = state.data_dir.join("settings.json");
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-    write_file_atomic(&path, json.as_bytes()).map_err(|e| e.to_string())?;
 
+    // Serialize settings.json persistence and in-memory commit under config_write_lock
+    // (fixed lock order: config_write_lock -> settings; never hold settings across disk I/O).
     {
+        let _write_guard = state.config_write_lock.lock().map_err(|e| e.to_string())?;
+        write_file_atomic(&path, json.as_bytes()).map_err(|e| e.to_string())?;
         let mut guard = state.settings.lock().map_err(|e| e.to_string())?;
         *guard = settings.clone();
     }
     state.logger.info("Saved user settings");
     Ok(settings)
+}
+
+fn update_settings_in_state<F>(state: &SharedAppState, mutate: F) -> Result<AppSettings, String>
+where
+    F: FnOnce(&mut AppSettings),
+{
+    let path = state.data_dir.join("settings.json");
+
+    // Serialize read-mutate-write-commit under config_write_lock
+    // (fixed lock order: config_write_lock -> settings; never hold settings across disk I/O).
+    let next = {
+        let _write_guard = state.config_write_lock.lock().map_err(|e| e.to_string())?;
+        let mut next = state.settings.lock().map_err(|e| e.to_string())?.clone();
+        mutate(&mut next);
+        let json = serde_json::to_string_pretty(&next).map_err(|e| e.to_string())?;
+        write_file_atomic(&path, json.as_bytes()).map_err(|e| e.to_string())?;
+        let mut guard = state.settings.lock().map_err(|e| e.to_string())?;
+        *guard = next.clone();
+        next
+    };
+    state.logger.info("Updated user settings");
+    Ok(next)
 }
 
 #[tauri::command]
@@ -1542,28 +1648,43 @@ async fn load_saved_project(
     .map_err(|e| format!("加载已保存工程任务异常: {}", e))?
 }
 
+fn delete_saved_project_in_state(
+    state: &SharedAppState,
+    project_id: &str,
+) -> Result<Vec<SavedProjectMeta>, String> {
+    let remaining = state
+        .project_store
+        .delete_project(project_id)
+        .map_err(|e| e.to_string())?;
+
+    // Clear all three active state fields atomically under the exact same fixed lock order
+    // (active_project_id -> active_project -> active_analysis) as analyze/rename.
+    {
+        let mut id_guard = state.active_project_id.lock().map_err(|e| e.to_string())?;
+        if id_guard.as_deref() == Some(project_id) {
+            let mut proj_guard = state.active_project.lock().map_err(|e| e.to_string())?;
+            let mut analysis_guard = state.active_analysis.lock().map_err(|e| e.to_string())?;
+            *id_guard = None;
+            *proj_guard = None;
+            *analysis_guard = None;
+        }
+    }
+
+    state
+        .logger
+        .info(&format!("Deleted saved project: {}", project_id));
+    Ok(remaining)
+}
+
 #[tauri::command]
 async fn delete_saved_project(
     project_id: String,
     state: State<'_, SharedAppState>,
 ) -> Result<Vec<SavedProjectMeta>, String> {
     let st = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let remaining = st
-            .project_store
-            .delete_project(&project_id)
-            .map_err(|e| e.to_string())?;
-        if let Ok(mut active_id) = st.active_project_id.lock() {
-            if active_id.as_deref() == Some(project_id.as_str()) {
-                *active_id = None;
-            }
-        }
-        st.logger
-            .info(&format!("Deleted saved project: {}", project_id));
-        Ok(remaining)
-    })
-    .await
-    .map_err(|e| format!("删除已保存工程任务异常: {}", e))?
+    tauri::async_runtime::spawn_blocking(move || delete_saved_project_in_state(&st, &project_id))
+        .await
+        .map_err(|e| format!("删除已保存工程任务异常: {}", e))?
 }
 
 #[tauri::command]
@@ -2587,12 +2708,13 @@ async fn calibrate_scene_key(
             }
         };
 
-        // Persist calibrated scene key to disk BEFORE committing in-memory settings.
-        let mut next_settings = st.settings.lock().map_err(|e| e.to_string())?.clone();
-        next_settings.sync.detected_scene_key = det.key_index;
-        next_settings.sync.detected_scene_octave = det.octave;
-        let saved_settings = save_settings_in_state(&st, next_settings)
-            .map_err(|e| format!("保存校 Key 配置 settings.json 失败: {}", e))?;
+        // Persist calibrated scene key atomically under config_write_lock so concurrent
+        // save_settings updates cannot be overwritten by a stale snapshot.
+        let saved_settings = update_settings_in_state(&st, |s| {
+            s.sync.detected_scene_key = det.key_index;
+            s.sync.detected_scene_octave = det.octave;
+        })
+        .map_err(|e| format!("保存校 Key 配置 settings.json 失败: {}", e))?;
         let _ = app_for_task.emit("skyduet://settings-updated", &saved_settings);
 
         let hz_str = format!("{:.1}", det.f0_hz);
@@ -3161,11 +3283,7 @@ async fn start_playback_cmd(
 }
 
 fn build_playback_snapshot(state: &SharedAppState) -> PlaybackSnapshot {
-    let (status_code, status_params) = state
-        .live_status_meta
-        .lock()
-        .map(|g| (g.code.clone(), g.params.clone()))
-        .unwrap_or((None, None));
+    let (status_message, status_code, status_params) = state.live_status_snapshot();
     PlaybackSnapshot {
         state: state
             .playback_state
@@ -3190,11 +3308,7 @@ fn build_playback_snapshot(state: &SharedAppState) -> PlaybackSnapshot {
             .lock()
             .map(|g| g.iter().copied().collect())
             .unwrap_or_default(),
-        status_message: state
-            .live_status_msg
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default(),
+        status_message,
         status_code,
         status_params,
     }
@@ -3532,6 +3646,11 @@ async fn download_and_install_update(
     }
     let running_guard = AtomicFlagGuard(Arc::clone(&state.update_running));
     state.update_cancel.store(false, Ordering::SeqCst);
+    if state.app_shutting_down.load(Ordering::SeqCst) {
+        state.update_cancel.store(true, Ordering::SeqCst);
+        drop(running_guard);
+        return Err("应用正在退出，无法启动更新下载".to_string());
+    }
 
     let st = state.inner().clone();
     let app_for_task = app.clone();
@@ -3596,50 +3715,61 @@ async fn download_and_install_update(
 
                 if cfg!(target_os = "windows") && auto_launch && is_exe {
                     st.logger.info(&format!(
-                        "SHA-256 verified, launching Windows installer: {}",
+                        "SHA-256 verified, shutting down runtime before launching Windows installer: {}",
                         saved_path_str
                     ));
 
-                    std::process::Command::new(&verified_path)
-                        .args(build_nsis_update_args())
-                        .spawn()
-                        .map_err(|e| {
-                            let err_msg = format!("拉起安装程序失败: {}", e);
-                            (
-                                err_msg.clone(),
-                                UpdateProgressEvent {
-                                    stage: "failed".to_string(),
-                                    percent: 0,
-                                    downloaded_bytes: file_size,
-                                    total_bytes: file_size,
-                                    message: err_msg,
-                                    saved_path: Some(saved_path_str.clone()),
-                                },
-                            )
-                        })?;
+                    let launching_event = UpdateProgressEvent {
+                        stage: "launching".to_string(),
+                        percent: 100,
+                        downloaded_bytes: file_size,
+                        total_bytes: file_size,
+                        message: "SHA-256 校验通过，正在启动安装程序并退出当前版本..."
+                            .to_string(),
+                        saved_path: Some(saved_path_str.clone()),
+                    };
+                    let _ = app_for_task.emit("skyduet://update-progress", &launching_event);
 
-                    // Cleanly stop hotkeys, playback, sampler, AI tasks, and overlay window
-                    // before exiting so NSIS in-place upgrade encounters zero lingering processes.
-                    shutdown_runtime_before_exit(
-                        &app_for_task,
+                    // Phase 1 (reversible): quiesce playback/sampler/AI and destroy overlay window
+                    // while holding overlay_window_lock BEFORE spawning the NSIS installer.
+                    // Phase 2: latch irreversible app_shutting_down & hotkey_shutdown ONLY after
+                    // spawn() succeeds, so a blocked/failed spawn keeps the live app usable.
+                    if let Err(e) = quiesce_and_spawn_update_installer(
                         &st,
                         "Launching NSIS installer for app update",
-                        true,
-                    );
-                    exit_for_nsis = true;
-
-                    Ok((
-                        saved_path_str.clone(),
-                        UpdateProgressEvent {
-                            stage: "launching".to_string(),
-                            percent: 100,
-                            downloaded_bytes: file_size,
-                            total_bytes: file_size,
-                            message: "SHA-256 校验通过，正在启动安装程序并退出当前版本..."
-                                .to_string(),
-                            saved_path: Some(saved_path_str),
+                        || {
+                            if let Some(overlay) = app_for_task.get_webview_window("overlay") {
+                                let _ = overlay.destroy();
+                            }
                         },
-                    ))
+                        || {
+                            std::process::Command::new(&verified_path)
+                                .args(build_nsis_update_args())
+                                .spawn()
+                                .map(|_| ())
+                        },
+                    ) {
+                        let err_msg = format!("拉起安装程序失败: {}", e);
+                        log_warn_nonblocking(
+                            &st.logger,
+                            format!("Failed to spawn verified NSIS installer: {}", e),
+                        );
+                        reveal_path = Some(verified_path);
+                        return Err((
+                            err_msg.clone(),
+                            UpdateProgressEvent {
+                                stage: "failed".to_string(),
+                                percent: 0,
+                                downloaded_bytes: file_size,
+                                total_bytes: file_size,
+                                message: err_msg,
+                                saved_path: Some(saved_path_str),
+                            },
+                        ));
+                    }
+
+                    exit_for_nsis = true;
+                    Ok((saved_path_str, launching_event))
                 } else {
                     st.logger.info(&format!(
                         "SHA-256 verified, update package saved at: {}",
@@ -3660,7 +3790,9 @@ async fn download_and_install_update(
                 }
             },
             move |final_event| {
-                let _ = emit_app.emit("skyduet://update-progress", &final_event);
+                if final_event.stage != "launching" {
+                    let _ = emit_app.emit("skyduet://update-progress", &final_event);
+                }
             },
         );
 
@@ -3958,11 +4090,8 @@ async fn install_ai_transcriber(
     options: AiInstallOptions,
     state: State<'_, SharedAppState>,
 ) -> Result<String, String> {
-    let installing_guard = state
-        .try_acquire_ai_state(AI_STATE_INSTALLING)
-        .map_err(|cur| ai_state_busy_error(cur, "安装"))?;
+    let installing_guard = state.try_acquire_ai_state(AI_STATE_INSTALLING, "安装")?;
 
-    state.ai_cancel_flag.store(false, Ordering::SeqCst);
     let data_dir = state.data_dir.clone();
     let ai_shared_dir = state.ai_shared_dir.clone();
     let cancel_flag = Arc::clone(&state.ai_cancel_flag);
@@ -4250,10 +4379,7 @@ async fn import_audio_base64(
             .decode(content_base64)
             .map_err(|e| format!("音频 base64 解码失败: {}", e))?;
 
-        let busy_guard = st
-            .try_acquire_ai_state(AI_STATE_TRANSCRIBING)
-            .map_err(|cur| ai_state_busy_error(cur, "导入音频"))?;
-        st.ai_cancel_flag.store(false, Ordering::SeqCst);
+        let busy_guard = st.try_acquire_ai_state(AI_STATE_TRANSCRIBING, "导入音频")?;
 
         let cache_dir = st.data_dir.join("audio_cache");
         fs::create_dir_all(&cache_dir).map_err(|e| format!("创建音频缓存目录失败: {}", e))?;
@@ -4299,10 +4425,7 @@ async fn import_audio_path(
                 file_path
             ));
         }
-        let busy_guard = st
-            .try_acquire_ai_state(AI_STATE_TRANSCRIBING)
-            .map_err(|cur| ai_state_busy_error(cur, "导入音频"))?;
-        st.ai_cancel_flag.store(false, Ordering::SeqCst);
+        let busy_guard = st.try_acquire_ai_state(AI_STATE_TRANSCRIBING, "导入音频")?;
 
         let title = path
             .file_stem()
@@ -4332,9 +4455,7 @@ fn cancel_ai_task(state: State<'_, SharedAppState>) -> Result<(), String> {
 async fn uninstall_ai_transcriber(
     state: State<'_, SharedAppState>,
 ) -> Result<AiUninstallResult, String> {
-    let uninstall_guard = state
-        .try_acquire_ai_state(AI_STATE_UNINSTALLING)
-        .map_err(|cur| ai_state_busy_error(cur, "卸载"))?;
+    let uninstall_guard = state.try_acquire_ai_state(AI_STATE_UNINSTALLING, "卸载")?;
 
     let data_dir = state.data_dir.clone();
     let ai_shared_dir = state.ai_shared_dir.clone();
@@ -5287,7 +5408,7 @@ mod tests {
         *state.live_speed.lock().unwrap() = 1.25;
         state.live_active_keys.lock().unwrap().insert(2);
         state.live_active_keys.lock().unwrap().insert(7);
-        *state.live_status_msg.lock().unwrap() = "演奏中".to_string();
+        state.set_live_status("演奏中", "playing", None);
 
         let playing = build_playback_snapshot(&state);
         assert_eq!(playing.state, PlaybackState::Playing);
@@ -6249,7 +6370,7 @@ mod tests {
         assert!(state.is_playback_run_current(run1_id));
         *state.playback_state.lock().unwrap() = PlaybackState::Playing;
         state.live_active_keys.lock().unwrap().insert(1);
-        *state.live_status_msg.lock().unwrap() = "Run 1 playing".to_string();
+        state.set_live_status("Run 1 playing", "playing", None);
 
         // Immediately start Run 2 without any sleep -> Run 1's token is signalled while Run 2 stays false
         let (run2_id, token2) = state.begin_new_playback_run();
@@ -6267,7 +6388,7 @@ mod tests {
         *state.playback_state.lock().unwrap() = PlaybackState::Playing;
         state.live_active_keys.lock().unwrap().clear();
         state.live_active_keys.lock().unwrap().insert(7);
-        *state.live_status_msg.lock().unwrap() = "Run 2 playing".to_string();
+        state.set_live_status("Run 2 playing", "playing", None);
 
         // Late exit of Run 1 MUST NOT clobber Run 2's PlaybackState, active keys, or status
         let run1_finished =
@@ -6281,7 +6402,7 @@ mod tests {
             PlaybackState::Playing
         );
         assert!(state.live_active_keys.lock().unwrap().contains(&7));
-        assert_eq!(*state.live_status_msg.lock().unwrap(), "Run 2 playing");
+        assert_eq!(state.live_status_snapshot().0, "Run 2 playing");
 
         // Emergency stop must flip Run 2's active token as well as global stop_flag
         state.trigger_emergency_stop("unit test emergency stop");
@@ -6304,7 +6425,7 @@ mod tests {
         ));
         assert_eq!(*state.playback_state.lock().unwrap(), PlaybackState::Idle);
         assert!(state.live_active_keys.lock().unwrap().is_empty());
-        assert_eq!(*state.live_status_msg.lock().unwrap(), "本轨演奏完成");
+        assert_eq!(state.live_status_snapshot().0, "本轨演奏完成");
 
         // Contract check: the racy 25ms sleep after stop_flag.store(true) must be gone
         let src = include_str!("lib.rs");
@@ -6641,6 +6762,33 @@ mod tests {
             "shutdown_runtime_before_exit must never synchronously block on AppLogger"
         );
 
+        let quiesce_start = runtime_src
+            .find("fn quiesce_and_spawn_update_installer<")
+            .expect("quiesce_and_spawn_update_installer must exist");
+        let quiesce_end = runtime_src[quiesce_start..]
+            .find("fn emit_overlay_banner(")
+            .map(|off| quiesce_start + off)
+            .expect("emit_overlay_banner must follow quiesce_and_spawn_update_installer");
+        let quiesce_src = &runtime_src[quiesce_start..quiesce_end];
+        let q_quiesce_pos = quiesce_src
+            .find("quiesce_runtime_for_update_launch(")
+            .expect("quiesce_and_spawn_update_installer must quiesce runtime");
+        let q_destroy_pos = quiesce_src
+            .find("destroy_overlay();")
+            .expect("quiesce_and_spawn_update_installer must destroy overlay");
+        let q_spawn_pos = quiesce_src
+            .find("spawn_installer()?;")
+            .expect("quiesce_and_spawn_update_installer must invoke spawn_installer()?");
+        let q_shutdown_pos = quiesce_src
+            .find("mark_shutting_down(")
+            .expect("quiesce_and_spawn_update_installer must latch mark_shutting_down after spawn");
+        assert!(
+            q_quiesce_pos < q_destroy_pos
+                && q_destroy_pos < q_spawn_pos
+                && q_spawn_pos < q_shutdown_pos,
+            "quiesce_and_spawn_update_installer must quiesce & destroy overlay BEFORE spawn and latch mark_shutting_down ONLY AFTER spawn succeeds"
+        );
+
         let update_start = runtime_src
             .find("async fn download_and_install_update(")
             .expect("download_and_install_update must exist");
@@ -6653,13 +6801,36 @@ mod tests {
             update_src.contains("app_shutting_down.load(Ordering::SeqCst)"),
             "download_and_install_update must reject starting a download while app_shutting_down is true"
         );
+        let quiesce_call_pos = update_src
+            .find("quiesce_and_spawn_update_installer(")
+            .expect("download_and_install_update must call quiesce_and_spawn_update_installer");
+        let overlay_destroy_pos = update_src[quiesce_call_pos..]
+            .find("overlay.destroy()")
+            .map(|off| quiesce_call_pos + off)
+            .expect("download_and_install_update must destroy overlay before spawning installer");
+        let spawn_args_pos = update_src
+            .find("build_nsis_update_args()")
+            .expect("build_nsis_update_args() must exist in download_and_install_update");
+        let spawn_pos = update_src[spawn_args_pos..]
+            .find(".spawn()")
+            .map(|off| spawn_args_pos + off)
+            .expect(".spawn() must follow build_nsis_update_args() in download_and_install_update");
         assert!(
-            update_src.contains("shutdown_runtime_before_exit("),
-            "download_and_install_update must invoke shutdown_runtime_before_exit before NSIS exit"
+            quiesce_call_pos < overlay_destroy_pos
+                && overlay_destroy_pos < spawn_args_pos
+                && spawn_args_pos < spawn_pos,
+            "download_and_install_update must quiesce & destroy overlay BEFORE spawning NSIS installer"
         );
         assert!(
             update_src.contains("run_guarded_update_task("),
             "download_and_install_update must release update_running via run_guarded_update_task before final emit"
+        );
+
+        // AI command entry points must delegate cancel flag reset exclusively to try_acquire_ai_state
+        assert_eq!(
+            runtime_src.matches("ai_cancel_flag.store(false").count(),
+            1,
+            "only try_acquire_ai_state may clear ai_cancel_flag after checking app_shutting_down"
         );
 
         let ensure_start = runtime_src
@@ -7349,7 +7520,7 @@ mod tests {
             AI_STATE_UNINSTALLING,
         ] {
             let guard = state
-                .try_acquire_ai_state(active_state)
+                .try_acquire_ai_state(active_state, "测试")
                 .expect("acquire from IDLE must succeed");
             assert_eq!(state.ai_task_state.load(Ordering::SeqCst), active_state);
 
@@ -7359,8 +7530,8 @@ mod tests {
                 AI_STATE_UNINSTALLING,
             ] {
                 assert_eq!(
-                    state.try_acquire_ai_state(other).err(),
-                    Some(active_state),
+                    state.try_acquire_ai_state(other, "测试").err(),
+                    Some(ai_state_busy_error(active_state, "测试")),
                     "state {} must block concurrent acquisition of state {}",
                     active_state,
                     other
@@ -7608,5 +7779,268 @@ mod tests {
                 "capabilities/default.json must include permission '{required_permission}', got: {permissions:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_issue_67_ai_acquisition_rejected_during_shutdown_and_keeps_cancel_flag() {
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_issue67_ai_shutdown_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+
+        state.mark_shutting_down("issue #67 shutdown test");
+        assert!(state.app_shutting_down.load(Ordering::SeqCst));
+        assert!(state.ai_cancel_flag.load(Ordering::SeqCst));
+
+        for (target_state, action) in [
+            (AI_STATE_INSTALLING, "安装"),
+            (AI_STATE_TRANSCRIBING, "导入音频"),
+            (AI_STATE_UNINSTALLING, "卸载"),
+        ] {
+            let err = state
+                .try_acquire_ai_state(target_state, action)
+                .err()
+                .expect("AI task acquisition must fail once app_shutting_down is true");
+            assert_eq!(err, "应用正在退出，无法启动离线 AI 任务");
+            assert_eq!(
+                state.ai_task_state.load(Ordering::SeqCst),
+                AI_STATE_IDLE,
+                "failed shutdown acquisition must keep ai_task_state IDLE"
+            );
+            assert!(
+                state.ai_cancel_flag.load(Ordering::SeqCst),
+                "failed shutdown acquisition must NEVER clear ai_cancel_flag"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_issue_67_delete_saved_project_clears_all_three_active_fields_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_issue67_delete_active_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+
+        let bytes = build_demo_midi_bytes();
+        let proj_a = MidiImporter.import_bytes("Song A", &bytes).unwrap();
+        let proj_b = MidiImporter.import_bytes("Song B", &bytes).unwrap();
+
+        analyze_project_for_state(proj_a, Some("proj_a".to_string()), &state).unwrap();
+        analyze_project_for_state(proj_b, Some("proj_b".to_string()), &state).unwrap();
+        assert_eq!(
+            state.active_project_id.lock().unwrap().as_deref(),
+            Some("proj_b")
+        );
+        assert!(state.active_project.lock().unwrap().is_some());
+        assert!(state.active_analysis.lock().unwrap().is_some());
+
+        // 1. Deleting non-active proj_a leaves active proj_b completely intact
+        let after_del_a = delete_saved_project_in_state(&state, "proj_a").unwrap();
+        assert_eq!(after_del_a.len(), 1);
+        assert_eq!(after_del_a[0].id, "proj_b");
+        assert_eq!(
+            state.active_project_id.lock().unwrap().as_deref(),
+            Some("proj_b")
+        );
+        assert!(state.active_project.lock().unwrap().is_some());
+        assert!(state.active_analysis.lock().unwrap().is_some());
+
+        // 2. Deleting active proj_b clears active_project_id, active_project, AND active_analysis
+        let after_del_b = delete_saved_project_in_state(&state, "proj_b").unwrap();
+        assert!(after_del_b.is_empty());
+        assert!(state.active_project_id.lock().unwrap().is_none());
+        assert!(state.active_project.lock().unwrap().is_none());
+        assert!(state.active_analysis.lock().unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_issue_67_startup_custom_instruments_sanitization_and_save_settings_serialization() {
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_issue67_sanitize_settings_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Plant mixed-case/padded built-in, legacy alias, blank, and padded valid custom entries
+        let make_inst = |id: &str| InstrumentProfile {
+            id: id.to_string(),
+            name_zh: format!("测试_{}", id.trim()),
+            name_en: format!("Test {}", id.trim()),
+            archetype: InstrumentArchetype::Melody15KeyNonsustain,
+            key_count: 15,
+            base_octave: 4,
+            min_midi_c: 60,
+            max_midi_c: 84,
+            custom_pitches_c: None,
+            supports_sustain: false,
+            recommended_roles: vec!["melody".to_string()],
+            synth_timbre: "harp".to_string(),
+            verified_on_steam: false,
+            icon_asset: None,
+        };
+        let dirty = vec![
+            make_inst(" Piano_Standard "),
+            make_inst("DRUM_LARGE"),
+            make_inst("   "),
+            make_inst(" custom_starlight_harp "),
+            make_inst("Custom_Starlight_Harp"),
+        ];
+        fs::write(
+            dir.join("custom_instruments.json"),
+            serde_json::to_string_pretty(&dirty).unwrap(),
+        )
+        .unwrap();
+
+        let state = SharedAppState::new(dir.clone());
+        {
+            let reg = state.registry.lock().unwrap();
+            assert!(reg.get("custom_starlight_harp").is_some());
+            assert!(reg.get(" custom_starlight_harp ").is_none());
+            assert!(reg.get("Custom_Starlight_Harp").is_none());
+            assert!(reg.get(" Piano_Standard ").is_none());
+            assert!(reg.get("DRUM_LARGE").is_none());
+        }
+        let persisted: Vec<InstrumentProfile> =
+            serde_json::from_str(&fs::read_to_string(dir.join("custom_instruments.json")).unwrap())
+                .unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].id, "custom_starlight_harp");
+
+        // Concurrent save_settings_in_state calls keep disk settings.json and in-memory settings in sync
+        let mut handles = Vec::new();
+        for idx in 0..8usize {
+            let st = state.clone();
+            handles.push(thread::spawn(move || {
+                let s = AppSettings {
+                    target_process_name: format!("Sky_{}.exe", idx),
+                    ..Default::default()
+                };
+                save_settings_in_state(&st, s).unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let mem_proc = state.settings.lock().unwrap().target_process_name.clone();
+        let disk_settings: AppSettings =
+            serde_json::from_str(&fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(
+            mem_proc, disk_settings.target_process_name,
+            "config_write_lock must keep in-memory settings and settings.json strictly consistent"
+        );
+
+        // Concurrent update_settings_in_state mutations to independent fields must both survive
+        let st_a = state.clone();
+        let st_b = state.clone();
+        let h_a = thread::spawn(move || {
+            update_settings_in_state(&st_a, |s| {
+                s.sync.detected_scene_key = 7;
+                s.sync.detected_scene_octave = 5;
+            })
+            .unwrap();
+        });
+        let h_b = thread::spawn(move || {
+            update_settings_in_state(&st_b, |s| {
+                s.developer_mode = true;
+            })
+            .unwrap();
+        });
+        h_a.join().unwrap();
+        h_b.join().unwrap();
+        let final_mem = state.settings.lock().unwrap().clone();
+        let final_disk: AppSettings =
+            serde_json::from_str(&fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(final_mem.sync.detected_scene_key, 7);
+        assert_eq!(final_mem.sync.detected_scene_octave, 5);
+        assert!(final_mem.developer_mode);
+        assert_eq!(final_disk.sync.detected_scene_key, 7);
+        assert_eq!(final_disk.sync.detected_scene_octave, 5);
+        assert!(final_disk.developer_mode);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_issue_67_nsis_spawn_failure_keeps_app_alive_and_success_latches_shutdown() {
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_issue67_nsis_spawn_rollback_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+
+        // 1. Simulate active playback + failing installer spawn (e.g., Defender/SmartScreen block)
+        *state.playback_state.lock().unwrap() = PlaybackState::Playing;
+        state.live_active_keys.lock().unwrap().insert(3);
+        let fail_events = std::cell::RefCell::new(Vec::new());
+        let fail_res = quiesce_and_spawn_update_installer(
+            &state,
+            "simulated failed NSIS spawn",
+            || {
+                fail_events.borrow_mut().push("destroy_overlay");
+            },
+            || {
+                fail_events.borrow_mut().push("spawn");
+                Err("Access is denied (SmartScreen)")
+            },
+        );
+        assert!(fail_res.is_err());
+        assert_eq!(
+            *fail_events.borrow(),
+            vec!["destroy_overlay", "spawn"],
+            "overlay must be destroyed BEFORE attempting spawn()"
+        );
+        // Active tasks were cleanly quiesced...
+        assert_eq!(*state.playback_state.lock().unwrap(), PlaybackState::Idle);
+        assert!(state.live_active_keys.lock().unwrap().is_empty());
+        assert!(state.ai_cancel_flag.load(Ordering::SeqCst));
+        assert!(state.sampler_cancel_flag.load(Ordering::SeqCst));
+        // ...but irreversible shutdown flags MUST remain false so the live app stays usable!
+        assert!(
+            !state.app_shutting_down.load(Ordering::SeqCst),
+            "failed spawn() must NOT latch app_shutting_down"
+        );
+        assert!(
+            !state.hotkey_shutdown.load(Ordering::SeqCst),
+            "failed spawn() must NOT kill the global hotkey thread"
+        );
+        assert!(ensure_overlay_allowed(&state).is_ok());
+        assert!(state.try_acquire_sampler().is_ok());
+        assert!(state
+            .try_acquire_ai_state(AI_STATE_TRANSCRIBING, "重试")
+            .is_ok());
+
+        // 2. Subsequent successful spawn() latches both app_shutting_down & hotkey_shutdown to true
+        let ok_events = std::cell::RefCell::new(Vec::new());
+        let ok_res: Result<(), &str> = quiesce_and_spawn_update_installer(
+            &state,
+            "simulated successful NSIS spawn",
+            || {
+                ok_events.borrow_mut().push("destroy_overlay");
+            },
+            || {
+                ok_events.borrow_mut().push("spawn");
+                Ok(())
+            },
+        );
+        assert!(ok_res.is_ok());
+        assert_eq!(*ok_events.borrow(), vec!["destroy_overlay", "spawn"]);
+        assert!(state.app_shutting_down.load(Ordering::SeqCst));
+        assert!(state.hotkey_shutdown.load(Ordering::SeqCst));
+        assert!(ensure_overlay_allowed(&state).is_err());
+        assert!(state
+            .try_acquire_ai_state(AI_STATE_INSTALLING, "安装")
+            .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

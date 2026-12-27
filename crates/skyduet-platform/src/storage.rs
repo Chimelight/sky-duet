@@ -28,12 +28,21 @@ impl Drop for TempFileCleanup<'_> {
     }
 }
 
+#[cfg(any(windows, test))]
+fn should_retry_windows_replace_error(raw_code: Option<i32>) -> bool {
+    // Win32 ERROR_ACCESS_DENIED (5) / ERROR_SHARING_VIOLATION (32):
+    // transient locks from Windows Defender / Search Indexer / AV scanners.
+    matches!(raw_code, Some(5) | Some(32))
+}
+
 #[cfg(windows)]
 fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
+    use std::time::Duration;
 
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+    const BACKOFF_MS: [u64; 3] = [15, 30, 60];
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -55,18 +64,28 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
         .chain(std::iter::once(0))
         .collect();
 
-    // SAFETY: Both slices are valid NUL-terminated UTF-16 buffers alive for the duration of the call.
-    let ok = unsafe {
-        MoveFileExW(
-            src_wide.as_ptr(),
-            dst_wide.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok != 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+    let mut attempt = 0usize;
+    loop {
+        // SAFETY: Both slices are valid NUL-terminated UTF-16 buffers alive for the duration of the call.
+        let ok = unsafe {
+            MoveFileExW(
+                src_wide.as_ptr(),
+                dst_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if let Some(&delay_ms) = BACKOFF_MS.get(attempt) {
+            if should_retry_windows_replace_error(err.raw_os_error()) {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                attempt += 1;
+                continue;
+            }
+        }
+        return Err(err);
     }
 }
 
@@ -440,10 +459,71 @@ impl ProjectStore {
             .lock()
             .map_err(|e| PlatformError::Storage(e.to_string()))?;
         let mut index = self.read_index_unlocked();
+        let before_len = index.projects.len();
         index.projects.retain(|m| {
-            validate_project_id(&m.id).is_ok() && self.raw_project_file_path(&m.id).exists()
+            validate_project_id(&m.id).is_ok() && self.raw_project_file_path(&m.id).is_file()
         });
+        let mut dirty = index.projects.len() != before_len;
+
+        // Reconcile orphaned `<id>.skyduet` files (e.g. if a previous index write failed or
+        // index.json was missing) so saved projects on disk are never silently invisible.
+        let indexed_ids: std::collections::HashSet<String> =
+            index.projects.iter().map(|m| m.id.clone()).collect();
+        if let Ok(entries) = fs::read_dir(&self.projects_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let is_skyduet = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("skyduet"));
+                if !is_skyduet {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if validate_project_id(stem).is_err() || indexed_ids.contains(stem) {
+                    continue;
+                }
+                let Ok(raw) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(project) = serde_json::from_str::<SkyDuetProject>(&raw) else {
+                    continue;
+                };
+                let updated_at_ms = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or_else(now_epoch_ms);
+                let key_name = KEY_NAMES
+                    .get((project.tuning.target_key as usize) % KEY_NAMES.len())
+                    .copied()
+                    .unwrap_or("C")
+                    .to_string();
+                index.projects.push(SavedProjectMeta {
+                    id: stem.to_string(),
+                    title: project.meta.title,
+                    source_type: project.meta.source_type,
+                    duration_ms: project.meta.duration_ms,
+                    track_count: project.tracks.len(),
+                    play_mode: project.play_mode,
+                    best_key_name: key_name,
+                    favorite: false,
+                    updated_at_ms,
+                });
+                dirty = true;
+            }
+        }
+
         Self::sort_metas(&mut index.projects);
+        if dirty {
+            let _ = self.write_index_unlocked(&index);
+        }
         Ok(index.projects)
     }
 
@@ -642,7 +722,10 @@ impl DrumProfileStore {
                         continue;
                     }
                     v.instrument_id = canonical.clone();
-                    if canonical != trimmed_k {
+                    // Treat any non-exact key (legacy alias OR whitespace-padded key like
+                    // `"drum_fortune "`) as a fallback entry so it can never shadow the exact
+                    // canonical key in BTreeMap iteration order.
+                    if canonical != k {
                         legacy_entries.push((canonical, v));
                     } else {
                         canonical_from_disk.insert(canonical.clone(), v.clone());
@@ -1590,6 +1673,76 @@ mod tests {
         assert!(store.save_icon("foo.bar", "png", png_bytes).is_err());
         assert!(store.save_icon("", "png", png_bytes).is_err());
         assert!(store.remove_icon("../evil").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_should_retry_windows_replace_error_matches_access_denied_and_sharing_violation_only() {
+        assert!(should_retry_windows_replace_error(Some(5))); // ERROR_ACCESS_DENIED
+        assert!(should_retry_windows_replace_error(Some(32))); // ERROR_SHARING_VIOLATION
+        assert!(!should_retry_windows_replace_error(Some(2))); // ERROR_FILE_NOT_FOUND
+        assert!(!should_retry_windows_replace_error(Some(3))); // ERROR_PATH_NOT_FOUND
+        assert!(!should_retry_windows_replace_error(Some(183))); // ERROR_ALREADY_EXISTS
+        assert!(!should_retry_windows_replace_error(None));
+    }
+
+    #[test]
+    fn test_drum_profile_store_whitespace_padded_key_cannot_shadow_exact_canonical_key() {
+        let dir = unique_tmp_dir("drums_padded_key_no_shadow");
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut canonical_custom = default_drum_profile("drum_fortune");
+        canonical_custom.pad_labels[0] = "规范幸运鼓".to_string();
+        let mut padded_stale = default_drum_profile("drum_fortune");
+        padded_stale.pad_labels[0] = "尾部空格旧快照".to_string();
+
+        let mut disk = BTreeMap::new();
+        disk.insert("drum_fortune".to_string(), canonical_custom);
+        disk.insert("drum_fortune ".to_string(), padded_stale);
+        fs::write(
+            dir.join("drum_profiles.json"),
+            serde_json::to_string_pretty(&disk).unwrap(),
+        )
+        .unwrap();
+
+        let store = DrumProfileStore::new(&dir);
+        let loaded = store.load_profiles().unwrap();
+        assert_eq!(loaded["drum_fortune"].pad_labels[0], "规范幸运鼓");
+        assert!(!loaded.contains_key("drum_fortune "));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_project_store_list_reconciles_orphaned_skyduet_and_stale_index_entries() {
+        let dir = unique_tmp_dir("projects_reconcile");
+        let store = ProjectStore::new(&dir);
+
+        let p1 = make_sample_project("Orphan Alpha");
+        let p2 = make_sample_project("Orphan Beta");
+        store.save_project(Some("proj_alpha"), &p1, "F").unwrap();
+        store.save_project(Some("proj_beta"), &p2, "C").unwrap();
+
+        // 1. Delete index.json (simulating index write failure or crash after .skyduet write)
+        fs::remove_file(store.index_path()).unwrap();
+        let recovered = store.list_projects().unwrap();
+        let ids: Vec<&str> = recovered.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(recovered.len(), 2);
+        assert!(ids.contains(&"proj_alpha"));
+        assert!(ids.contains(&"proj_beta"));
+        assert!(
+            store.index_path().is_file(),
+            "list_projects must persist reconciled index.json"
+        );
+
+        // 2. Delete proj_alpha.skyduet behind index's back -> list_projects prunes stale entry
+        fs::remove_file(store.raw_project_file_path("proj_alpha")).unwrap();
+        let after_prune = store.list_projects().unwrap();
+        assert_eq!(after_prune.len(), 1);
+        assert_eq!(after_prune[0].id, "proj_beta");
+        let persisted_index = fs::read_to_string(store.index_path()).unwrap();
+        assert!(!persisted_index.contains("proj_alpha"));
 
         let _ = fs::remove_dir_all(&dir);
     }

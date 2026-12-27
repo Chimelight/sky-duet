@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, edited, synchronize, reopened]
   workflow_dispatch:
 
 concurrency:
@@ -126,7 +127,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          DOC_TARGETS=(AGENTS.md CLAUDE.md CONTRIBUTING.md CONTRIBUTING.en.md README.md README.en.md .agents/skills docs)
+          DOC_TARGETS=(AGENTS.md CLAUDE.md CONTRIBUTING.md CONTRIBUTING.en.md README.md README.en.md CHANGELOG.md THIRD_PARTY_NOTICES.md .agents/skills docs .github)
           EXISTING=()
           for p in "${DOC_TARGETS[@]}"; do
             if [ -e "$p" ]; then
@@ -139,7 +140,7 @@ jobs:
           fi
 
           NUMERIC_NOREPLY=$(git grep -n -E '\b[0-9]+\+[A-Za-z0-9._-]+@users\.noreply\.github\.com\b' -- "${EXISTING[@]}" || true)
-          PERSONAL_EMAIL=$(git grep -n -i -E '[A-Za-z0-9._%+-]+@(gmail|qq|163|126|outlook|hotmail|live|icloud|me|yahoo|foxmail|sina)\.com\b' -- "${EXISTING[@]}" || true)
+          PERSONAL_EMAIL=$(git grep -n -i -E '[A-Za-z0-9._%+-]+@((gmail|qq|163|126|outlook|hotmail|live|icloud|me|yahoo|foxmail|sina|protonmail|aliyun|msn|zoho|fastmail)\.com|(proton|pm)\.me|yeah\.net|(hotmail|gmail)\.co\.uk|live\.cn)\b' -- "${EXISTING[@]}" || true)
 
           if [ -n "$NUMERIC_NOREPLY" ] || [ -n "$PERSONAL_EMAIL" ]; then
             echo "Public docs must use generic placeholders (<id>+<username>@users.noreply.github.com) instead of hardcoded personal IDs/emails:"
@@ -158,8 +159,14 @@ jobs:
             const pr = context.payload.pull_request;
             if (!pr) return;
             const text = `${pr.title || ""}\n${pr.body || ""}`;
-            const re = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b/gi;
-            const issueNumbers = [...new Set([...text.matchAll(re)].map((m) => Number(m[1])))];
+            const clauseRe = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:\s*:\s*|\s+)(#\d+(?:(?:\s*,\s*(?:(?:and|&)\s+)?|\s+(?:and|&)\s+)#\d+)*)/gi;
+            const issueNumbers = [
+              ...new Set(
+                [...text.matchAll(clauseRe)].flatMap((m) =>
+                  [...m[1].matchAll(/#(\d+)/g)].map((n) => Number(n[1]))
+                )
+              ),
+            ];
             if (issueNumbers.length === 0) {
               console.log("No linked closing Issue numbers found in PR title/body.");
               return;
@@ -179,7 +186,11 @@ jobs:
                   blocked.push(`#${issue_number} (still labeled 'triage: needs-diagnosis' without 'triage: ready' or 'complexity: low')`);
                 }
               } catch (err) {
-                console.log(`Skipping #${issue_number} lookup: ${err.message}`);
+                if (err?.status === 404) {
+                  console.log(`Skipping #${issue_number} lookup (404 not found): ${err.message}`);
+                  continue;
+                }
+                throw err;
               }
             }
             if (blocked.length > 0) {
