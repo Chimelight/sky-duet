@@ -20,6 +20,8 @@ import {
   type AppSettings,
   type CalibrationResponse,
   type InstrumentProfile,
+  type OverlayBannerEvent,
+  type OverlayBannerTone,
   type PlaybackSnapshot,
   type ProjectAnalysisResponse,
   type SamplerProgressEvent,
@@ -34,6 +36,12 @@ import {
   setOverlayWindowSize,
   startCurrentWindowDragging,
 } from "../lib/bridge";
+import {
+  formatOverlayBanner,
+  formatPlaybackSnapshotStatus,
+  formatPlaybackStateLabel,
+  formatSamplerProgress,
+} from "../lib/playbackSnapshot";
 import { resolveInstrument } from "../lib/instrumentResolve";
 import { useI18n } from "../lib/i18n";
 import { InstrumentIcon } from "./InstrumentIcon";
@@ -60,7 +68,13 @@ interface OverlayViewProps {
   onRefreshSnapshot?: () => Promise<void>;
 }
 
-type BannerTone = "info" | "success" | "danger";
+type BannerTone = OverlayBannerTone;
+
+type BannerNoticeState = {
+  tone: BannerTone;
+  text?: string;
+  event?: OverlayBannerEvent;
+};
 
 const EMPTY_CUSTOM_ICONS: Record<string, string> = {};
 
@@ -81,7 +95,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   onChangeOffset,
   onRefreshSnapshot,
 }) => {
-  const { t, instrumentName } = useI18n();
+  const { lang, t, instrumentName } = useI18n();
   const [expanded, setExpanded] = useState(true);
   const [clickThroughLocked, setClickThroughLocked] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
@@ -90,10 +104,9 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   const [useAudioSync, setUseAudioSync] = useState(true);
   const [speed, setSpeed] = useState(1.0);
   const [calibrating, setCalibrating] = useState(false);
-  const [bannerNotice, setBannerNotice] = useState<{
-    text: string;
-    tone: BannerTone;
-  } | null>(null);
+  const [bannerNotice, setBannerNotice] = useState<BannerNoticeState | null>(
+    null
+  );
   const [samplerProgress, setSamplerProgress] =
     useState<SamplerProgressEvent | null>(null);
 
@@ -105,10 +118,20 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     null
   );
 
-  const flashNotice = useCallback(
-    (text: string, tone: BannerTone = "info", durationMs = 3600) => {
+  const formatError = useCallback(
+    (err: unknown) =>
+      formatIpcError(
+        err,
+        (command, seconds) => t("common.ipcTimeout", { command, seconds }),
+        () => t("common.desktopRuntimeRequired")
+      ),
+    [t]
+  );
+
+  const showBannerNotice = useCallback(
+    (notice: BannerNoticeState, durationMs = 3600) => {
       if (!isMountedRef.current) return;
-      setBannerNotice({ text, tone });
+      setBannerNotice(notice);
       if (noticeTimerRef.current !== null) {
         window.clearTimeout(noticeTimerRef.current);
       }
@@ -118,6 +141,13 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       }, durationMs);
     },
     []
+  );
+
+  const flashNotice = useCallback(
+    (text: string, tone: BannerTone = "info", durationMs = 3600) => {
+      showBannerNotice({ text, tone }, durationMs);
+    },
+    [showBannerNotice]
   );
 
   useEffect(() => {
@@ -263,7 +293,10 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 
       const uBanner = await onOverlayBanner((payload) => {
         if (cancelled) return;
-        flashNotice(payload.text, payload.tone ?? "info", 4000);
+        showBannerNotice(
+          { event: payload, tone: payload.tone ?? "info" },
+          4000
+        );
       });
       if (cancelled) {
         uBanner();
@@ -288,7 +321,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       cancelled = true;
       for (const fn of unlisteners) fn();
     };
-  }, [flashNotice]);
+  }, [showBannerNotice]);
 
   const effectiveCustomIcons = customInstrumentIcons ?? EMPTY_CUSTOM_ICONS;
 
@@ -345,16 +378,17 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
             ? "bg-cyan-400 animate-pulse"
             : "bg-slate-400";
 
-  const statusLabel =
-    snapshot.state === "playing"
-      ? t("overlay.status.playing")
-      : snapshot.state === "armed"
-        ? t("overlay.status.armed")
-        : snapshot.state === "paused"
-          ? t("overlay.status.paused")
-          : snapshot.state === "calibrating"
-            ? t("overlay.status.calibrating")
-            : t("overlay.status.idle");
+  const statusLabel = formatPlaybackStateLabel(snapshot.state, t);
+  const resolvedStatusMessage = formatPlaybackSnapshotStatus(
+    snapshot,
+    t,
+    lang
+  );
+  const resolvedBannerText = bannerNotice
+    ? bannerNotice.event
+      ? formatOverlayBanner(bannerNotice.event, t, lang)
+      : (bannerNotice.text ?? "")
+    : "";
 
   const progressPct =
     snapshot.totalMs > 0
@@ -377,9 +411,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     } catch (err) {
       flashNotice(
         t("overlay.notice.calibrateFailed", {
-          error: formatIpcError(err, (command, seconds) =>
-            t("common.ipcTimeout", { command, seconds })
-          ),
+          error: formatError(err),
         }),
         "danger",
         4000
@@ -428,9 +460,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     } catch (err) {
       flashNotice(
         t("overlay.notice.playbackFailed", {
-          error: formatIpcError(err, (command, seconds) =>
-            t("common.ipcTimeout", { command, seconds })
-          ),
+          error: formatError(err),
         }),
         "danger",
         4000
@@ -445,9 +475,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     } catch (err) {
       flashNotice(
         t("overlay.notice.emergencyStopFailed", {
-          error: formatIpcError(err, (command, seconds) =>
-            t("common.ipcTimeout", { command, seconds })
-          ),
+          error: formatError(err),
         }),
         "danger",
         4000
@@ -461,9 +489,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     } catch (err) {
       flashNotice(
         t("toast.saveSettingsFailed", {
-          error: formatIpcError(err, (command, seconds) =>
-            t("common.ipcTimeout", { command, seconds })
-          ),
+          error: formatError(err),
         }),
         "danger",
         4000
@@ -776,11 +802,8 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
         >
           <span className="truncate">
             {samplerProgress
-              ? `${t("overlay.samplerProgress", {
-                  current: samplerProgress.currentKey,
-                  total: samplerProgress.totalKeys,
-                })}${samplerProgress.message ? ` · ${samplerProgress.message}` : ""}`
-              : bannerNotice?.text}
+              ? formatSamplerProgress(samplerProgress, t)
+              : resolvedBannerText}
           </span>
           {samplerProgress && samplerProgress.totalKeys > 0 && (
             <span className="shrink-0 font-mono-num text-[10px]">
@@ -1065,9 +1088,9 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
             </div>
 
             <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400 font-mono-num">
-              <span className="truncate">
+              <span data-testid="overlay-status-line" className="truncate">
                 {t("overlay.statusLine", {
-                  message: snapshot.statusMessage || statusLabel,
+                  message: resolvedStatusMessage,
                 })}
               </span>
               <span className="shrink-0">

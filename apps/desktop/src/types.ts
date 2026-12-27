@@ -413,6 +413,15 @@ export interface AutoSampleResult {
   totalBytes: number;
 }
 
+export type OverlayBannerTone = "info" | "success" | "danger";
+
+export interface OverlayBannerEvent {
+  text: string;
+  tone?: OverlayBannerTone;
+  code?: string;
+  params?: Record<string, string>;
+}
+
 export interface PlaybackSnapshot {
   state: PlaybackState;
   trackName: string;
@@ -422,6 +431,8 @@ export interface PlaybackSnapshot {
   speed: number;
   activeKeys: number[];
   statusMessage: string;
+  statusCode?: string;
+  statusParams?: Record<string, string>;
 }
 
 export interface RealmSpot {

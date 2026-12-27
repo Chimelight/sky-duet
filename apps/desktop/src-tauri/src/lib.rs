@@ -95,11 +95,21 @@ pub struct InstrumentSamplePackResponse {
     pub key_wavs_base64: BTreeMap<u8, String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct OverlayBannerPayload {
     text: String,
     tone: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    params: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveStatusMeta {
+    pub code: Option<String>,
+    pub params: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -195,14 +205,36 @@ fn shutdown_runtime_before_exit(
     }
 }
 
-fn emit_overlay_banner(app: &AppHandle, text: impl Into<String>, tone: &str) {
-    let _ = app.emit(
-        "skyduet://overlay-banner",
-        &OverlayBannerPayload {
-            text: text.into(),
-            tone: tone.to_string(),
-        },
-    );
+fn emit_overlay_banner(
+    app: &AppHandle,
+    text: impl Into<String>,
+    tone: &str,
+    code: &str,
+    params: Option<BTreeMap<String, String>>,
+) {
+    let payload = build_overlay_banner_payload(text, tone, Some(code), params);
+    let _ = app.emit("skyduet://overlay-banner", &payload);
+}
+
+fn build_overlay_banner_payload(
+    text: impl Into<String>,
+    tone: &str,
+    code: Option<&str>,
+    params: Option<BTreeMap<String, String>>,
+) -> OverlayBannerPayload {
+    OverlayBannerPayload {
+        text: text.into(),
+        tone: tone.to_string(),
+        code: code.map(|c| c.to_string()),
+        params: params.filter(|p| !p.is_empty()),
+    }
+}
+
+fn status_params<const N: usize>(pairs: [(&str, String); N]) -> Option<BTreeMap<String, String>> {
+    if N == 0 {
+        return None;
+    }
+    Some(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
 }
 
 fn format_platform_error(err: PlatformError) -> String {
@@ -611,6 +643,7 @@ pub struct SharedAppState {
     pub live_instrument_name: Arc<Mutex<String>>,
     pub live_speed: Arc<Mutex<f64>>,
     pub live_status_msg: Arc<Mutex<String>>,
+    pub live_status_meta: Arc<Mutex<LiveStatusMeta>>,
     pub stop_flag: Arc<AtomicBool>,
     pub active_run_stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub playback_run_id: Arc<AtomicU64>,
@@ -733,6 +766,10 @@ impl SharedAppState {
             live_instrument_name: Arc::new(Mutex::new(String::new())),
             live_speed: Arc::new(Mutex::new(1.0)),
             live_status_msg: Arc::new(Mutex::new("待机中".to_string())),
+            live_status_meta: Arc::new(Mutex::new(LiveStatusMeta {
+                code: Some("idle".to_string()),
+                params: None,
+            })),
             stop_flag: Arc::new(AtomicBool::new(false)),
             active_run_stop: Arc::new(Mutex::new(None)),
             playback_run_id: Arc::new(AtomicU64::new(0)),
@@ -791,7 +828,28 @@ impl SharedAppState {
         self.playback_run_id.load(Ordering::SeqCst) == run_id
     }
 
-    fn finish_playback_run_if_current(&self, run_id: u64, status_message: &str) -> bool {
+    fn set_live_status(
+        &self,
+        status_message: impl Into<String>,
+        status_code: &str,
+        params: Option<BTreeMap<String, String>>,
+    ) {
+        if let Ok(mut msg) = self.live_status_msg.lock() {
+            *msg = status_message.into();
+        }
+        if let Ok(mut meta) = self.live_status_meta.lock() {
+            meta.code = Some(status_code.to_string());
+            meta.params = params.filter(|p| !p.is_empty());
+        }
+    }
+
+    fn finish_playback_run_if_current(
+        &self,
+        run_id: u64,
+        status_message: &str,
+        status_code: &str,
+        params: Option<BTreeMap<String, String>>,
+    ) -> bool {
         if self.playback_run_id.load(Ordering::SeqCst) != run_id {
             return false;
         }
@@ -808,9 +866,7 @@ impl SharedAppState {
         if let Ok(mut keys) = self.live_active_keys.lock() {
             keys.clear();
         }
-        if let Ok(mut msg) = self.live_status_msg.lock() {
-            *msg = status_message.to_string();
-        }
+        self.set_live_status(status_message, status_code, params);
         true
     }
 
@@ -832,9 +888,7 @@ impl SharedAppState {
         if let Ok(mut keys) = self.live_active_keys.lock() {
             keys.clear();
         }
-        if let Ok(mut msg) = self.live_status_msg.lock() {
-            *msg = "已急停并释放全部按键".to_string();
-        }
+        self.set_live_status("已急停并释放全部按键", "emergency_stopped", None);
         log_warn_nonblocking(&self.logger, reason);
     }
 
@@ -2009,7 +2063,13 @@ async fn test_key_sequence(
             &st.logger,
             "test_key_sequence",
         ) {
-            emit_overlay_banner(&app, err.clone(), "danger");
+            emit_overlay_banner(
+                &app,
+                err.clone(),
+                "danger",
+                "focus_target_failed",
+                status_params([("process", settings.target_process_name.clone())]),
+            );
             return Err(err);
         }
 
@@ -2023,7 +2083,6 @@ async fn test_key_sequence(
 
         let active_keys = Arc::clone(&st.live_active_keys);
         let progress_ms = Arc::clone(&st.live_progress_ms);
-        let status_msg = Arc::clone(&st.live_status_msg);
 
         if let Ok(mut name) = st.live_track_name.lock() {
             *name = "键位逐键自检".to_string();
@@ -2043,6 +2102,15 @@ async fn test_key_sequence(
         if let Ok(mut pst) = st.playback_state.lock() {
             *pst = PlaybackState::Playing;
         }
+        if clamped_delay > 0 {
+            st.set_live_status(
+                format!("键位自检倒计时 {}s，即将逐键测试...", clamped_delay),
+                "key_test_countdown",
+                status_params([("seconds", clamped_delay.to_string())]),
+            );
+        } else {
+            st.set_live_status("演奏中", "playing", None);
+        }
         emit_playback_snapshot(&app, &st);
 
         st.logger.info(&format!(
@@ -2056,14 +2124,21 @@ async fn test_key_sequence(
             // Short interruptible countdown
             for remaining in (1..=clamped_delay).rev() {
                 if st_for_thread.is_playback_run_current(my_run_id) {
-                    if let Ok(mut msg) = status_msg.lock() {
-                        *msg = format!("键位自检倒计时 {}s，即将逐键测试...", remaining);
-                    }
+                    st_for_thread.set_live_status(
+                        format!("键位自检倒计时 {}s，即将逐键测试...", remaining),
+                        "key_test_countdown",
+                        status_params([("seconds", remaining.to_string())]),
+                    );
                 }
                 for _ in 0..20 {
                     if run_stop.load(Ordering::SeqCst) {
                         let cancel_msg = "已取消键位逐键测试".to_string();
-                        if st_for_thread.finish_playback_run_if_current(my_run_id, &cancel_msg) {
+                        if st_for_thread.finish_playback_run_if_current(
+                            my_run_id,
+                            &cancel_msg,
+                            "key_test_cancelled",
+                            None,
+                        ) {
                             emit_playback_snapshot(&app_for_thread, &st_for_thread);
                             let _ = app_for_thread.emit(
                                 "skyduet://key-test-done",
@@ -2074,7 +2149,13 @@ async fn test_key_sequence(
                                     message: cancel_msg.clone(),
                                 },
                             );
-                            emit_overlay_banner(&app_for_thread, cancel_msg, "danger");
+                            emit_overlay_banner(
+                                &app_for_thread,
+                                cancel_msg,
+                                "danger",
+                                "key_test_cancelled",
+                                None,
+                            );
                         }
                         return;
                     }
@@ -2087,7 +2168,12 @@ async fn test_key_sequence(
                 if run_stop.load(Ordering::SeqCst) {
                     driver.release_all_pressed();
                     let stop_msg = "已急停并中止键位测试".to_string();
-                    if st_for_thread.finish_playback_run_if_current(my_run_id, &stop_msg) {
+                    if st_for_thread.finish_playback_run_if_current(
+                        my_run_id,
+                        &stop_msg,
+                        "key_test_stopped",
+                        None,
+                    ) {
                         emit_playback_snapshot(&app_for_thread, &st_for_thread);
                         let _ = app_for_thread.emit(
                             "skyduet://key-test-done",
@@ -2098,19 +2184,31 @@ async fn test_key_sequence(
                                 message: stop_msg.clone(),
                             },
                         );
-                        emit_overlay_banner(&app_for_thread, stop_msg, "danger");
+                        emit_overlay_banner(
+                            &app_for_thread,
+                            stop_msg,
+                            "danger",
+                            "key_test_stopped",
+                            None,
+                        );
                     }
                     return;
                 }
                 if st_for_thread.is_playback_run_current(my_run_id) {
-                    if let Ok(mut msg) = status_msg.lock() {
-                        *msg = format!(
+                    st_for_thread.set_live_status(
+                        format!(
                             "键位测试 {}/{}：轻按 [{}]",
                             idx + 1,
                             key_labels.len(),
                             label
-                        );
-                    }
+                        ),
+                        "key_test_pressing",
+                        status_params([
+                            ("current", (idx + 1).to_string()),
+                            ("total", key_labels.len().to_string()),
+                            ("key", label.clone()),
+                        ]),
+                    );
                 }
                 let _ = driver.press(label);
                 if st_for_thread.is_playback_run_current(my_run_id) {
@@ -2143,7 +2241,13 @@ async fn test_key_sequence(
 
             driver.release_all_pressed();
             let done_msg = format!("{} 键逐键测试完成", key_labels.len());
-            if st_for_thread.finish_playback_run_if_current(my_run_id, &done_msg) {
+            let done_params = status_params([("keyCount", key_labels.len().to_string())]);
+            if st_for_thread.finish_playback_run_if_current(
+                my_run_id,
+                &done_msg,
+                "key_test_completed",
+                done_params.clone(),
+            ) {
                 emit_playback_snapshot(&app_for_thread, &st_for_thread);
                 let _ = app_for_thread.emit(
                     "skyduet://key-test-done",
@@ -2154,7 +2258,13 @@ async fn test_key_sequence(
                         message: done_msg.clone(),
                     },
                 );
-                emit_overlay_banner(&app_for_thread, done_msg, "success");
+                emit_overlay_banner(
+                    &app_for_thread,
+                    done_msg,
+                    "success",
+                    "key_test_completed",
+                    done_params,
+                );
             }
         });
 
@@ -2379,7 +2489,13 @@ async fn calibrate_scene_key(
                 "calibrate_scene_key: failed to focus target window '{}': {}",
                 settings.target_process_name, msg
             ));
-            emit_overlay_banner(&app_for_task, msg.clone(), "danger");
+            emit_overlay_banner(
+                &app_for_task,
+                msg.clone(),
+                "danger",
+                "focus_target_failed",
+                status_params([("process", settings.target_process_name.clone())]),
+            );
             return Err(msg);
         }
         thread::sleep(Duration::from_millis(150));
@@ -2387,6 +2503,7 @@ async fn calibrate_scene_key(
         if let Ok(mut pst) = st.playback_state.lock() {
             *pst = PlaybackState::Calibrating;
         }
+        st.set_live_status("识调中", "calibrating", None);
         emit_playback_snapshot(&app_for_task, &st);
 
         let audio_source = create_default_audio_source();
@@ -2403,15 +2520,23 @@ async fn calibrate_scene_key(
         if let Ok(mut pst) = st.playback_state.lock() {
             *pst = PlaybackState::Idle;
         }
+        st.set_live_status("待机中", "idle", None);
         emit_playback_snapshot(&app_for_task, &st);
 
         let (pcm, sr) = match capture_res {
             Ok(res) => res,
             Err(err) => {
-                let err_msg = format!("系统音频回环采集失败：{}", format_platform_error(err));
+                let raw_err = format_platform_error(err);
+                let err_msg = format!("系统音频回环采集失败：{}", raw_err);
                 st.logger
                     .warn(&format!("calibrate_scene_key: {}", err_msg));
-                emit_overlay_banner(&app_for_task, err_msg.clone(), "danger");
+                emit_overlay_banner(
+                    &app_for_task,
+                    err_msg.clone(),
+                    "danger",
+                    "calibrate_audio_capture_failed",
+                    status_params([("error", raw_err)]),
+                );
                 return Err(err_msg);
             }
         };
@@ -2419,15 +2544,22 @@ async fn calibrate_scene_key(
         let det = match detect_pitch_yin_robust(&pcm, sr) {
             Ok(pitch) => pitch,
             Err(CalibrationError::SilentAudio { peak, rms }) => {
+                let peak_str = format!("{:.4}", peak);
                 let msg = format!(
-                    "未检测到游戏音频（峰值 {:.4}），请确认系统输出设备选择正确且《光·遇》未静音",
-                    peak
+                    "未检测到游戏音频（峰值 {}），请确认系统输出设备选择正确且《光·遇》未静音",
+                    peak_str
                 );
                 st.logger.warn(&format!(
                     "calibrate_scene_key: silent audio (peak={:.5}, rms={:.5}, sr={})",
                     peak, rms, sr
                 ));
-                emit_overlay_banner(&app_for_task, msg.clone(), "danger");
+                emit_overlay_banner(
+                    &app_for_task,
+                    msg.clone(),
+                    "danger",
+                    "calibrate_silent_audio",
+                    status_params([("peak", peak_str)]),
+                );
                 return Err(msg);
             }
             Err(CalibrationError::TooNoisyOrUnstable {
@@ -2435,15 +2567,22 @@ async fn calibrate_scene_key(
                 rms,
                 best_confidence,
             }) => {
+                let conf_str = format!("{:.0}", best_confidence * 100.0);
                 let msg = format!(
-                    "环境噪音偏大或琴声不够稳定（置信度 {:.0}%），建议前往安静区域再试",
-                    best_confidence * 100.0
+                    "环境噪音偏大或琴声不够稳定（置信度 {}%），建议前往安静区域再试",
+                    conf_str
                 );
                 st.logger.warn(&format!(
                     "calibrate_scene_key: noisy/unstable pitch (peak={:.4}, rms={:.4}, best_conf={:.3}, sr={})",
                     peak, rms, best_confidence, sr
                 ));
-                emit_overlay_banner(&app_for_task, msg.clone(), "danger");
+                emit_overlay_banner(
+                    &app_for_task,
+                    msg.clone(),
+                    "danger",
+                    "calibrate_noisy_audio",
+                    status_params([("confidence", conf_str)]),
+                );
                 return Err(msg);
             }
         };
@@ -2456,16 +2595,22 @@ async fn calibrate_scene_key(
             .map_err(|e| format!("保存校 Key 配置 settings.json 失败: {}", e))?;
         let _ = app_for_task.emit("skyduet://settings-updated", &saved_settings);
 
+        let hz_str = format!("{:.1}", det.f0_hz);
+        let conf_str = format!("{:.0}", det.confidence * 100.0);
         emit_overlay_banner(
             &app_for_task,
             format!(
-                "校 Key 成功：{} 大调（八度 {} · {:.1}Hz · 置信度 {:.0}%）",
-                det.key_name,
-                det.octave,
-                det.f0_hz,
-                det.confidence * 100.0
+                "校 Key 成功：{} 大调（八度 {} · {}Hz · 置信度 {}%）",
+                det.key_name, det.octave, hz_str, conf_str
             ),
             "success",
+            "calibrate_success",
+            status_params([
+                ("key", det.key_name.to_string()),
+                ("octave", det.octave.to_string()),
+                ("hz", hz_str),
+                ("confidence", conf_str),
+            ]),
         );
 
         st.logger.info(&format!(
@@ -2621,11 +2766,24 @@ async fn run_auto_sampler_cmd(
                 settings.target_process_name, msg
             ));
             drop(sampler_guard);
-            emit_overlay_banner(&app_for_task, msg.clone(), "danger");
+            emit_overlay_banner(
+                &app_for_task,
+                msg.clone(),
+                "danger",
+                "focus_target_failed",
+                status_params([("process", settings.target_process_name.clone())]),
+            );
             return Err(msg);
         }
         if st.sampler_cancel_flag.load(Ordering::SeqCst) {
             drop(sampler_guard);
+            emit_overlay_banner(
+                &app_for_task,
+                "自动采音已取消",
+                "danger",
+                "sampler_cancelled",
+                None,
+            );
             return Err("自动采音已取消".to_string());
         }
         thread::sleep(Duration::from_millis(150));
@@ -2653,8 +2811,25 @@ async fn run_auto_sampler_cmd(
                     "run_auto_sampler_cmd failed for '{}': {}",
                     resolved_id, msg
                 ));
+                let was_cancelled = st.sampler_cancel_flag.load(Ordering::SeqCst);
                 drop(sampler_guard);
-                emit_overlay_banner(&app_for_task, format!("自动采音失败：{}", msg), "danger");
+                if was_cancelled {
+                    emit_overlay_banner(
+                        &app_for_task,
+                        "自动采音已取消",
+                        "danger",
+                        "sampler_cancelled",
+                        None,
+                    );
+                } else {
+                    emit_overlay_banner(
+                        &app_for_task,
+                        format!("自动采音失败：{}", msg),
+                        "danger",
+                        "sampler_failed",
+                        status_params([("error", msg.clone())]),
+                    );
+                }
                 return Err(msg);
             }
         };
@@ -2668,7 +2843,13 @@ async fn run_auto_sampler_cmd(
                         resolved_id, err
                     ));
                     drop(sampler_guard);
-                    emit_overlay_banner(&app_for_task, format!("自动采音保存失败：{}", err), "danger");
+                    emit_overlay_banner(
+                        &app_for_task,
+                        format!("自动采音保存失败：{}", err),
+                        "danger",
+                        "sampler_save_failed",
+                        status_params([("error", err.clone())]),
+                    );
                     return Err(err);
                 }
             };
@@ -2691,6 +2872,15 @@ async fn run_auto_sampler_cmd(
                 res.key_count, res.sample_rate, sustain_desc
             ),
             "success",
+            "sampler_completed",
+            status_params([
+                ("keyCount", res.key_count.to_string()),
+                ("sampleRate", res.sample_rate.to_string()),
+                (
+                    "sustain",
+                    if effective_sustain { "true" } else { "false" }.to_string(),
+                ),
+            ]),
         );
 
         st.logger.info(&format!(
@@ -2726,7 +2916,13 @@ async fn start_playback_cmd(
             &st.logger,
             "start_playback_cmd",
         ) {
-            emit_overlay_banner(&app, err.clone(), "danger");
+            emit_overlay_banner(
+                &app,
+                err.clone(),
+                "danger",
+                "focus_target_failed",
+                status_params([("process", settings.target_process_name.clone())]),
+            );
             return Err(err);
         }
 
@@ -2776,16 +2972,12 @@ async fn start_playback_cmd(
             if let Ok(mut g) = st.playback_state.lock() {
                 *g = PlaybackState::Armed;
             }
-            if let Ok(mut g) = st.live_status_msg.lock() {
-                *g = "音频对拍待命（等待基准轨首音）".to_string();
-            }
+            st.set_live_status("音频对拍待命（等待基准轨首音）", "armed_waiting", None);
         } else {
             if let Ok(mut g) = st.playback_state.lock() {
                 *g = PlaybackState::Playing;
             }
-            if let Ok(mut g) = st.live_status_msg.lock() {
-                *g = "演奏中".to_string();
-            }
+            st.set_live_status("演奏中", "playing", None);
         }
         emit_playback_snapshot(&app, &st);
 
@@ -2841,18 +3033,36 @@ async fn start_playback_cmd(
                 );
 
                 if run_stop.load(Ordering::SeqCst) || !st_for_thread.is_playback_run_current(my_run_id) {
-                    if st_for_thread.finish_playback_run_if_current(my_run_id, "已取消待命") {
+                    if st_for_thread.finish_playback_run_if_current(
+                        my_run_id,
+                        "已取消待命",
+                        "armed_cancelled",
+                        None,
+                    ) {
                         emit_playback_snapshot(&app_for_thread, &st_for_thread);
                     }
                     return;
                 }
 
                 if let Err(err) = monitor_res {
-                    let msg = format!("音频对拍流启动失败：{}", format_platform_error(err));
+                    let raw_err = format_platform_error(err);
+                    let msg = format!("音频对拍流启动失败：{}", raw_err);
+                    let err_params = status_params([("error", raw_err)]);
                     st_for_thread.logger.warn(&format!("armed_audio_sync: {}", msg));
-                    if st_for_thread.finish_playback_run_if_current(my_run_id, &msg) {
+                    if st_for_thread.finish_playback_run_if_current(
+                        my_run_id,
+                        &msg,
+                        "armed_stream_failed",
+                        err_params.clone(),
+                    ) {
                         emit_playback_snapshot(&app_for_thread, &st_for_thread);
-                        emit_overlay_banner(&app_for_thread, msg, "danger");
+                        emit_overlay_banner(
+                            &app_for_thread,
+                            msg,
+                            "danger",
+                            "armed_stream_failed",
+                            err_params,
+                        );
                     }
                     return;
                 }
@@ -2861,6 +3071,8 @@ async fn start_playback_cmd(
                     if st_for_thread.finish_playback_run_if_current(
                         my_run_id,
                         "待命超时（15s 未命中基准音），请重试或切手动起拍",
+                        "armed_timeout",
+                        None,
                     ) {
                         emit_playback_snapshot(&app_for_thread, &st_for_thread);
                     }
@@ -2879,7 +3091,12 @@ async fn start_playback_cmd(
                     let target_start = matched.chunk_end_instant
                         + Duration::from_millis(matched.alignment_delta_ms as u64);
                     if !wait_interruptible_until(target_start, &run_stop) {
-                        if st_for_thread.finish_playback_run_if_current(my_run_id, "已取消待命") {
+                        if st_for_thread.finish_playback_run_if_current(
+                            my_run_id,
+                            "已取消待命",
+                            "armed_cancelled",
+                            None,
+                        ) {
                             emit_playback_snapshot(&app_for_thread, &st_for_thread);
                         }
                         return;
@@ -2893,7 +3110,12 @@ async fn start_playback_cmd(
                 if run_stop.load(Ordering::SeqCst)
                     || !st_for_thread.is_playback_run_current(my_run_id)
                 {
-                    if st_for_thread.finish_playback_run_if_current(my_run_id, "已取消待命") {
+                    if st_for_thread.finish_playback_run_if_current(
+                        my_run_id,
+                        "已取消待命",
+                        "armed_cancelled",
+                        None,
+                    ) {
                         emit_playback_snapshot(&app_for_thread, &st_for_thread);
                     }
                     return;
@@ -2902,9 +3124,7 @@ async fn start_playback_cmd(
                 if let Ok(mut pst) = st_for_thread.playback_state.lock() {
                     *pst = PlaybackState::Playing;
                 }
-                if let Ok(mut msg) = st_for_thread.live_status_msg.lock() {
-                    *msg = "演奏中".to_string();
-                }
+                st_for_thread.set_live_status("演奏中", "playing", None);
                 emit_playback_snapshot(&app_for_thread, &st_for_thread);
             }
 
@@ -2919,12 +3139,17 @@ async fn start_playback_cmd(
                 Some(&active_keys),
                 Some(&progress_ms),
             );
-            let final_msg = if finished {
-                "本轨演奏完成"
+            let (final_msg, final_code) = if finished {
+                ("本轨演奏完成", "playback_finished")
             } else {
-                "已急停并释放全部按键"
+                ("已急停并释放全部按键", "emergency_stopped")
             };
-            if st_for_thread.finish_playback_run_if_current(my_run_id, final_msg) {
+            if st_for_thread.finish_playback_run_if_current(
+                my_run_id,
+                final_msg,
+                final_code,
+                None,
+            ) {
                 emit_playback_snapshot(&app_for_thread, &st_for_thread);
             }
         });
@@ -2936,6 +3161,11 @@ async fn start_playback_cmd(
 }
 
 fn build_playback_snapshot(state: &SharedAppState) -> PlaybackSnapshot {
+    let (status_code, status_params) = state
+        .live_status_meta
+        .lock()
+        .map(|g| (g.code.clone(), g.params.clone()))
+        .unwrap_or((None, None));
     PlaybackSnapshot {
         state: state
             .playback_state
@@ -2965,6 +3195,8 @@ fn build_playback_snapshot(state: &SharedAppState) -> PlaybackSnapshot {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default(),
+        status_code,
+        status_params,
     }
 }
 
@@ -2989,6 +3221,11 @@ fn toggle_pause_cmd(
         }
         *st
     };
+    match next_state {
+        PlaybackState::Paused => state.set_live_status("已暂停", "paused", None),
+        PlaybackState::Playing => state.set_live_status("演奏中", "playing", None),
+        _ => {}
+    }
     emit_playback_snapshot(&app, &state);
     Ok(next_state)
 }
@@ -3107,7 +3344,13 @@ async fn recover_overlay_window(
         }
         let _ = app.emit("skyduet://overlay-visibility", true);
         let _ = app.emit("skyduet://hotkey", "recover_overlay");
-        emit_overlay_banner(&app, "悬浮窗已恢复并解除点击穿透", "success");
+        emit_overlay_banner(
+            &app,
+            "悬浮窗已恢复并解除点击穿透",
+            "success",
+            "overlay_recovered",
+            None,
+        );
         st.logger
             .info("Recovered overlay window (click-through disabled and shown)");
         Ok(())
@@ -6027,7 +6270,8 @@ mod tests {
         *state.live_status_msg.lock().unwrap() = "Run 2 playing".to_string();
 
         // Late exit of Run 1 MUST NOT clobber Run 2's PlaybackState, active keys, or status
-        let run1_finished = state.finish_playback_run_if_current(run1_id, "Run 1 exited late");
+        let run1_finished =
+            state.finish_playback_run_if_current(run1_id, "Run 1 exited late", "idle", None);
         assert!(
             !run1_finished,
             "stale Run 1 finish must be ignored once Run 2 is active"
@@ -6052,7 +6296,12 @@ mod tests {
         assert!(!token3.load(Ordering::SeqCst));
         *state.playback_state.lock().unwrap() = PlaybackState::Playing;
         state.live_active_keys.lock().unwrap().insert(4);
-        assert!(state.finish_playback_run_if_current(run3_id, "本轨演奏完成"));
+        assert!(state.finish_playback_run_if_current(
+            run3_id,
+            "本轨演奏完成",
+            "playback_finished",
+            None
+        ));
         assert_eq!(*state.playback_state.lock().unwrap(), PlaybackState::Idle);
         assert!(state.live_active_keys.lock().unwrap().is_empty());
         assert_eq!(*state.live_status_msg.lock().unwrap(), "本轨演奏完成");
@@ -7200,6 +7449,122 @@ mod tests {
         assert_eq!(freed_uninstall, 1000);
         assert!(!cache_dir.exists());
         assert!(settings_file.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_playback_snapshot_structured_status_codes_and_banner_payloads() {
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_snapshot_i18n_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+
+        // 1. Idle snapshot emits status_code = "idle" and omits empty status_params
+        let idle = build_playback_snapshot(&state);
+        assert_eq!(idle.status_code.as_deref(), Some("idle"));
+        assert!(idle.status_params.is_none());
+        let idle_json = serde_json::to_value(&idle).unwrap();
+        assert_eq!(idle_json["statusCode"], "idle");
+        assert!(idle_json.get("statusParams").is_none());
+
+        // 2. Armed waiting -> Playing -> Paused -> Emergency Stopped -> Finished
+        state.set_live_status("音频对拍待命（等待基准轨首音）", "armed_waiting", None);
+        *state.playback_state.lock().unwrap() = PlaybackState::Armed;
+        let armed = build_playback_snapshot(&state);
+        assert_eq!(armed.status_code.as_deref(), Some("armed_waiting"));
+
+        state.set_live_status("演奏中", "playing", None);
+        *state.playback_state.lock().unwrap() = PlaybackState::Playing;
+        let playing = build_playback_snapshot(&state);
+        assert_eq!(playing.status_code.as_deref(), Some("playing"));
+
+        state.set_live_status("已暂停", "paused", None);
+        *state.playback_state.lock().unwrap() = PlaybackState::Paused;
+        let paused = build_playback_snapshot(&state);
+        assert_eq!(paused.status_code.as_deref(), Some("paused"));
+
+        state.trigger_emergency_stop("structured status test");
+        let stopped = build_playback_snapshot(&state);
+        assert_eq!(stopped.state, PlaybackState::Idle);
+        assert_eq!(stopped.status_code.as_deref(), Some("emergency_stopped"));
+        assert!(stopped.status_params.is_none());
+
+        // 3. Parameterized status (key test pressing) serializes statusParams cleanly
+        let (run_id, _token) = state.begin_new_playback_run();
+        state.set_live_status(
+            "键位测试 3/15：轻按 [I]",
+            "key_test_pressing",
+            status_params([
+                ("current", "3".to_string()),
+                ("total", "15".to_string()),
+                ("key", "I".to_string()),
+            ]),
+        );
+        let pressing = build_playback_snapshot(&state);
+        let pressing_json = serde_json::to_value(&pressing).unwrap();
+        assert_eq!(pressing_json["statusCode"], "key_test_pressing");
+        assert_eq!(pressing_json["statusParams"]["current"], "3");
+        assert_eq!(pressing_json["statusParams"]["total"], "15");
+        assert_eq!(pressing_json["statusParams"]["key"], "I");
+
+        // 4. Finishing current run updates both status_message and status_code
+        assert!(state.finish_playback_run_if_current(
+            run_id,
+            "本轨演奏完成",
+            "playback_finished",
+            None
+        ));
+        let finished = build_playback_snapshot(&state);
+        assert_eq!(finished.state, PlaybackState::Idle);
+        assert_eq!(finished.status_message, "本轨演奏完成");
+        assert_eq!(finished.status_code.as_deref(), Some("playback_finished"));
+        assert!(finished.status_params.is_none());
+
+        // 5. Backward compatibility: legacy snapshot JSON without statusCode/statusParams deserializes
+        let legacy_json = serde_json::json!({
+            "state": "idle",
+            "trackName": "",
+            "instrumentName": "",
+            "currentMs": 0,
+            "totalMs": 0,
+            "speed": 1.0,
+            "activeKeys": [],
+            "statusMessage": "待机中"
+        });
+        let legacy_snap: PlaybackSnapshot = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy_snap.status_code, None);
+        assert_eq!(legacy_snap.status_params, None);
+
+        // 6. OverlayBannerPayload serializes structured code + params cleanly and omits empty params
+        let banner = build_overlay_banner_payload(
+            "采音完成：15 键 · 48000Hz（支持延音）",
+            "success",
+            Some("sampler_completed"),
+            status_params([
+                ("keyCount", "15".to_string()),
+                ("sampleRate", "48000".to_string()),
+                ("sustain", "true".to_string()),
+            ]),
+        );
+        let banner_json = serde_json::to_value(&banner).unwrap();
+        assert_eq!(banner_json["tone"], "success");
+        assert_eq!(banner_json["code"], "sampler_completed");
+        assert_eq!(banner_json["params"]["keyCount"], "15");
+        assert_eq!(banner_json["params"]["sampleRate"], "48000");
+        assert_eq!(banner_json["params"]["sustain"], "true");
+
+        let simple_banner = build_overlay_banner_payload(
+            "悬浮窗已恢复并解除点击穿透",
+            "success",
+            Some("overlay_recovered"),
+            None,
+        );
+        let simple_json = serde_json::to_value(&simple_banner).unwrap();
+        assert_eq!(simple_json["code"], "overlay_recovered");
+        assert!(simple_json.get("params").is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

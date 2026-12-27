@@ -57,4 +57,40 @@ describe("i18n locale dictionaries (V4)", () => {
 
     expect(violations).toEqual([]);
   });
+
+  it("contains no stray Chinese characters in en-US.json (except native language label)", () => {
+    const leaks: Array<{ key: string; value: string }> = [];
+
+    for (const key of enKeys) {
+      if (key === "settings.language.zhCN") continue;
+      if (/[\u4e00-\u9fff]/.test(enMap[key])) {
+        leaks.push({ key, value: enMap[key] });
+      }
+    }
+
+    expect(leaks).toEqual([]);
+  });
+
+  it("keeps feedback.submitNeedsTokenTooltip aligned with Developer Mode UI navigation", () => {
+    expect(zhMap["feedback.submitNeedsTokenTooltip"]).not.toContain(
+      "诊断日志与数据目录"
+    );
+    expect(zhMap["feedback.submitNeedsTokenTooltip"]).toContain("开发者模式");
+    expect(zhMap["feedback.submitNeedsTokenTooltip"]).toContain(
+      zhMap["settings.devMode.toolboxTitle"]
+    );
+
+    expect(enMap["feedback.submitNeedsTokenTooltip"]).not.toContain(
+      "Settings → Diagnostics"
+    );
+    expect(enMap["feedback.submitNeedsTokenTooltip"]).toContain(
+      enMap["settings.devMode.title"]
+    );
+    expect(enMap["feedback.submitNeedsTokenTooltip"]).toContain(
+      enMap["settings.devMode.toolboxTitle"]
+    );
+
+    expect(zhMap["settings.diag.title"]).toBeUndefined();
+    expect(enMap["settings.diag.title"]).toBeUndefined();
+  });
 });

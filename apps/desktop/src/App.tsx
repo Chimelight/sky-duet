@@ -176,6 +176,7 @@ const INITIAL_SNAPSHOT: PlaybackSnapshot = {
   speed: 1.0,
   activeKeys: [],
   statusMessage: "",
+  statusCode: "idle",
 };
 
 function fileToBase64(file: File): Promise<string> {
@@ -423,8 +424,11 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
 
   const formatError = useCallback(
     (err: unknown) =>
-      formatIpcError(err, (command, seconds) =>
-        tRef.current("common.ipcTimeout", { command, seconds })
+      formatIpcError(
+        err,
+        (command, seconds) =>
+          tRef.current("common.ipcTimeout", { command, seconds }),
+        () => tRef.current("common.desktopRuntimeRequired")
       ),
     []
   );
@@ -874,7 +878,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       setTab("studio");
       showToast(t("toast.demoLoaded", { key: res.bestKeyName }));
     } catch (e) {
-      showToast(t("toast.demoLoadFailed", { error: String(e) }));
+      showToast(t("toast.demoLoadFailed", { error: formatError(e) }));
     } finally {
       setLoading(false);
     }
@@ -901,7 +905,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       showToast(msg);
       void refreshAiStatus();
     } catch (e) {
-      const errText = String(e);
+      const errText = formatError(e);
       setAiProgress(null);
       setAiLastError(errText);
       showToast(t("toast.aiInstallStartFailed", { error: errText }));
@@ -915,7 +919,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       await cancelAiTask();
       showToast(t("toast.aiCancelRequested"));
     } catch (e) {
-      showToast(t("toast.aiCancelFailed", { error: String(e) }));
+      showToast(t("toast.aiCancelFailed", { error: formatError(e) }));
     }
   };
 
@@ -927,9 +931,9 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     try {
       await openAiRuntimeDir();
     } catch (e) {
-      showToast(tRef.current("toast.aiOpenDirFailed", { error: String(e) }));
+      showToast(tRef.current("toast.aiOpenDirFailed", { error: formatError(e) }));
     }
-  }, [showToast]);
+  }, [formatError, showToast]);
 
   const handleUninstallAiTranscriber = useCallback(async () => {
     if (!isTauriRuntime()) {
@@ -947,12 +951,12 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         })
       );
     } catch (e) {
-      const errText = String(e);
+      const errText = formatError(e);
       setAiLastError(errText);
       showToast(tRef.current("toast.aiUninstallFailed", { error: errText }));
       void refreshAiStatus();
     }
-  }, [refreshAiStatus, showToast]);
+  }, [formatError, refreshAiStatus, showToast]);
 
   const handleImportFile = async (file: File) => {
     if (!isTauriRuntime()) {
@@ -997,7 +1001,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         showToast(msg);
         void refreshAiStatus();
       } catch (e) {
-        const errText = String(e);
+        const errText = formatError(e);
         setAiProgress(null);
         setAiLastError(errText);
         showToast(t("toast.aiTranscribeStartFailed", { error: errText }));
@@ -1023,7 +1027,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         })
       );
     } catch (e) {
-      showToast(t("toast.importFailed", { error: String(e) }));
+      showToast(t("toast.importFailed", { error: formatError(e) }));
     } finally {
       setLoading(false);
     }
@@ -1039,7 +1043,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       await refreshSavedProjects();
       setTab("studio");
     } catch (e) {
-      showToast(t("toast.openProjectFailed", { error: String(e) }));
+      showToast(t("toast.openProjectFailed", { error: formatError(e) }));
     } finally {
       setLoading(false);
     }
@@ -1055,7 +1059,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       await refreshSavedProjects();
       handleOpenOverlay();
     } catch (e) {
-      showToast(t("toast.loadProjectFailed", { error: String(e) }));
+      showToast(t("toast.loadProjectFailed", { error: formatError(e) }));
     } finally {
       setLoading(false);
     }
@@ -1066,7 +1070,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       const updated = await toggleProjectFavorite(projectId);
       setSavedProjects(updated);
     } catch (e) {
-      showToast(t("toast.favoriteFailed", { error: String(e) }));
+      showToast(t("toast.favoriteFailed", { error: formatError(e) }));
     }
   };
 
@@ -1077,7 +1081,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       setActiveProjectId((cur) => (cur === projectId ? null : cur));
       showToast(t("toast.projectDeleted"));
     } catch (e) {
-      showToast(t("toast.deleteProjectFailed", { error: String(e) }));
+      showToast(t("toast.deleteProjectFailed", { error: formatError(e) }));
     }
   };
 
@@ -1156,7 +1160,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         URL.revokeObjectURL(url);
       }
     } catch (e) {
-      showToast(t("toast.exportFailed", { error: String(e) }));
+      showToast(t("toast.exportFailed", { error: formatError(e) }));
     }
   };
 
@@ -1174,7 +1178,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       await navigator.clipboard.writeText(path);
       showToast(t("toast.projectPathCopied"));
     } catch (e) {
-      showToast(t("toast.projectPathCopyFailed", { error: String(e) }));
+      showToast(t("toast.projectPathCopyFailed", { error: formatError(e) }));
     }
   };
 
@@ -1196,7 +1200,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         })
       );
     } catch (e) {
-      showToast(t("toast.projectReloadFailed", { error: String(e) }));
+      showToast(t("toast.projectReloadFailed", { error: formatError(e) }));
     }
   };
 
@@ -1219,7 +1223,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       }
       return true;
     } catch (e) {
-      showToast(t("toast.githubTokenSaveFailed", { error: String(e) }));
+      showToast(t("toast.githubTokenSaveFailed", { error: formatError(e) }));
       return false;
     }
   };
@@ -1260,12 +1264,12 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         return true;
       } catch (e) {
         showToast(
-          tRef.current("toast.iconSaveFailed", { error: String(e) })
+          tRef.current("toast.iconSaveFailed", { error: formatError(e) })
         );
         return false;
       }
     },
-    [instruments, instrumentName, showToast]
+    [formatError, instruments, instrumentName, showToast]
   );
 
   const handleResetInstrumentIcon = useCallback(
@@ -1283,11 +1287,11 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         showToast(tRef.current("toast.iconReset", { name: label }));
       } catch (e) {
         showToast(
-          tRef.current("toast.iconResetFailed", { error: String(e) })
+          tRef.current("toast.iconResetFailed", { error: formatError(e) })
         );
       }
     },
-    [instruments, instrumentName, showToast]
+    [formatError, instruments, instrumentName, showToast]
   );
 
   const handleOpenExternalUrl = useCallback(
@@ -1299,10 +1303,12 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       try {
         await openExternalUrl(url);
       } catch (e) {
-        showToast(tRef.current("toast.openExternalFailed", { error: String(e) }));
+        showToast(
+          tRef.current("toast.openExternalFailed", { error: formatError(e) })
+        );
       }
     },
-    [showToast]
+    [formatError, showToast]
   );
 
   const handleCheckUpdates = useCallback(
@@ -1328,7 +1334,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           );
         }
       } catch (e) {
-        const errText = String(e);
+        const errText = formatError(e);
         setUpdateError(errText);
         showToast(
           tRef.current("toast.updateCheckFailed", { error: errText })
@@ -1337,7 +1343,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         setUpdateChecking(false);
       }
     },
-    [appVersion, settings.includePrereleases, showToast]
+    [appVersion, formatError, settings.includePrereleases, showToast]
   );
 
   const handleDownloadUpdate = useCallback(
@@ -1364,7 +1370,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       try {
         await downloadAndInstallUpdate(payload);
       } catch (e) {
-        const errText = String(e);
+        const errText = formatError(e);
         const currentStage =
           lastUpdateStageRef.current as UpdateProgressStage | null;
         if (currentStage !== "cancelled" && currentStage !== "failed") {
@@ -1383,7 +1389,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         }
       }
     },
-    [showToast]
+    [formatError, showToast]
   );
 
   const handleCancelUpdate = useCallback(async () => {
@@ -1391,9 +1397,11 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     try {
       await cancelUpdateDownload();
     } catch (e) {
-      showToast(tRef.current("toast.updateCancelFailed", { error: String(e) }));
+      showToast(
+        tRef.current("toast.updateCancelFailed", { error: formatError(e) })
+      );
     }
-  }, [showToast]);
+  }, [formatError, showToast]);
 
   const handleSaveDrumProfile = async (
     profile: DrumInstrumentProfile
@@ -1527,7 +1535,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         })
       );
     } catch (e) {
-      showToast(t("toast.instrumentSustainFailed", { error: String(e) }));
+      showToast(t("toast.instrumentSustainFailed", { error: formatError(e) }));
     }
   };
 
@@ -1555,7 +1563,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       await navigator.clipboard.writeText(markdown);
       showToast(t("toast.diagCopied"));
     } catch (e) {
-      showToast(t("toast.diagCopyFailed", { error: String(e) }));
+      showToast(t("toast.diagCopyFailed", { error: formatError(e) }));
     }
   };
 
