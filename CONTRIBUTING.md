@@ -11,15 +11,16 @@
 - Python 3.11+（可选，用于运行离线 AI 音频扒谱插件单元测试）
 - 如需在 Windows 实机联调 `SendInput` 与 WASAPI 回环，使用 Windows 10/11 64 位环境
 
-首次克隆仓库或在任意设备（macOS / Windows）同步后，请先执行一次本地 Git Hook 启用与隐私邮箱配置：
+首次克隆仓库后，在 `apps/desktop` 执行 `pnpm install` 时，`package.json` 中的 `prepare` 脚本会自动配置 `git config core.hooksPath .githooks`，无需手工记忆 Hook 命令（若仅修改 Rust 或文档而不安装前端依赖，可手动运行一次 `git config core.hooksPath .githooks`）。
+
+为避免提交历史暴露个人邮箱，建议配置 GitHub noreply 邮箱，并在 GitHub 账号设置（Settings → Emails）开启服务端邮箱隐私保护（*Keep my email addresses private* 与 *Block command line pushes that expose my email*）：
 
 ```bash
-# 1. 启用仓库内置 commit-msg 校验钩子（内部调用 node scripts/check-commit-msg.mjs --file "$1"）
-git config core.hooksPath .githooks
-
-# 2. 配置 GitHub noreply 邮箱，避免提交记录暴露个人私人邮箱
+# 配置 GitHub noreply 邮箱（示例格式）
 git config user.email "<id>+<username>@users.noreply.github.com"
 ```
+
+> 说明：仓库 CI 不会硬性拦截外部贡献者的提交邮箱，但推荐统一使用 GitHub noreply 地址保护个人隐私。
 
 ## 二、本地开发与检查
 
@@ -37,7 +38,7 @@ python3 -m unittest discover -s plugins/audio-transcriber/tests -v
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 5. 前端构建、单测覆盖率与 Playwright E2E 测试
+# 5. 前端依赖安装（同时自动启用 .githooks）、构建、单测覆盖率与 Playwright E2E 测试
 cd apps/desktop && pnpm install && pnpm build && pnpm test:coverage && pnpm test:e2e
 
 # 6. 启动 Tauri 2 本地开发窗口
@@ -60,20 +61,26 @@ cd apps/desktop && pnpm test:desktop:win
 - **数据保护**：运行前若检测到已有 `skyduet-desktop.exe` 实例，脚本会直接退出以保护当前会话；执行前会备份 `%APPDATA%\com.chimelight.skyduet` 下的核心配置文件，并在结束或收到 `SIGINT`/`SIGTERM` 中断时恢复原状、仅清理巡检期间新产生的临时工程与诊断文件。
 - **验证边界**：该巡检与手动触发的 `Windows Desktop Proactive Audit` 工作流覆盖真实 Tauri + WebView2 运行时、跨窗同步、重启持久化、诊断脱敏、双语与图鉴图标加载、8 轮资源稳定性及多状态退出（零残留进程）；但无法替代在 Windows 本机开启《光·遇》后的联机实测（如游戏内 WASAPI 回环自动采音、前台窗口聚焦与 `SendInput` 硬件按键投递、游戏前台全局热键响应）。
 
-## 三、Commit 规范与隐私红线
+## 三、Commit 规范、署名与分支协作
 
-- **英文 Conventional Commits 标题**：所有 Commit 标题与 PR 标题统一使用英文，格式为 `<type>(<scope>): <english description>`（允许省略 `(<scope>)`），便于发版时由 `git-cliff` 自动生成更新日志。
-  - **描述要求**：长度 `8..=100` 字符，句末不加句号，禁止包含中文字符。
+- **中文为主的 Conventional Commits**：Commit 与 PR 标题采用 `<type>(<scope>): <简体中文描述>` 或 `<type>: <简体中文描述>`（英文半角冒号后保留一个空格），便于阅读并配合 `git-cliff` 生成更新日志。
+  - **描述规则**：核心描述 `4..=100` 字符、整行 `<= 120` 字符、句末不带 `.` 或 `。`；以简体中文为主，允许自然夹带英文技术术语、专有名词、平台/按键名或代码标识符，**禁止纯英文描述**；支持破坏性变更标记 `!`、开发期临时提交 `fixup!` / `squash!` / `amend!`、Git 自动生成的 `Merge` / `Revert`，以及 PR Squash Merge 末尾的 `(#编号)`。
   - **允许的 Type（10 个）**：`feat`、`fix`、`perf`、`refactor`、`docs`、`test`、`ci`、`chore`、`build`、`style`。
-  - **固定 Scope 白名单（10 个，仅允许单个 scope，可省略）**：`core`、`platform`、`desktop`、`ui`、`ai`、`i18n`、`docs`、`test`、`ci`、`release`。
-  - **示例**：`feat(ui): add per-key audition modal in instrument atlas`、`fix(platform): serialize overlay window creation on windows`、`docs: align bilingual contributing guide`。
-- **Author 署名与邮箱隐私**：统一推荐使用 GitHub noreply 邮箱（`<id>+<username>@users.noreply.github.com`）；AI 协助提交可附加 `Co-authored-by` 或使用 `.local` 内部地址。**严禁**使用个人私人邮箱域名（如 `gmail.com`、`qq.com`、`163.com`、`outlook.com`、`icloud.com` 等）。
-- **禁止本机路径泄露**：严禁在提交信息、代码、测试或文档中写入包含真实用户名的 macOS / Linux / Windows 本机绝对用户路径，统一使用仓库相对路径、`$HOME` 或 `%USERPROFILE%`。
-- **双重自动化校验**：本地通过 `git config core.hooksPath .githooks` 启用 `.githooks/commit-msg` 拦截不合规提交；云端 CI（`.github/workflows/ci.yml` 中的 `governance-check` job）会在推送与 PR 时同步强校验。
+  - **纯模块 Scope 白名单（8 个，仅单个，可省略）**：`core`、`tauri`、`ui`、`ai`、`audio`、`i18n`、`deps`、`release`（`docs:`、`test:`、`ci:` 直接省略 scope，不与 type 重叠）。
+  - **示例**：`fix(ui): 修复弹窗按 Esc 无法关闭`、`feat(tauri): 新增 Windows 悬浮窗串行创建保护`、`docs: 更新说明`。
+- **Author 署名与隐私红线**：
+  - 统一推荐使用 GitHub noreply 邮箱（`<id>+<username>@users.noreply.github.com`），不另造 AI 专用假邮箱；AI 协助参与时统一使用标准 `Co-authored-by:` trailer；维护者已在 GitHub 账号端开启防邮箱泄露，CI 不硬卡外部贡献者邮箱。
+  - **严禁本机绝对路径泄露**：禁止在提交信息、代码、测试或文档中写入包含真实用户名的 macOS / Linux / Windows 本机绝对用户路径，统一使用仓库相对路径、`$HOME` 或 `%USERPROFILE%`。
+- **Hook 自动生效与分支协作**：
+  - `apps/desktop/package.json` 的 `prepare` 脚本会在 `pnpm install` 时自动运行 `scripts/setup-githooks.mjs` 配置 `core.hooksPath .githooks`，通过 `.githooks/commit-msg` 调用 `node scripts/check-commit-msg.mjs --file "$1"` 进行本地提醒与拦截。
+  - 日常协作优先走「**功能/修复分支 + PR Squash Merge**」：开发分支内允许 `fixup!` / `squash!` / `amend!` 等临时整理提交，云端 CI（`.github/workflows/ci.yml` 中的 `governance-check` job）在 PR 阶段校验 PR 标题（`--title`），并在合入 `main` 时校验最终提交范围（`--range`）与路径隐私。
 
-## 四、Issue 生命周期与 PR 规范
+## 四、Issue 分级流程与 PR 规范
 
-- **建单在先且正文只写现象**：所有功能需求、缺陷修复、文档与测试任务均从 GitHub Issue 开始，标题须以 `[Bug]: `、`[Feat]: `、`[Docs]: ` 或 `[Test]: ` 开头；正文只写「背景与现象 / 环境版本 / 期望行为 / 日志（如有）」，请勿在提单正文里提前写入根因定位或代码改法。
-- **先初诊后动码**：建单后由维护者或协作 AI 在评论区按固定三级标题格式（`### Issue 概要`、`<details><summary>展开关键证据</summary>`、`### 根因判断与技术方案`、`### 验收标准`）回写初诊报告并将标签从 `triage: needs-diagnosis` 切换为 `triage: ready`，确认方案后再改代码；超过 1 轮探索的长周期深度调研请整理落盘至 `docs/`，在 Issue 仅贴精简阶段结论与文档链接。
-- **双语同步、独立审校与结单**：涉及用户可见 UI 文案改动时，同步维护简体中文（`zh-CN`）与英文（`en-US`）双语词典，保持键位与语义对等、避免硬编码遗漏；双语文案、仓库文档与关键测试改动在提交前需经独立盲审确认表达自然准确。提交与 PR 使用 `Closes #<N>` 关联 Issue，待本地测试与云端 CI（含 `governance-check`）全绿后，在 Issue 回写统一精简结单摘要（含 Commit 链接、CI Run 链接、改动要点与验证结果）并确认无残留 `status: needs-logs` / `triage: needs-diagnosis` 标签。完整工程协作细则见 [`AGENTS.md`](AGENTS.md) 与 [`.agents/skills/issue-diagnosis/SKILL.md`](.agents/skills/issue-diagnosis/SKILL.md)。
-- **乐器元数据与非侵入式底线**：涉及《光·遇》乐器元数据更新（`data/instruments.json`）时，请注明是否在 Steam 实机验证及对应游戏版本；Steam 国际服 8 键键位固定为 `["Y", "U", "I", "O", "P", "H", "J", "K"]`，乐器是否支持延音（`supportsSustain`）为固定属性且不得被自动采音覆写。严禁提交任何游戏客户端解包音频素材、内存读写或进程注入代码；仓库附带的游戏内乐器图标仅通过公开 Wiki 署名引用，具体来源与许可信息见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+- **表单驱动标签，正文只写现象**：新建 Issue 时不再要求标题强加 `[Bug]: ` / `[Feat]: ` 前缀，类型标签（`bug` / `enhancement`）与模块标签（`area:*`）由 Issue 表单自动驱动；标题简明直述即可。正文只记录背景与现象、环境版本、复现步骤、期望行为与脱敏日志，请勿在提单正文里提前写入根因定位或代码改法。
+- **复杂度分级**：
+  - **简单 Bug / 明确小改动**：黑盒提单后可直接修复，在 PR / 提交中通过 `Fixes #<N>` 附简短改动与验证说明直接关单，不强制撰写初诊报告。
+  - **复杂 Bug / 跨端并发 / 调研型 Issue**：走完整只读诊断与方案确认流程（固定三级标题：`### Issue 概要`、`<details><summary>展开关键证据</summary>`、`### 根因判断与技术方案`、`### 验收标准`），确认后再修改代码；超过 1 轮探索的长周期深度调研请沉淀至 `docs/`，在 Issue 仅贴精简结论与文档链接。
+- **多 Agent 四角色隔离摘要**：使用 AI 协作时，严格隔离四个角色上下文——**提单（Reporter）**黑盒只写现象不看源码；**分析/诊断（Investigator）**仅复杂 Issue 在独立只读会话输出根因与方案；**修复（Implementer）**新开会话写代码、补测试、提 PR，不改原 Issue 定性、不事后补刷初诊；**审校/验收（Reviewer）**在干净的新上下文仅凭「原 Issue + PR Diff + 测试结果」独立验收。完整细则见 [`AGENTS.md`](AGENTS.md) 与 [`.agents/skills/issue-diagnosis/SKILL.md`](.agents/skills/issue-diagnosis/SKILL.md)。
+- **双语同步、独立审校与结单**：改动用户可见 UI 文案时，同步维护简体中文（`zh-CN`）与英文（`en-US`）双语词典，保持键位与语义对等、避免硬编码遗漏；双语文案、仓库文档与关键回归测试在提交前需经干净上下文独立审校。提交或 PR 使用 `Fixes #<N>` / `Closes #<N>` 关联 Issue，待本地测试与云端 CI（含 `governance-check`）全绿后完成关单，并核验无残留 `status: needs-logs` / `triage: needs-diagnosis` 标签。
+- **乐器元数据与非侵入式底线**：涉及《光·遇》乐器元数据更新（`data/instruments.json`）时，请注明是否在 Steam 实机验证及对应游戏版本；乐器是否支持延音（`supportsSustain`）为固定属性且不得被自动采音覆写。严禁提交任何游戏客户端解包音频素材、内存读写或进程注入代码；仓库附带的游戏内乐器图标仅通过公开 Wiki 署名引用，具体来源与许可信息见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。

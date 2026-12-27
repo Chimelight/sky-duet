@@ -11,15 +11,16 @@ Thank you for your interest in **SkyDuet**. This project is built for *Sky: Chil
 - Python 3.11+ (optional, for running offline AI audio-transcriber plugin unit tests)
 - Windows 10/11 (64-bit) if you need live integration testing for Win32 `SendInput` and WASAPI audio loopback
 
-After cloning the repository or syncing on any machine (macOS / Windows), run the one-time local Git hook and privacy email setup:
+After cloning the repository, running `pnpm install` under `apps/desktop` automatically invokes the `prepare` script in `apps/desktop/package.json` to set `git config core.hooksPath .githooks`—no manual hook command to remember (if you only touch Rust or docs without installing frontend dependencies, you can run `git config core.hooksPath .githooks` manually).
+
+To avoid exposing personal email addresses in Git history, we recommend configuring a GitHub noreply email and enabling GitHub's server-side email privacy protection (*Keep my email addresses private* and *Block command line pushes that expose my email* under GitHub Settings → Emails):
 
 ```bash
-# 1. Enable the repository commit-msg hook (runs: node scripts/check-commit-msg.mjs --file "$1")
-git config core.hooksPath .githooks
-
-# 2. Use a GitHub noreply email to avoid exposing personal email addresses in commit history
+# Configure a GitHub noreply email (example format)
 git config user.email "<id>+<username>@users.noreply.github.com"
 ```
+
+> Note: Repository CI does not hard-block external contributors' author emails, though using a GitHub noreply address is strongly recommended for privacy.
 
 ## 2. Local Development & Checks
 
@@ -37,7 +38,7 @@ python3 -m unittest discover -s plugins/audio-transcriber/tests -v
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 5. Run frontend production build, unit test coverage, and Playwright E2E tests
+# 5. Install frontend deps (also auto-enables .githooks), build, test coverage, and Playwright E2E
 cd apps/desktop && pnpm install && pnpm build && pnpm test:coverage && pnpm test:e2e
 
 # 6. Launch the local Tauri 2 development window
@@ -60,20 +61,29 @@ cd apps/desktop && pnpm test:desktop:win
 - **Data safety**: The script aborts immediately if an existing `skyduet-desktop.exe` process is running to protect your active session. Before launching, it snapshots core config files under `%APPDATA%\com.chimelight.skyduet`, restores them on exit or `SIGINT`/`SIGTERM`, and removes only temporary project/diagnostic files created during the audit.
 - **Verification scope**: This audit (and the manual `Windows Desktop Proactive Audit` workflow) covers the compiled Tauri + WebView2 runtime, cross-window sync, restart persistence, diagnostic redaction, bilingual and Atlas icon checks, 8-cycle resource stability, and multi-state clean exit (zero lingering processes). It does not replace local live testing with *Sky* running for in-game WASAPI loopback auto-sampling, game-window focus and `SendInput` key delivery, or global hotkey handling while the game holds foreground focus.
 
-## 3. Commit Convention & Privacy Rules
+## 3. Commit Convention, Attribution & Branch Workflow
 
-- **English Conventional Commits**: All commit subjects and PR titles must be in English using `<type>(<scope>): <english description>` (the `(<scope>)` part is optional) so `git-cliff` can generate clean release notes.
-  - **Description rules**: `8..=100` characters, no trailing period, and no Chinese characters.
+- **Chinese-first Conventional Commits**: Commit subjects and PR titles follow `<type>(<scope>): <简体中文描述>` or `<type>: <简体中文描述>` (ASCII colon followed by a single space) for readability and automated `git-cliff` release notes.
+  - **Description rules**: Core description `4..=100` characters, full subject `<= 120` characters, no trailing `.` or `。`. Write the summary primarily in Simplified Chinese; naturally mixing English technical terms, proper nouns, platform/key names, or code identifiers is allowed, while **pure-English descriptions are rejected**. Breaking-change markers (`!`), local `fixup!` / `squash!` / `amend!` commits, Git-generated `Merge` / `Revert` titles, and PR Squash Merge trailing `(#<N>)` references are supported.
   - **Allowed types (10)**: `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `ci`, `chore`, `build`, `style`.
-  - **Fixed scope allowlist (10, single scope only, optional)**: `core`, `platform`, `desktop`, `ui`, `ai`, `i18n`, `docs`, `test`, `ci`, `release`.
-  - **Examples**: `feat(ui): add per-key audition modal in instrument atlas`, `fix(platform): serialize overlay window creation on windows`, `docs: align bilingual contributing guide`.
-- **Author attribution & email privacy**: Use a GitHub noreply email (`<id>+<username>@users.noreply.github.com`). AI-assisted commits may include `Co-authored-by` trailers or `.local` internal addresses. **Never** commit with personal email domains (such as `gmail.com`, `qq.com`, `163.com`, `outlook.com`, or `icloud.com`).
-- **No local absolute user paths**: Never include local absolute user home paths containing real usernames (on macOS, Linux, or Windows) in commit messages, code, tests, or documentation. Always use repository-relative paths, `$HOME`, or `%USERPROFILE%`.
-- **Dual automated enforcement**: Locally, `git config core.hooksPath .githooks` activates `.githooks/commit-msg` to block non-compliant commits; on GitHub, the `governance-check` job in `.github/workflows/ci.yml` enforces the same rules on pushes and PRs.
+  - **Pure-module scope allowlist (8, single scope only, optional)**: `core`, `tauri`, `ui`, `ai`, `audio`, `i18n`, `deps`, `release` (omit scope for `docs:`, `test:`, and `ci:` instead of repeating the type).
+  - **Examples**:
+    - `fix(ui): 修复弹窗按 Esc 无法关闭` *(fix modal not closing on Esc)*
+    - `feat(tauri): 新增 Windows 悬浮窗串行创建保护` *(add serialized Windows overlay creation guard)*
+    - `docs: 更新说明` *(update documentation)*
+- **Author attribution & privacy rules**:
+  - Use a GitHub noreply email (`<id>+<username>@users.noreply.github.com`) and do not invent fake AI-only author emails; record AI assistance with a standard `Co-authored-by:` trailer. Maintainers enforce email privacy at the GitHub account level, and CI does not hard-block external contributors' author emails.
+  - **No local absolute user paths**: Never include local absolute user home paths containing real usernames (on macOS, Linux, or Windows) in commit messages, code, tests, or documentation. Always use repository-relative paths, `$HOME`, or `%USERPROFILE%`.
+- **Automatic Git hooks & branch workflow**:
+  - Running `pnpm install` in `apps/desktop` triggers `prepare` (`scripts/setup-githooks.mjs`) to configure `core.hooksPath .githooks`, enabling `.githooks/commit-msg` (`node scripts/check-commit-msg.mjs --file "$1"`).
+  - Prefer **feature/fix branches + PR Squash Merge**: intermediate `fixup!` / `squash!` / `amend!` commits are allowed on working branches, while cloud CI (`governance-check` in `.github/workflows/ci.yml`) validates PR titles (`--title`) on pull requests and final commit ranges (`--range`) plus local path leak checks when merged into `main`.
 
-## 4. Issue Lifecycle & Pull Request Guidelines
+## 4. Issue Workflow & Pull Request Guidelines
 
-- **Issue first, symptoms only**: Every feature, bug fix, documentation update, or test initiative starts with a GitHub Issue titled with `[Bug]: `, `[Feat]: `, `[Docs]: `, or `[Test]: `. Keep the issue body strictly to background/symptoms, environment version, expected behavior, and redacted logs (if any)—do not pre-fill root-cause analysis or code changes in the opening issue body.
-- **Diagnose before coding**: Before changing code, maintainers or collaborating agents post a structured diagnosis comment using the fixed H3 format (`### Issue 概要`, `<details><summary>展开关键证据</summary>`, `### 根因判断与技术方案`, `### 验收标准`) and transition the label from `triage: needs-diagnosis` to `triage: ready` for confirmation. Multi-round deep technical investigations should be archived under `docs/` with only a concise summary and document link posted in the Issue.
-- **Bilingual parity, independent review & closeout**: When modifying user-facing UI copy, update both Simplified Chinese (`zh-CN`) and English (`en-US`) locale dictionaries with matching keys and equivalent meaning, avoiding hardcoded strings. User-facing copy, repository documentation, and key regression tests require an independent blind review before submission. Link commits and PRs with `Closes #<N>`; once local checks and CI (including `governance-check`) are green, post the standardized concise closeout summary (commit link, CI run link, key changes, and verification results) and confirm no stale `status: needs-logs` or `triage: needs-diagnosis` labels remain. Full workflow rules live in [`AGENTS.md`](AGENTS.md) and [`.agents/skills/issue-diagnosis/SKILL.md`](.agents/skills/issue-diagnosis/SKILL.md).
-- **Instrument metadata & non-invasive boundary**: When updating *Sky* instrument metadata (`data/instruments.json`), note whether changes were verified live on Steam and specify the game version. The Steam Global 8-key layout is fixed to `["Y", "U", "I", "O", "P", "H", "J", "K"]`, and each instrument's `supportsSustain` flag is a fixed property that Auto-Sampler must never probe or overwrite. Do not submit game-client extracted audio assets, memory read/write logic, or process injection code. Bundled in-game instrument icons are referenced with attribution from the public Sky Wiki; see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for sources and license notices.
+- **Form-driven labels, symptoms only**: Issue titles no longer require mandatory `[Bug]: ` or `[Feat]: ` prefixes—GitHub Issue forms automatically attach type labels (`bug` / `enhancement`) and dropdowns drive module labels (`area:*`). Write a plain, clear title and keep the issue body strictly to background/symptoms, environment version, reproduction steps, expected behavior, and redacted logs; do not pre-fill root-cause analysis or code changes.
+- **Complexity tiering**:
+  - **Simple bugs & clear small changes**: Open a black-box symptom issue, implement the fix directly, and close via `Fixes #<N>` with a brief note—no formal diagnosis report is required.
+  - **Complex bugs, cross-platform concurrency & research issues**: Run a full read-only diagnosis (`### Issue 概要`, `<details><summary>展开关键证据</summary>`, `### 根因判断与技术方案`, `### 验收标准`) and confirm the plan before modifying code. Archive multi-round deep technical investigations under `docs/` and post only concise conclusions with links in the Issue.
+- **Four-role AI collaboration & context isolation**: When collaborating with AI agents, isolate four distinct roles—**Reporter** (black-box symptoms only, no source reading), **Investigator** (complex issues only, isolated read-only session producing root cause and plan), **Implementer** (fresh session writing code, tests, and PR without altering the issue scope or backfilling diagnosis), and **Reviewer** (clean context given only the original Issue, PR Diff, and test results). See [`AGENTS.md`](AGENTS.md) and [`.agents/skills/issue-diagnosis/SKILL.md`](.agents/skills/issue-diagnosis/SKILL.md) for full rules.
+- **Bilingual parity, independent review & closeout**: When modifying user-facing UI copy, update both Simplified Chinese (`zh-CN`) and English (`en-US`) locale dictionaries with matching keys and equivalent meaning, avoiding hardcoded strings. User-facing copy, repository documentation, and key regression tests require an independent clean-context review before submission. Link commits and PRs with `Fixes #<N>` or `Closes #<N>`; once local checks and CI (including `governance-check`) are green, close the issue and confirm no stale `status: needs-logs` or `triage: needs-diagnosis` labels remain.
+- **Instrument metadata & non-invasive boundary**: When updating *Sky* instrument metadata (`data/instruments.json`), note whether changes were verified live on Steam and specify the game version. Each instrument's `supportsSustain` flag is a fixed property that Auto-Sampler must never probe or overwrite. Do not submit game-client extracted audio assets, memory read/write logic, or process injection code. Bundled in-game instrument icons are referenced with attribution from the public Sky Wiki; see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for sources and license notices.
