@@ -1,6 +1,6 @@
 # SkyDuet 仓库工程契约（L0 唯一权威入口）
 
-更新：2026-12-27
+更新：2026-12-30
 
 本文件是 `SkyDuet` 在任意设备（macOS / Windows）与任意 AI 编程工具下的唯一顶层工程规范入口（`CLAUDE.md` 直接指向本文件）。动手前先按路由表加载对应 Skill，不依赖对话记忆或猜测。
 
@@ -58,6 +58,10 @@ sky-duet/
 - **Hook 自动生效与 PR 流程**：
   - `apps/desktop/package.json` 的 `prepare` 脚本会在 `pnpm install` 时自动运行 `scripts/setup-githooks.mjs` 配置 `git config core.hooksPath .githooks`（`.githooks/commit-msg` 调用 `scripts/check-commit-msg.mjs`）。
   - 日常优先走「分支 + PR Squash Merge」，云端 CI（`governance-check`）在 PR 阶段校验 `--title` 与关联 Issue 分诊门禁（未获 `triage: ready` 且非 `complexity: low` 的 `triage: needs-diagnosis` 单将被拦截），并在全仓扫描本机绝对路径及公开文档硬编码私人邮箱/具体数字 noreply ID。
+- **Git 分支命名约定**：
+  - 复用上述 10 个 Commit Type，推荐格式为 `<type>/<slug>` 或 `<type>/issue-<N>-<slug>`（小写 kebab-case，正则 `^(feat|fix|perf|refactor|docs|test|ci|chore|build|style)/[a-z0-9]+(?:-[a-z0-9]+)*$`）；不引入 `feature/`、`bugfix/` 或 AI 工具前缀（归属由 `Co-authored-by` 承担）。
+  - 明确豁免 `main`、自动化 Bot 分支（`dependabot/*`、`renovate/*`、`pre-commit-ci-*`、`copilot/*`、`revert-*`）以及外部 Fork PR（含 GitHub Web 端 `patch-*`）。
+  - 云端 CI（`governance-check`）仅对本仓内部分支（`head.repo.full_name == github.repository`）输出非阻塞 `::warning::` 提醒，不阻断外部开源贡献。
 
 ## 4. Issue 复杂度分级与多 Agent 四角色上下文隔离
 
@@ -102,6 +106,6 @@ cd apps/desktop && pnpm test:desktop:win:self-test
 cd apps/desktop && pnpm tauri build --no-bundle && pnpm test:desktop:win
 ```
 
-- **日常 CI 门禁**：`.github/workflows/ci.yml` 覆盖 `governance-check`（校验 PR 标题、PR 关联 Issue 分诊就绪状态、合入 `main` 提交范围、全仓本机绝对路径扫描及公开文档私人邮箱/具体数字 noreply ID 隐私扫描）、前端构建/覆盖率/E2E、`ubuntu-latest` + `windows-latest` Python 插件测试及 `windows-latest`（全 workspace）+ `ubuntu-latest`（平台无关 crate `skyduet-core` / `skyduet-platform`）Rust 检查测试。
+- **日常 CI 门禁**：`.github/workflows/ci.yml` 覆盖 `governance-check`（校验 PR 标题、本仓分支命名非阻塞提醒、PR 关联 Issue 分诊就绪状态、合入 `main` 提交范围、全仓本机绝对路径扫描及公开文档私人邮箱/具体数字 noreply ID 隐私扫描）、前端构建/覆盖率/E2E、`ubuntu-latest` + `windows-latest` Python 插件测试及 `windows-latest`（全 workspace）+ `ubuntu-latest`（平台无关 crate `skyduet-core` / `skyduet-platform`）Rust 检查测试。
 - **Windows 真机主动巡检**：改动窗口生命周期、跨窗同步、本地持久化、诊断脱敏或双语界面后，在本机执行 `pnpm test:desktop:win` 或手动触发 `.github/workflows/windows-desktop-audit.yml`；游戏内 WASAPI 回环采音与 `SendInput` 联调仍需在 Windows 本机开启《光·遇》完成实机冒烟。
 - **版本发布**：推送语义化 Tag（如 `v0.2.0-alpha.1`）或手动触发 `.github/workflows/release.yml`，自动产出 Windows NSIS 安装包（`.exe`）、便携压缩包（`.zip`）与 `SHA256SUMS.txt`，并由 `git-cliff`（[`cliff.toml`](cliff.toml)）生成更新日志。
