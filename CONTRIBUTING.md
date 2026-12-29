@@ -74,6 +74,10 @@ cd apps/desktop && pnpm test:desktop:win
 - **Hook 自动生效与分支协作**：
   - `apps/desktop/package.json` 的 `prepare` 脚本会在 `pnpm install` 时自动运行 `scripts/setup-githooks.mjs` 配置 `core.hooksPath .githooks`，通过 `.githooks/commit-msg` 调用 `node scripts/check-commit-msg.mjs --file "$1"` 进行本地提醒与拦截。
   - 日常协作优先走「**功能/修复分支 + PR Squash Merge**」：开发分支内允许 `fixup!` / `squash!` / `amend!` 等临时整理提交，云端 CI（`.github/workflows/ci.yml` 中的 `governance-check` job）在 PR 阶段校验 PR 标题（`--title`），并在合入 `main` 时校验最终提交范围（`--range`）与路径隐私。
+- **分支命名约定（推荐）**：
+  - 统一复用上述 10 个 Commit Type，推荐格式为 `<type>/<slug>` 或 `<type>/issue-<N>-<slug>`（`<slug>` 使用小写字母、数字与短横线，正则 `^(feat|fix|perf|refactor|docs|test|ci|chore|build|style)/[a-z0-9]+(?:-[a-z0-9]+)*$`），例如 `docs/issue-68-branch-convention`、`fix/overlay-drag-sync`；无需额外使用 `feature/`、`bugfix/` 或 AI 工具前缀。
+  - 明确豁免 `main`、自动化 Bot 分支（`dependabot/*`、`renovate/*`、`pre-commit-ci-*`、`copilot/*`、`revert-*`）以及外部 Fork PR（包括 GitHub 网页端自动生成的 `patch-*` 分支）。
+  - 云端 CI（`governance-check`）仅对本仓内部分支输出非阻塞提醒（`::warning::`），绝不阻断外部贡献者的 Fork PR。
 
 ## 四、Issue 分级流程与 PR 规范
 

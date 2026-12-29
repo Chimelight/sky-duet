@@ -72,6 +72,27 @@ jobs:
             node scripts/check-commit-msg.mjs --range "$RANGE"
           fi
 
+      - name: Remind branch naming convention (same-repo PRs only, non-blocking)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        shell: bash
+        env:
+          BRANCH_NAME: ${{ github.head_ref }}
+          LC_ALL: C
+        run: |
+          set -euo pipefail
+          case "$BRANCH_NAME" in
+            main|dependabot/*|renovate/*|pre-commit-ci-*|copilot/*|revert-*)
+              echo "Branch '$BRANCH_NAME' is exempt from branch naming convention."
+              exit 0
+              ;;
+          esac
+          BRANCH_RE='^(feat|fix|perf|refactor|docs|test|ci|chore|build|style)/[a-z0-9]+(-[a-z0-9]+)*$'
+          if [[ "$BRANCH_NAME" =~ $BRANCH_RE ]]; then
+            echo "Branch name matches convention: $BRANCH_NAME"
+          else
+            echo "::warning title=Branch naming convention::Branch '$BRANCH_NAME' does not match recommended '<type>/<slug>' or '<type>/issue-<N>-<slug>' format (allowed types: feat|fix|perf|refactor|docs|test|ci|chore|build|style; lowercase kebab-case slug). This reminder is non-blocking."
+          fi
+
       - name: Scan repository for leaked local absolute user paths
         shell: bash
         run: |

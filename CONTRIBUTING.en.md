@@ -77,6 +77,10 @@ cd apps/desktop && pnpm test:desktop:win
 - **Automatic Git hooks & branch workflow**:
   - Running `pnpm install` in `apps/desktop` triggers `prepare` (`scripts/setup-githooks.mjs`) to configure `core.hooksPath .githooks`, enabling `.githooks/commit-msg` (`node scripts/check-commit-msg.mjs --file "$1"`).
   - Prefer **feature/fix branches + PR Squash Merge**: intermediate `fixup!` / `squash!` / `amend!` commits are allowed on working branches, while cloud CI (`governance-check` in `.github/workflows/ci.yml`) validates PR titles (`--title`) on pull requests and final commit ranges (`--range`) plus local path leak checks when merged into `main`.
+- **Branch naming convention (recommended)**:
+  - Reuse the 10 Commit Types above with `<type>/<slug>` or `<type>/issue-<N>-<slug>` (lowercase alphanumeric kebab-case `<slug>`, matching `^(feat|fix|perf|refactor|docs|test|ci|chore|build|style)/[a-z0-9]+(?:-[a-z0-9]+)*$`), e.g., `docs/issue-68-branch-convention` or `fix/overlay-drag-sync`. Avoid redundant prefixes such as `feature/`, `bugfix/`, or AI tool names.
+  - Exempted branches: `main`, automated bot branches (`dependabot/*`, `renovate/*`, `pre-commit-ci-*`, `copilot/*`, `revert-*`), and external fork PRs (including GitHub web-edited `patch-*` branches).
+  - Cloud CI (`governance-check`) emits a non-blocking `::warning::` reminder for same-repository branches only and never blocks external fork contributions.
 
 ## 4. Issue Workflow & Pull Request Guidelines
 
