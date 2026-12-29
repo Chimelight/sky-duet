@@ -205,9 +205,11 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const [renameError, setRenameError] = useState<string | null>(null);
   const [renamingTitle, setRenamingTitle] = useState(false);
   const [trackNameDraft, setTrackNameDraft] = useState("");
+  const [trackNameSaveFailed, setTrackNameSaveFailed] = useState(false);
   const [draftClipStartMs, setDraftClipStartMs] = useState<number | null>(null);
   const activeProjectIdRef = useRef<string | null>(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
+  const activeTrackIdRef = useRef<string | null>(null);
   const lastProjectSignatureRef = useRef<string | null>(null);
   const lastCommittedTrackNameRef = useRef<{
     trackId: string;
@@ -242,7 +244,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const projectSignature = useMemo(() => {
     if (!project) return null;
     if (activeProjectId) return `id:${activeProjectId}`;
-    return `anon:${project.meta.sourceType}_${project.meta.durationMs}_${project.meta.bpm}`;
+    return `anon:${project.meta.sourceType}_${project.meta.durationMs}_${project.meta.bpm}_${project.tracks
+      .map((tr) => tr.id)
+      .join(",")}`;
   }, [activeProjectId, project]);
 
   // Reset per-project UI state cleanly on genuine project switches (preserving state across title/track edits)
@@ -325,9 +329,11 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       project.tracks.find((tr) => tr.id === selectedTrackId) ?? project.tracks[0]
     );
   }, [project, selectedTrackId]);
+  activeTrackIdRef.current = activeTrack?.id ?? null;
 
   useEffect(() => {
     setTrackNameDraft(activeTrack?.name ?? "");
+    setTrackNameSaveFailed(false);
     lastCommittedTrackNameRef.current = null;
   }, [activeTrack?.id, activeTrack?.name, projectSignature]);
 
@@ -576,12 +582,16 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       const seq = ++clipCommitSeqRef.current;
       void Promise.resolve(onUpdateProjectRef.current(draft))
         .catch(() => false)
-        .finally(() => {
+        .then((ok) => {
           if (
-            mountedRef.current &&
-            clipDebounceTimerRef.current === null &&
-            seq === clipCommitSeqRef.current
+            !mountedRef.current ||
+            clipDebounceTimerRef.current !== null ||
+            seq !== clipCommitSeqRef.current
           ) {
+            return;
+          }
+          const latestStart = latestProjectRef.current?.duetClip.startMs;
+          if (!ok || latestStart === nextStartMs) {
             setDraftClipStartMs(null);
           }
         });
@@ -593,6 +603,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     const trimmed = rawValue.trim();
     if (!trimmed) {
       setTrackNameDraft(activeTrack.name);
+      setTrackNameSaveFailed(false);
       return;
     }
     if (
@@ -603,18 +614,28 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       setTrackNameDraft(trimmed);
       return;
     }
+    const targetTrackId = activeTrack.id;
+    const targetSignature = projectSignature;
     const commitToken = {
-      trackId: activeTrack.id,
+      trackId: targetTrackId,
       name: trimmed,
     };
     lastCommittedTrackNameRef.current = commitToken;
     setTrackNameDraft(trimmed);
+    setTrackNameSaveFailed(false);
     const ok = await mutateProject((d) => {
-      const tr = d.tracks.find((x) => x.id === activeTrack.id);
+      const tr = d.tracks.find((x) => x.id === targetTrackId);
       if (tr) tr.name = trimmed;
     });
+    if (!mountedRef.current) return;
     if (!ok && lastCommittedTrackNameRef.current === commitToken) {
       lastCommittedTrackNameRef.current = null;
+      if (
+        activeTrackIdRef.current === targetTrackId &&
+        lastProjectSignatureRef.current === targetSignature
+      ) {
+        setTrackNameSaveFailed(true);
+      }
     }
   };
 
@@ -1538,8 +1559,13 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                 </div>
                 <input
                   data-testid="studio-track-name-input"
+                  aria-invalid={trackNameSaveFailed || undefined}
+                  data-save-failed={trackNameSaveFailed ? "true" : undefined}
                   value={trackNameDraft}
-                  onChange={(e) => setTrackNameDraft(e.target.value)}
+                  onChange={(e) => {
+                    setTrackNameDraft(e.target.value);
+                    if (trackNameSaveFailed) setTrackNameSaveFailed(false);
+                  }}
                   onBlur={() => void commitTrackNameDraft(trackNameDraft)}
                   onKeyDown={(e) => {
                     if (
@@ -1555,10 +1581,15 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     } else if (e.key === "Escape") {
                       e.preventDefault();
                       setTrackNameDraft(activeTrack.name);
+                      setTrackNameSaveFailed(false);
                       lastCommittedTrackNameRef.current = null;
                     }
                   }}
-                  className="mt-1 w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-sm font-medium outline-none focus:border-[var(--accent-primary)]"
+                  className={`mt-1 w-full rounded border bg-[var(--bg-surface)] px-2.5 py-1.5 text-sm font-medium outline-none ${
+                    trackNameSaveFailed
+                      ? "border-red-500/70 focus:border-red-500"
+                      : "border-[var(--border-subtle)] focus:border-[var(--accent-primary)]"
+                  }`}
                 />
               </div>
 

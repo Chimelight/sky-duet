@@ -13,7 +13,7 @@ export type TranslateFn = (
 
 const CJK_RE = /[\u4e00-\u9fff]/;
 
-function containsCjk(value: string): boolean {
+export function containsCjk(value: string): boolean {
   return CJK_RE.test(value);
 }
 
@@ -22,12 +22,15 @@ function isStringRecordEqual(
   b?: Record<string, string>
 ): boolean {
   if (a === b) return true;
-  if (!a || !b) return false;
-  const aKeys = Object.keys(a);
-  const bKeys = Object.keys(b);
+  const aKeys = a ? Object.keys(a) : [];
+  const bKeys = b ? Object.keys(b) : [];
   if (aKeys.length !== bKeys.length) return false;
+  if (aKeys.length === 0) return true;
+  if (!a || !b) return false;
   for (const key of aKeys) {
-    if (a[key] !== b[key]) return false;
+    if (!Object.prototype.hasOwnProperty.call(b, key) || a[key] !== b[key]) {
+      return false;
+    }
   }
   return true;
 }

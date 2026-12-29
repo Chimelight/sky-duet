@@ -136,6 +136,7 @@
   "toast.tracksMergeFailed": "合并轨道失败：{{error}}",
   "toast.instrumentAddFailed": "新增乐器失败：{{error}}",
   "toast.drumProfileSaveFailed": "保存鼓组档案失败：{{error}}",
+  "toast.drumProfileSavedButRefreshFailed": "鼓组档案已保存，但刷新当前工程编配失败：{{error}}",
   "toast.customSpotsSaveFailed": "保存自定义打卡点失败：{{error}}",
   "toast.autoSampleFailed": "自动采音失败：{{error}}",
 
@@ -640,5 +641,9 @@
   "overlay.miniStopTooltip": "急停 ({{hotkey}})",
   "overlay.unknownInstrument": "未知乐器",
   "overlay.notice.playbackFailed": "演奏控制失败：{{error}}",
-  "overlay.notice.emergencyStopFailed": "急停失败：{{error}}"
+  "overlay.notice.emergencyStopFailed": "急停失败：{{error}}",
+  "overlay.notice.calibrateFailedGeneric": "听音校 Key 失败，请检查音频设备与游戏窗口",
+  "overlay.notice.playbackFailedGeneric": "演奏控制失败，请检查游戏窗口与工程状态",
+  "overlay.notice.emergencyStopFailedGeneric": "急停失败，请检查客户端运行状态",
+  "overlay.notice.saveSettingsFailedGeneric": "保存设置失败，请稍后重试"
 }

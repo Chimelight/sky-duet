@@ -43,7 +43,12 @@ const bridgeMocks = vi.hoisted(() => ({
   getActiveAnalysis: vi.fn(),
   getActiveProjectPath: vi.fn(),
   listSavedProjects: vi.fn(),
+  loadSavedProject: vi.fn(),
   analyzeProject: vi.fn(),
+  splitTrack: vi.fn(),
+  duplicateTrack: vi.fn(),
+  mergeTracks: vi.fn(),
+  renameSavedProject: vi.fn(),
   saveDrumProfile: vi.fn(),
   saveCustomRealmSpots: vi.fn(),
   registerCustomInstrument: vi.fn(),
@@ -111,13 +116,15 @@ vi.mock("../../lib/bridge", () => ({
   openAiRuntimeDir: vi.fn().mockResolvedValue(undefined),
   importScoreBase64: vi.fn(),
   loadDemoProject: vi.fn(),
-  loadSavedProject: vi.fn(),
+  loadSavedProject: (...args: unknown[]) =>
+    bridgeMocks.loadSavedProject(...args),
   analyzeProject: (...args: unknown[]) => bridgeMocks.analyzeProject(...args),
-  splitTrack: vi.fn(),
-  duplicateTrack: vi.fn(),
-  mergeTracks: vi.fn(),
+  splitTrack: (...args: unknown[]) => bridgeMocks.splitTrack(...args),
+  duplicateTrack: (...args: unknown[]) => bridgeMocks.duplicateTrack(...args),
+  mergeTracks: (...args: unknown[]) => bridgeMocks.mergeTracks(...args),
   toggleProjectFavorite: vi.fn(),
-  renameSavedProject: vi.fn(),
+  renameSavedProject: (...args: unknown[]) =>
+    bridgeMocks.renameSavedProject(...args),
   deleteSavedProject: vi.fn(),
   reloadActiveProjectFromDisk: vi.fn(),
   exportActiveProjectJson: vi.fn(),
@@ -334,7 +341,12 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
     bridgeMocks.getActiveAnalysis.mockReset().mockResolvedValue(null);
     bridgeMocks.getActiveProjectPath.mockReset().mockResolvedValue(null);
     bridgeMocks.listSavedProjects.mockReset().mockResolvedValue([]);
+    bridgeMocks.loadSavedProject.mockReset();
     bridgeMocks.analyzeProject.mockReset();
+    bridgeMocks.splitTrack.mockReset();
+    bridgeMocks.duplicateTrack.mockReset();
+    bridgeMocks.mergeTracks.mockReset();
+    bridgeMocks.renameSavedProject.mockReset();
     bridgeMocks.saveDrumProfile.mockReset();
     bridgeMocks.saveCustomRealmSpots.mockReset();
     bridgeMocks.registerCustomInstrument.mockReset();
@@ -1384,6 +1396,589 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
         .map(([, fn]) => fn);
       expect(added.length).toBeGreaterThan(0);
       expect(removed).toEqual(added);
+    });
+  });
+
+  describe("5. Issue #66 race guards, drum profile ref freshness, deferred external resync, and UI consistency", () => {
+    it("App discards stale out-of-order handleOpenSavedProject response during rapid project switching", async () => {
+      const projA = makeProjectAnalysis({ title: "慢速工程 A", targetKey: 2 });
+      const projB = makeProjectAnalysis({ title: "快速工程 B", targetKey: 7 });
+
+      bridgeMocks.listSavedProjects.mockResolvedValue([
+        {
+          id: "proj_a",
+          title: "慢速工程 A",
+          playMode: "duet",
+          trackCount: 2,
+          durationMs: 120_000,
+          favorite: false,
+          updatedAt: 1000,
+        },
+        {
+          id: "proj_b",
+          title: "快速工程 B",
+          playMode: "duet",
+          trackCount: 2,
+          durationMs: 120_000,
+          favorite: false,
+          updatedAt: 2000,
+        },
+      ]);
+
+      const deferredA = createDeferred<ProjectAnalysisResponse>();
+      const deferredB = createDeferred<ProjectAnalysisResponse>();
+      bridgeMocks.loadSavedProject
+        .mockReturnValueOnce(deferredA.promise)
+        .mockReturnValueOnce(deferredB.promise);
+
+      render(<App />);
+
+      const openButtons = await screen.findAllByRole("button", { name: /编配/ });
+      // Library project cards have "进入编配" buttons; find by exact card title scope
+      const cardA = (await screen.findByText("慢速工程 A")).closest(
+        ".rounded-lg"
+      ) as HTMLElement;
+      const cardB = (await screen.findByText("快速工程 B")).closest(
+        ".rounded-lg"
+      ) as HTMLElement;
+      const btnA = within(cardA).getByRole("button", { name: "进入编配台" });
+      const btnB = within(cardB).getByRole("button", { name: "进入编配台" });
+      expect(openButtons.length).toBeGreaterThan(0);
+
+      // Simulate rapid consecutive clicks before disabled={loading} re-renders
+      act(() => {
+        btnA.click();
+        btnB.click();
+      });
+      expect(bridgeMocks.loadSavedProject).toHaveBeenCalledTimes(2);
+
+      // B resolves FIRST -> enters Studio with Project B
+      await act(async () => {
+        deferredB.resolve(projB);
+        await Promise.resolve();
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText("快速工程 B")).toBeInTheDocument();
+      });
+
+      // A resolves LATE -> MUST be discarded, keeping Project B active
+      await act(async () => {
+        deferredA.resolve(projA);
+        await Promise.resolve();
+      });
+
+      expect(screen.getByText("快速工程 B")).toBeInTheDocument();
+      expect(screen.queryByText("慢速工程 A")).not.toBeInTheDocument();
+    });
+
+    it("App discards stale out-of-order onSplitTrack, onDuplicateTrack, and onMergeTracks responses", async () => {
+      const baseProj = makeProjectAnalysis({
+        title: "轨操作竞态工程",
+        playMode: "duet",
+        tracks: [
+          { id: "track_1", name: "主旋律", instrumentId: "piano_standard" },
+          { id: "track_2", name: "伴奏轨", instrumentId: "harp_standard" },
+        ],
+      });
+      bridgeMocks.getActiveAnalysis.mockResolvedValue(baseProj);
+      bridgeMocks.getActiveProjectPath.mockResolvedValue(
+        "/mock/track_ops.skyduet"
+      );
+
+      const splitDeferred = createDeferred<ProjectAnalysisResponse>();
+      const dupDeferred = createDeferred<ProjectAnalysisResponse>();
+      const mergeDeferred = createDeferred<ProjectAnalysisResponse>();
+      const newerAnalyzeDeferred = createDeferred<ProjectAnalysisResponse>();
+
+      bridgeMocks.splitTrack.mockReturnValueOnce(splitDeferred.promise);
+      bridgeMocks.duplicateTrack.mockReturnValueOnce(dupDeferred.promise);
+      bridgeMocks.mergeTracks.mockReturnValueOnce(mergeDeferred.promise);
+      bridgeMocks.analyzeProject.mockReturnValueOnce(
+        newerAnalyzeDeferred.promise
+      );
+
+      render(<App />);
+      fireEvent.click(await screen.findByRole("button", { name: "编配" }));
+      await screen.findByText("轨操作竞态工程");
+
+      // Fire splitTrack, then immediately duplicateTrack -> duplicate resolves first, late split MUST be discarded
+      fireEvent.click(screen.getByRole("button", { name: "智能拆轴" }));
+      fireEvent.click(screen.getByRole("button", { name: "复制轴" }));
+      expect(bridgeMocks.splitTrack).toHaveBeenCalledTimes(1);
+      expect(bridgeMocks.duplicateTrack).toHaveBeenCalledTimes(1);
+
+      const dupResult = makeProjectAnalysis({
+        title: "轨操作竞态工程",
+        tracks: [
+          { id: "track_1", name: "主旋律", instrumentId: "piano_standard" },
+          { id: "track_2", name: "伴奏轨", instrumentId: "harp_standard" },
+          { id: "track_dup", name: "复制后的新轨", instrumentId: "piano_standard" },
+        ],
+      });
+      await act(async () => {
+        dupDeferred.resolve(dupResult);
+        await Promise.resolve();
+      });
+      await waitFor(() => {
+        expect(screen.getByText("复制后的新轨")).toBeInTheDocument();
+      });
+
+      const staleSplitResult = makeProjectAnalysis({
+        title: "轨操作竞态工程",
+        tracks: [
+          { id: "track_stale", name: "过期拆轴轨", instrumentId: "piano_standard" },
+        ],
+      });
+      await act(async () => {
+        splitDeferred.resolve(staleSplitResult);
+        await Promise.resolve();
+      });
+      expect(screen.getByText("复制后的新轨")).toBeInTheDocument();
+      expect(screen.queryByText("过期拆轴轨")).not.toBeInTheDocument();
+
+      // Now select two tracks and click Merge, then immediately change targetKey so merge becomes stale
+      const checkboxes = screen.getAllByRole("checkbox");
+      fireEvent.click(checkboxes[0]);
+      fireEvent.click(checkboxes[1]);
+      fireEvent.click(screen.getByRole("button", { name: /合并已选 \(2\)/ }));
+      expect(bridgeMocks.mergeTracks).toHaveBeenCalledTimes(1);
+
+      const keySelect = screen.getByDisplayValue(/C 大调/) as HTMLSelectElement;
+      fireEvent.change(keySelect, { target: { value: "5" } });
+      expect(bridgeMocks.analyzeProject).toHaveBeenCalledTimes(1);
+
+      const newerKeyResult = makeProjectAnalysis({
+        title: "轨操作竞态工程",
+        targetKey: 5,
+        tracks: [
+          { id: "track_1", name: "主旋律", instrumentId: "piano_standard" },
+          { id: "track_2", name: "伴奏轨", instrumentId: "harp_standard" },
+          { id: "track_dup", name: "复制后的新轨", instrumentId: "piano_standard" },
+        ],
+      });
+      await act(async () => {
+        newerAnalyzeDeferred.resolve(newerKeyResult);
+        await Promise.resolve();
+      });
+      await waitFor(() => {
+        expect(keySelect.value).toBe("5");
+      });
+
+      const staleMergeResult = makeProjectAnalysis({
+        title: "轨操作竞态工程",
+        targetKey: 0,
+        tracks: [
+          { id: "track_merged_stale", name: "过期合并轨", instrumentId: "piano_standard" },
+        ],
+      });
+      await act(async () => {
+        mergeDeferred.resolve(staleMergeResult);
+        await Promise.resolve();
+      });
+      expect(keySelect.value).toBe("5");
+      expect(screen.queryByText("过期合并轨")).not.toBeInTheDocument();
+    });
+
+    it("handleSaveDrumProfile reads latest activeAnalysisRef after await and distinguishes follow-up refresh failure", async () => {
+      const projWithDrum = makeProjectAnalysis({
+        title: "旧工程（含鼓）",
+        tracks: [
+          { id: "track_drum_old", name: "旧鼓轨", instrumentId: "drum_standard" },
+        ],
+      });
+      const projNewWithDrum = makeProjectAnalysis({
+        title: "新工程（含鼓）",
+        tracks: [
+          { id: "track_drum_new", name: "新鼓轨", instrumentId: "drum_standard" },
+        ],
+      });
+
+      bridgeMocks.getActiveAnalysis.mockResolvedValue(projWithDrum);
+      bridgeMocks.getActiveProjectPath.mockResolvedValue(
+        "/mock/proj_old.skyduet"
+      );
+
+      const saveDrumDeferred = createDeferred<
+        Record<string, DrumInstrumentProfile>
+      >();
+      bridgeMocks.saveDrumProfile.mockReturnValueOnce(saveDrumDeferred.promise);
+      bridgeMocks.analyzeProject.mockRejectedValueOnce(
+        new Error("backend busy")
+      );
+
+      render(<App />);
+      await waitFor(() => {
+        expect(bridgeMocks.projectUpdatedListeners.size).toBeGreaterThan(0);
+      });
+
+      // Open Atlas drum wizard and click Save (in flight while projWithDrum was active)
+      fireEvent.click(await screen.findByRole("button", { name: "导航" }));
+      fireEvent.click(await screen.findByRole("button", { name: "标定 8 键" }));
+      const wizardModal = screen
+        .getByText("8 键鼓听感标定向导 · 常规手鼓")
+        .closest(".fixed") as HTMLElement;
+      const saveBtn = within(wizardModal).getByRole("button", {
+        name: "保存并生成 GM 鼓件映射",
+      });
+
+      // Double-clicking Save in wizard MUST only invoke saveDrumProfile once
+      fireEvent.click(saveBtn);
+      fireEvent.click(saveBtn);
+      expect(bridgeMocks.saveDrumProfile).toHaveBeenCalledTimes(1);
+
+      // While saveDrumProfile is in flight, project switches to projNewWithDrum via broadcast
+      act(() => {
+        for (const cb of bridgeMocks.projectUpdatedListeners) {
+          cb(projNewWithDrum);
+        }
+      });
+
+      // Now saveDrumProfile resolves -> follow-up analyzeProject MUST use projNewWithDrum (NOT stale projWithDrum!)
+      await act(async () => {
+        const savedProfile = bridgeMocks.saveDrumProfile.mock
+          .calls[0][0] as DrumInstrumentProfile;
+        saveDrumDeferred.resolve({
+          [savedProfile.instrumentId]: savedProfile,
+        });
+        await Promise.resolve();
+      });
+
+      await waitFor(() => {
+        expect(bridgeMocks.analyzeProject).toHaveBeenCalledTimes(1);
+      });
+      const analyzedProject = bridgeMocks.analyzeProject.mock
+        .calls[0][0] as SkyDuetProject;
+      expect(analyzedProject.meta.title).toBe("新工程（含鼓）");
+      expect(analyzedProject.tracks[0].id).toBe("track_drum_new");
+
+      // Follow-up analyzeProject failed -> wizard still closes (profile saved!) AND toast clearly notes profile saved + refresh failed
+      await waitFor(() => {
+        expect(
+          screen.queryByText("8 键鼓听感标定向导 · 常规手鼓")
+        ).not.toBeInTheDocument();
+        expect(screen.getByTestId("app-toast")).toHaveTextContent(
+          "鼓组档案已保存，但刷新当前工程编配失败：backend busy"
+        );
+      });
+    });
+
+    it("re-fetches latest backend analysis when an external project-updated broadcast arrived during a failed local update", async () => {
+      const initialAnalysis = makeProjectAnalysis({
+        title: "初始工程",
+        targetKey: 0,
+      });
+      const externalAnalysis = makeProjectAnalysis({
+        title: "外部已更新工程",
+        targetKey: 9,
+      });
+
+      bridgeMocks.getActiveAnalysis
+        .mockResolvedValueOnce(initialAnalysis)
+        .mockResolvedValueOnce(externalAnalysis);
+      bridgeMocks.getActiveProjectPath
+        .mockResolvedValueOnce("/mock/init.skyduet")
+        .mockResolvedValueOnce("/mock/external.skyduet");
+
+      const failingUpdate = createDeferred<ProjectAnalysisResponse>();
+      bridgeMocks.analyzeProject.mockReturnValueOnce(failingUpdate.promise);
+
+      render(<App />);
+      fireEvent.click(await screen.findByRole("button", { name: "编配" }));
+      const keySelect = (await screen.findByDisplayValue(
+        /C 大调/
+      )) as HTMLSelectElement;
+      await waitFor(() => {
+        expect(bridgeMocks.projectUpdatedListeners.size).toBeGreaterThan(0);
+      });
+
+      // Start local update (in flight)
+      fireEvent.change(keySelect, { target: { value: "2" } });
+      expect(bridgeMocks.analyzeProject).toHaveBeenCalledTimes(1);
+
+      // External project-updated broadcast arrives while local update is in flight -> deferred
+      act(() => {
+        for (const cb of bridgeMocks.projectUpdatedListeners) {
+          cb(externalAnalysis);
+        }
+      });
+      expect(keySelect.value).toBe("0");
+
+      // Local update FAILS -> triggers deferred resync via getActiveAnalysis() + syncActiveProjectId()
+      await act(async () => {
+        failingUpdate.reject(new Error("validation failed"));
+        await Promise.resolve();
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText("外部已更新工程")).toBeInTheDocument();
+        expect(keySelect.value).toBe("9");
+      });
+    });
+
+    it("clears active project when deferred external sync returns null (active project deleted externally during failed local update)", async () => {
+      const initialAnalysis = makeProjectAnalysis({
+        title: "即将被外部删除的工程",
+        targetKey: 0,
+      });
+      const externalBroadcast = makeProjectAnalysis({
+        title: "过渡广播",
+        targetKey: 0,
+      });
+
+      bridgeMocks.getActiveAnalysis
+        .mockResolvedValueOnce(initialAnalysis)
+        .mockResolvedValueOnce(null);
+      bridgeMocks.getActiveProjectPath.mockResolvedValueOnce(
+        "/mock/proj_deleted.skyduet"
+      );
+
+      const failingUpdate = createDeferred<ProjectAnalysisResponse>();
+      bridgeMocks.analyzeProject.mockReturnValueOnce(failingUpdate.promise);
+
+      render(<App />);
+      fireEvent.click(await screen.findByRole("button", { name: "编配" }));
+      const keySelect = (await screen.findByDisplayValue(
+        /C 大调/
+      )) as HTMLSelectElement;
+      await waitFor(() => {
+        expect(bridgeMocks.projectUpdatedListeners.size).toBeGreaterThan(0);
+      });
+
+      fireEvent.change(keySelect, { target: { value: "2" } });
+      act(() => {
+        for (const cb of bridgeMocks.projectUpdatedListeners) {
+          cb(externalBroadcast);
+        }
+      });
+
+      await act(async () => {
+        failingUpdate.reject(new Error("project not found"));
+        await Promise.resolve();
+      });
+
+      await waitFor(() => {
+        expect(
+          screen.queryByText("即将被外部删除的工程")
+        ).not.toBeInTheDocument();
+      });
+    });
+
+    it("re-fetches latest backend analysis when renaming an inactive project (activeAnalysis: null) overlaps with an external project-updated broadcast", async () => {
+      const activeBefore = makeProjectAnalysis({
+        title: "当前活跃工程",
+        targetKey: 0,
+      });
+      const externalUpdate = makeProjectAnalysis({
+        title: "后台同步的新活跃工程",
+        targetKey: 5,
+      });
+
+      bridgeMocks.listSavedProjects.mockResolvedValue([
+        {
+          id: "proj_active",
+          title: "当前活跃工程",
+          playMode: "duet",
+          trackCount: 2,
+          durationMs: 120_000,
+          favorite: false,
+          updatedAt: 2000,
+        },
+        {
+          id: "proj_inactive",
+          title: "非活跃工程",
+          playMode: "duet",
+          trackCount: 2,
+          durationMs: 120_000,
+          favorite: false,
+          updatedAt: 1000,
+        },
+      ]);
+      bridgeMocks.getActiveAnalysis
+        .mockResolvedValueOnce(activeBefore)
+        .mockResolvedValueOnce(externalUpdate);
+      bridgeMocks.getActiveProjectPath
+        .mockResolvedValueOnce("/mock/proj_active.skyduet")
+        .mockResolvedValueOnce("/mock/proj_external.skyduet");
+
+      const renameDeferred = createDeferred<{
+        projects: Array<{
+          id: string;
+          title: string;
+          playMode: PlayMode;
+          trackCount: number;
+          durationMs: number;
+          favorite: boolean;
+          updatedAt: number;
+        }>;
+        activeAnalysis: ProjectAnalysisResponse | null;
+      }>();
+      bridgeMocks.renameSavedProject.mockReturnValueOnce(
+        renameDeferred.promise
+      );
+
+      render(<App />);
+      await waitFor(() => {
+        expect(bridgeMocks.projectUpdatedListeners.size).toBeGreaterThan(0);
+      });
+
+      const inactiveCard = (await screen.findByText("非活跃工程")).closest(
+        ".rounded-lg"
+      ) as HTMLElement;
+      fireEvent.click(within(inactiveCard).getByTitle("重命名曲目"));
+      const renameInput = within(inactiveCard).getByPlaceholderText(
+        "输入曲目名称..."
+      );
+      fireEvent.change(renameInput, { target: { value: "非活跃工程（已改名）" } });
+      fireEvent.keyDown(renameInput, { key: "Enter" });
+      expect(bridgeMocks.renameSavedProject).toHaveBeenCalledWith(
+        "proj_inactive",
+        "非活跃工程（已改名）"
+      );
+
+      // External project-updated broadcast arrives while inactive rename is in flight
+      act(() => {
+        for (const cb of bridgeMocks.projectUpdatedListeners) {
+          cb(externalUpdate);
+        }
+      });
+
+      // Inactive rename succeeds with activeAnalysis: null -> MUST trigger deferred resync!
+      await act(async () => {
+        renameDeferred.resolve({
+          projects: [
+            {
+              id: "proj_active",
+              title: "当前活跃工程",
+              playMode: "duet",
+              trackCount: 2,
+              durationMs: 120_000,
+              favorite: false,
+              updatedAt: 2000,
+            },
+            {
+              id: "proj_inactive",
+              title: "非活跃工程（已改名）",
+              playMode: "duet",
+              trackCount: 2,
+              durationMs: 120_000,
+              favorite: false,
+              updatedAt: 3000,
+            },
+          ],
+          activeAnalysis: null,
+        });
+        await Promise.resolve();
+      });
+
+      await waitFor(() => {
+        expect(bridgeMocks.getActiveAnalysis).toHaveBeenCalledTimes(2);
+      });
+
+      // Navigating to Studio shows the externally synced active project (not stale activeBefore)
+      fireEvent.click(screen.getByRole("button", { name: "编配" }));
+      expect(
+        await screen.findByText("后台同步的新活跃工程")
+      ).toBeInTheDocument();
+    });
+
+    it("StudioPage anonymous projectSignature includes track IDs, slider avoids snap-back flicker on success, and track name marks save failure visually", async () => {
+      vi.useFakeTimers();
+      const onUpdateProject = vi
+        .fn<(project: SkyDuetProject) => Promise<boolean>>()
+        .mockResolvedValueOnce(true) // clip slider success
+        .mockResolvedValueOnce(false); // track name failure
+
+      const anonProjA = makeProjectAnalysis({
+        title: "匿名工程 A",
+        playMode: "duet",
+        durationMs: 120_000,
+        clipStartMs: 0,
+        clipEndMs: 56_000,
+        tracks: [
+          { id: "anon_a_1", name: "A轨1", instrumentId: "piano_standard" },
+          { id: "anon_a_2", name: "A轨2", instrumentId: "harp_standard" },
+        ],
+      });
+      // Identical sourceType, durationMs, bpm — ONLY track IDs differ!
+      const anonProjB = makeProjectAnalysis({
+        title: "匿名工程 B",
+        playMode: "duet",
+        durationMs: 120_000,
+        clipStartMs: 0,
+        clipEndMs: 56_000,
+        tracks: [
+          { id: "anon_b_1", name: "B轨1", instrumentId: "piano_standard" },
+          { id: "anon_b_2", name: "B轨2", instrumentId: "harp_standard" },
+        ],
+      });
+
+      const studioBaseProps = {
+        instruments: SAMPLE_INSTRUMENTS,
+        customInstrumentIcons: {},
+        sampledIds: new Set<string>(),
+        drumProfiles: {},
+        onUpdateProject,
+        onSplitTrack: vi.fn().mockResolvedValue(undefined),
+        onDuplicateTrack: vi.fn().mockResolvedValue(undefined),
+        onMergeTracks: vi.fn().mockResolvedValue(undefined),
+        onExportProject: vi.fn().mockResolvedValue(undefined),
+        onCopyProjectPath: vi.fn().mockResolvedValue(undefined),
+        onReloadFromDisk: vi.fn().mockResolvedValue(undefined),
+        onSaveDrumProfile: vi.fn().mockResolvedValue(true),
+        onOpenOverlay: vi.fn(),
+      };
+
+      const { rerender } = render(
+        <I18nProvider localeMode="zh-CN">
+          <StudioPage
+            {...studioBaseProps}
+            analysis={anonProjA}
+            activeProjectId={null}
+          />
+        </I18nProvider>
+      );
+
+      // 1. Highlight slider keeps 15000 after successful save (no snap-back flicker before parent updates props)
+      const slider = screen.getByTestId(
+        "studio-clip-start-slider"
+      ) as HTMLInputElement;
+      fireEvent.change(slider, { target: { value: "15000" } });
+      await act(async () => {
+        vi.advanceTimersByTime(220);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(onUpdateProject).toHaveBeenCalledTimes(1);
+      expect(slider.value).toBe("15000");
+
+      // 2. Track name save failure marks input aria-invalid & data-save-failed="true" while keeping draft editable
+      const nameInput = screen.getByTestId("studio-track-name-input");
+      fireEvent.change(nameInput, { target: { value: "失败的轨名" } });
+      fireEvent.keyDown(nameInput, { key: "Enter" });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(onUpdateProject).toHaveBeenCalledTimes(2);
+      expect(nameInput).toHaveValue("失败的轨名");
+      expect(nameInput).toHaveAttribute("aria-invalid", "true");
+      expect(nameInput).toHaveAttribute("data-save-failed", "true");
+
+      // 3. Switch to anonymous project B (same duration/bpm/sourceType, different track IDs) -> resets solo/slider/trackName cleanly
+      rerender(
+        <I18nProvider localeMode="zh-CN">
+          <StudioPage
+            {...studioBaseProps}
+            analysis={anonProjB}
+            activeProjectId={null}
+          />
+        </I18nProvider>
+      );
+      expect(slider.value).toBe("0");
+      expect(nameInput).toHaveValue("B轨1");
+      expect(nameInput).not.toHaveAttribute("aria-invalid");
+      expect(nameInput).not.toHaveAttribute("data-save-failed");
     });
   });
 });

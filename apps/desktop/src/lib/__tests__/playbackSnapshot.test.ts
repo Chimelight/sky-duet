@@ -66,6 +66,41 @@ describe("isPlaybackSnapshotEqual", () => {
         makeSnapshot({ activeKeys: [] })
       )
     ).toBe(true);
+    expect(
+      isPlaybackSnapshotEqual(
+        makeSnapshot({ statusParams: {} }),
+        makeSnapshot({ statusParams: undefined })
+      )
+    ).toBe(true);
+    expect(
+      isPlaybackSnapshotEqual(
+        makeSnapshot({ statusParams: undefined }),
+        makeSnapshot({ statusParams: {} })
+      )
+    ).toBe(true);
+  });
+
+  it("checks own properties safely in statusParams against prototype keys", () => {
+    const protoToString = Object.prototype.toString as unknown as string;
+    const protoConstructor = Object.prototype.constructor as unknown as string;
+    expect(
+      isPlaybackSnapshotEqual(
+        makeSnapshot({ statusParams: { toString: protoToString } }),
+        makeSnapshot({ statusParams: { other: "value" } })
+      )
+    ).toBe(false);
+    expect(
+      isPlaybackSnapshotEqual(
+        makeSnapshot({ statusParams: { constructor: protoConstructor } }),
+        makeSnapshot({ statusParams: { key: "Y" } })
+      )
+    ).toBe(false);
+    expect(
+      isPlaybackSnapshotEqual(
+        makeSnapshot({ statusParams: { toString: "custom" } }),
+        makeSnapshot({ statusParams: { toString: "custom" } })
+      )
+    ).toBe(true);
   });
 
   it("detects differences in every scalar field including statusCode and statusParams", () => {

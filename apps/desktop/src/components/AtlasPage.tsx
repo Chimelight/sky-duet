@@ -191,6 +191,7 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
     null
   );
   const [savingWizard, setSavingWizard] = useState(false);
+  const savingWizardRef = useRef(false);
 
   // Full-Key Audition Panel state (Issue #31: 15-key 3x5 / 8-key 2x4)
   const [auditioningInst, setAuditioningInst] =
@@ -397,7 +398,8 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
   );
 
   const handleSaveWizard = async () => {
-    if (!calibratingDrum) return;
+    if (!calibratingDrum || savingWizard || savingWizardRef.current) return;
+    savingWizardRef.current = true;
     setSavingWizard(true);
     try {
       const normalized = wizardPadLabels.map(
@@ -415,6 +417,7 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
     } catch {
       // Parent callback reports the error; keep wizard open for retry or cancel
     } finally {
+      savingWizardRef.current = false;
       setSavingWizard(false);
     }
   };
@@ -484,6 +487,8 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
     setUploadingIconId(target.id);
     try {
       await onUploadInstrumentIcon(target.id, file, target.name);
+    } catch {
+      // Parent callback reports the error
     } finally {
       setUploadingIconId(null);
     }

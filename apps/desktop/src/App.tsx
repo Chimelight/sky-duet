@@ -261,8 +261,16 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   const [settings, setSettings] = useState<AppSettings>(FALLBACK_SETTINGS);
   const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
   const [savedProjects, setSavedProjects] = useState<SavedProjectMeta[]>([]);
-  const [activeAnalysis, setActiveAnalysis] =
+  const [activeAnalysis, setActiveAnalysisState] =
     useState<ProjectAnalysisResponse | null>(null);
+  const activeAnalysisRef = useRef<ProjectAnalysisResponse | null>(null);
+  const setActiveAnalysis = useCallback(
+    (next: ProjectAnalysisResponse | null) => {
+      activeAnalysisRef.current = next;
+      setActiveAnalysisState(next);
+    },
+    []
+  );
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<PlaybackSnapshot>(INITIAL_SNAPSHOT);
   const [overlayVisible, setOverlayVisible] = useState<boolean>(isOverlayWindow);
@@ -311,8 +319,23 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   const aiStatusReqSeqRef = useRef(0);
   const projectUpdateReqSeqRef = useRef(0);
   const projectUpdateInFlightRef = useRef(0);
+  const deferredExternalSyncRef = useRef(false);
+  const needsDeferredResyncRef = useRef(false);
+  const loadingCountRef = useRef(0);
   const settingsRef = useRef<AppSettings>(settings);
   settingsRef.current = settings;
+
+  const beginLoading = useCallback(() => {
+    loadingCountRef.current += 1;
+    setLoading(true);
+  }, []);
+
+  const endLoading = useCallback(() => {
+    loadingCountRef.current = Math.max(0, loadingCountRef.current - 1);
+    if (loadingCountRef.current === 0) {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     onLocaleChange(settings.locale ?? "system");
@@ -365,10 +388,16 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     }
   }, []);
 
-  const syncActiveProjectId = useCallback(async () => {
+  const syncActiveProjectId = useCallback(async (expectedReqSeq?: number) => {
     if (!isTauriRuntime()) return null;
     try {
       const path = await getActiveProjectPath();
+      if (
+        expectedReqSeq !== undefined &&
+        expectedReqSeq !== projectUpdateReqSeqRef.current
+      ) {
+        return null;
+      }
       const id = extractProjectIdFromPath(path);
       setActiveProjectId(id);
       return id;
@@ -376,6 +405,77 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       return null;
     }
   }, []);
+
+  const syncDeferredExternalUpdate = useCallback(() => {
+    if (
+      !isTauriRuntime() ||
+      projectUpdateInFlightRef.current > 0 ||
+      !deferredExternalSyncRef.current
+    ) {
+      return;
+    }
+    deferredExternalSyncRef.current = false;
+    const syncSeq = ++projectUpdateReqSeqRef.current;
+    void (async () => {
+      let latest: ProjectAnalysisResponse | null = null;
+      let fetched = false;
+      try {
+        latest = await getActiveAnalysis();
+        fetched = true;
+        if (syncSeq === projectUpdateReqSeqRef.current) {
+          setActiveAnalysis(latest);
+          if (!latest) {
+            setActiveProjectId(null);
+          }
+        }
+      } catch {
+        // ignore transient resync failure
+      }
+      if (syncSeq !== projectUpdateReqSeqRef.current) return;
+      if (!fetched || latest) {
+        await syncActiveProjectId(syncSeq);
+      }
+      if (!isOverlayWindow) {
+        await refreshSavedProjects();
+      }
+    })();
+  }, [
+    isOverlayWindow,
+    refreshSavedProjects,
+    setActiveAnalysis,
+    syncActiveProjectId,
+  ]);
+
+  const beginProjectUpdate = useCallback(() => {
+    needsDeferredResyncRef.current = false;
+    projectUpdateInFlightRef.current += 1;
+    return ++projectUpdateReqSeqRef.current;
+  }, []);
+
+  const finishProjectUpdate = useCallback(
+    (reqSeq: number, appliedActiveAnalysis: boolean) => {
+      if (!appliedActiveAnalysis && reqSeq === projectUpdateReqSeqRef.current) {
+        needsDeferredResyncRef.current = true;
+      }
+      projectUpdateInFlightRef.current = Math.max(
+        0,
+        projectUpdateInFlightRef.current - 1
+      );
+      if (projectUpdateInFlightRef.current === 0) {
+        if (
+          needsDeferredResyncRef.current &&
+          deferredExternalSyncRef.current
+        ) {
+          needsDeferredResyncRef.current = false;
+          syncDeferredExternalUpdate();
+        } else {
+          needsDeferredResyncRef.current = false;
+          deferredExternalSyncRef.current = false;
+        }
+      }
+    },
+    [syncDeferredExternalUpdate]
+  );
 
   const refreshSnapshot = useCallback(async () => {
     if (!isTauriRuntime() || snapshotInFlightRef.current) return;
@@ -585,18 +685,20 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     const register = async () => {
       const uProj = await onProjectUpdated((analysis) => {
         if (projectUpdateInFlightRef.current > 0) {
+          deferredExternalSyncRef.current = true;
           return;
         }
-        projectUpdateReqSeqRef.current += 1;
+        deferredExternalSyncRef.current = false;
+        const broadcastSeq = ++projectUpdateReqSeqRef.current;
         setActiveAnalysis(analysis);
         if (isOverlayWindow) {
           void listInstruments()
             .then(setInstruments)
             .catch(() => {});
-          void syncActiveProjectId();
+          void syncActiveProjectId(broadcastSeq);
         } else {
           void refreshSavedProjects();
-          void syncActiveProjectId();
+          void syncActiveProjectId(broadcastSeq);
         }
       });
       if (cancelled) {
@@ -732,7 +834,9 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
                 } catch {
                   // skyduet://project-updated also keeps activeAnalysis synced
                 }
-                await syncActiveProjectId();
+                if (reqSeq !== projectUpdateReqSeqRef.current) return;
+                await syncActiveProjectId(reqSeq);
+                if (reqSeq !== projectUpdateReqSeqRef.current) return;
                 setTab("studio");
               })();
               showToast(ev.message || tRef.current("toast.aiTranscribeDone"));
@@ -865,22 +969,38 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       showToast(t("toast.tauriRequiredCore"));
       return;
     }
-    setLoading(true);
+    const reqSeq = beginProjectUpdate();
+    let appliedActiveAnalysis = false;
+    beginLoading();
     try {
-      projectUpdateReqSeqRef.current += 1;
-      const res = await loadDemoProject();
-      setActiveAnalysis(res);
+      let res: ProjectAnalysisResponse;
+      try {
+        res = await loadDemoProject();
+        if (reqSeq === projectUpdateReqSeqRef.current) {
+          setActiveAnalysis(res);
+          appliedActiveAnalysis = true;
+        }
+        finishProjectUpdate(reqSeq, appliedActiveAnalysis);
+      } catch (e) {
+        const isLatest = reqSeq === projectUpdateReqSeqRef.current;
+        finishProjectUpdate(reqSeq, false);
+        if (isLatest) {
+          showToast(t("toast.demoLoadFailed", { error: formatError(e) }));
+        }
+        return;
+      }
+      if (!appliedActiveAnalysis) return;
       await refreshSavedProjects();
-      const syncedId = await syncActiveProjectId();
+      if (reqSeq !== projectUpdateReqSeqRef.current) return;
+      const syncedId = await syncActiveProjectId(reqSeq);
+      if (reqSeq !== projectUpdateReqSeqRef.current) return;
       if (!syncedId) {
         setActiveProjectId("demo_f_major");
       }
       setTab("studio");
       showToast(t("toast.demoLoaded", { key: res.bestKeyName }));
-    } catch (e) {
-      showToast(t("toast.demoLoadFailed", { error: formatError(e) }));
     } finally {
-      setLoading(false);
+      endLoading();
     }
   };
 
@@ -982,7 +1102,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
 
       setAiInstallPrompt(null);
       setAiLastError(null);
-      setLoading(true);
+      beginLoading();
       try {
         const b64 = await fileToBase64(file);
         setAiProgress({
@@ -1006,19 +1126,48 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         setAiLastError(errText);
         showToast(t("toast.aiTranscribeStartFailed", { error: errText }));
       } finally {
-        setLoading(false);
+        endLoading();
       }
       return;
     }
 
-    setLoading(true);
+    const startSeq = ++projectUpdateReqSeqRef.current;
+    beginLoading();
     try {
-      const b64 = await fileToBase64(file);
-      projectUpdateReqSeqRef.current += 1;
-      const res = await importScoreBase64(file.name, b64);
-      setActiveAnalysis(res);
+      let b64: string;
+      try {
+        b64 = await fileToBase64(file);
+      } catch (e) {
+        if (startSeq === projectUpdateReqSeqRef.current) {
+          showToast(t("toast.importFailed", { error: formatError(e) }));
+        }
+        return;
+      }
+      if (startSeq !== projectUpdateReqSeqRef.current) return;
+
+      const reqSeq = beginProjectUpdate();
+      let appliedActiveAnalysis = false;
+      let res: ProjectAnalysisResponse;
+      try {
+        res = await importScoreBase64(file.name, b64);
+        if (reqSeq === projectUpdateReqSeqRef.current) {
+          setActiveAnalysis(res);
+          appliedActiveAnalysis = true;
+        }
+        finishProjectUpdate(reqSeq, appliedActiveAnalysis);
+      } catch (e) {
+        const isLatest = reqSeq === projectUpdateReqSeqRef.current;
+        finishProjectUpdate(reqSeq, false);
+        if (isLatest) {
+          showToast(t("toast.importFailed", { error: formatError(e) }));
+        }
+        return;
+      }
+      if (!appliedActiveAnalysis) return;
       await refreshSavedProjects();
-      await syncActiveProjectId();
+      if (reqSeq !== projectUpdateReqSeqRef.current) return;
+      await syncActiveProjectId(reqSeq);
+      if (reqSeq !== projectUpdateReqSeqRef.current) return;
       setTab("studio");
       showToast(
         t("toast.scoreImported", {
@@ -1026,42 +1175,68 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           count: res.project.tracks.length,
         })
       );
-    } catch (e) {
-      showToast(t("toast.importFailed", { error: formatError(e) }));
     } finally {
-      setLoading(false);
+      endLoading();
     }
   };
 
   const handleOpenSavedProject = async (projectId: string) => {
-    setLoading(true);
+    const reqSeq = beginProjectUpdate();
+    let appliedActiveAnalysis = false;
+    beginLoading();
     try {
-      projectUpdateReqSeqRef.current += 1;
-      const res = await loadSavedProject(projectId);
-      setActiveAnalysis(res);
-      setActiveProjectId(projectId);
+      try {
+        const res = await loadSavedProject(projectId);
+        if (reqSeq === projectUpdateReqSeqRef.current) {
+          setActiveAnalysis(res);
+          setActiveProjectId(projectId);
+          appliedActiveAnalysis = true;
+        }
+        finishProjectUpdate(reqSeq, appliedActiveAnalysis);
+      } catch (e) {
+        const isLatest = reqSeq === projectUpdateReqSeqRef.current;
+        finishProjectUpdate(reqSeq, false);
+        if (isLatest) {
+          showToast(t("toast.openProjectFailed", { error: formatError(e) }));
+        }
+        return;
+      }
+      if (!appliedActiveAnalysis) return;
       await refreshSavedProjects();
+      if (reqSeq !== projectUpdateReqSeqRef.current) return;
       setTab("studio");
-    } catch (e) {
-      showToast(t("toast.openProjectFailed", { error: formatError(e) }));
     } finally {
-      setLoading(false);
+      endLoading();
     }
   };
 
   const handleLaunchSavedProjectOverlay = async (projectId: string) => {
-    setLoading(true);
+    const reqSeq = beginProjectUpdate();
+    let appliedActiveAnalysis = false;
+    beginLoading();
     try {
-      projectUpdateReqSeqRef.current += 1;
-      const res = await loadSavedProject(projectId);
-      setActiveAnalysis(res);
-      setActiveProjectId(projectId);
+      try {
+        const res = await loadSavedProject(projectId);
+        if (reqSeq === projectUpdateReqSeqRef.current) {
+          setActiveAnalysis(res);
+          setActiveProjectId(projectId);
+          appliedActiveAnalysis = true;
+        }
+        finishProjectUpdate(reqSeq, appliedActiveAnalysis);
+      } catch (e) {
+        const isLatest = reqSeq === projectUpdateReqSeqRef.current;
+        finishProjectUpdate(reqSeq, false);
+        if (isLatest) {
+          showToast(t("toast.loadProjectFailed", { error: formatError(e) }));
+        }
+        return;
+      }
+      if (!appliedActiveAnalysis) return;
       await refreshSavedProjects();
+      if (reqSeq !== projectUpdateReqSeqRef.current) return;
       handleOpenOverlay();
-    } catch (e) {
-      showToast(t("toast.loadProjectFailed", { error: formatError(e) }));
     } finally {
-      setLoading(false);
+      endLoading();
     }
   };
 
@@ -1097,46 +1272,52 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     if (!trimmed) {
       return false;
     }
+    const reqSeq = beginProjectUpdate();
+    let appliedActiveAnalysis = false;
     try {
       const resp = await renameSavedProject(projectId, trimmed);
-      setSavedProjects(resp.projects);
-      if (resp.activeAnalysis) {
-        projectUpdateReqSeqRef.current += 1;
-        setActiveAnalysis(resp.activeAnalysis);
+      if (reqSeq === projectUpdateReqSeqRef.current) {
+        setSavedProjects(resp.projects);
+        if (resp.activeAnalysis) {
+          setActiveAnalysis(resp.activeAnalysis);
+          appliedActiveAnalysis = true;
+        }
       }
+      finishProjectUpdate(reqSeq, appliedActiveAnalysis);
       const savedTitle =
         resp.projects.find((p) => p.id === projectId)?.title ?? trimmed;
       showToast(t("toast.projectRenamed", { title: savedTitle }));
       return true;
     } catch (e) {
+      finishProjectUpdate(reqSeq, false);
       showToast(t("toast.renameProjectFailed", { error: formatError(e) }));
       return false;
     }
   };
 
   const handleUpdateProject = async (next: SkyDuetProject): Promise<boolean> => {
-    const reqSeq = ++projectUpdateReqSeqRef.current;
-    projectUpdateInFlightRef.current += 1;
+    const reqSeq = beginProjectUpdate();
+    let appliedActiveAnalysis = false;
     try {
       const res = await analyzeProject(next);
-      if (reqSeq !== projectUpdateReqSeqRef.current) {
-        return false;
+      if (reqSeq === projectUpdateReqSeqRef.current) {
+        setActiveAnalysis(res);
+        appliedActiveAnalysis = true;
       }
-      setActiveAnalysis(res);
-      await refreshSavedProjects();
-      return true;
+      finishProjectUpdate(reqSeq, appliedActiveAnalysis);
     } catch (e) {
-      if (reqSeq !== projectUpdateReqSeqRef.current) {
-        return false;
+      const isLatest = reqSeq === projectUpdateReqSeqRef.current;
+      finishProjectUpdate(reqSeq, false);
+      if (isLatest) {
+        showToast(t("toast.updateProjectFailed", { error: formatError(e) }));
       }
-      showToast(t("toast.updateProjectFailed", { error: formatError(e) }));
       return false;
-    } finally {
-      projectUpdateInFlightRef.current = Math.max(
-        0,
-        projectUpdateInFlightRef.current - 1
-      );
     }
+    if (!appliedActiveAnalysis) {
+      return false;
+    }
+    await refreshSavedProjects();
+    return true;
   };
 
   const handleExportProject = async () => {
@@ -1187,21 +1368,35 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       showToast(t("toast.tauriRequiredReload"));
       return;
     }
+    const reqSeq = beginProjectUpdate();
+    let appliedActiveAnalysis = false;
+    let reloaded: ProjectAnalysisResponse;
     try {
-      projectUpdateReqSeqRef.current += 1;
-      const reloaded = await reloadActiveProjectFromDisk();
-      setActiveAnalysis(reloaded);
-      await refreshSavedProjects();
-      await syncActiveProjectId();
-      showToast(
-        t("toast.projectReloaded", {
-          title: reloaded.project.meta.title,
-          count: reloaded.project.tracks.length,
-        })
-      );
+      reloaded = await reloadActiveProjectFromDisk();
+      if (reqSeq === projectUpdateReqSeqRef.current) {
+        setActiveAnalysis(reloaded);
+        appliedActiveAnalysis = true;
+      }
+      finishProjectUpdate(reqSeq, appliedActiveAnalysis);
     } catch (e) {
-      showToast(t("toast.projectReloadFailed", { error: formatError(e) }));
+      const isLatest = reqSeq === projectUpdateReqSeqRef.current;
+      finishProjectUpdate(reqSeq, false);
+      if (isLatest) {
+        showToast(t("toast.projectReloadFailed", { error: formatError(e) }));
+      }
+      return;
     }
+    if (!appliedActiveAnalysis) return;
+    await refreshSavedProjects();
+    if (reqSeq !== projectUpdateReqSeqRef.current) return;
+    await syncActiveProjectId(reqSeq);
+    if (reqSeq !== projectUpdateReqSeqRef.current) return;
+    showToast(
+      t("toast.projectReloaded", {
+        title: reloaded.project.meta.title,
+        count: reloaded.project.tracks.length,
+      })
+    );
   };
 
   const handleSaveGithubToken = async (token: string): Promise<boolean> => {
@@ -1421,31 +1616,35 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       return false;
     }
 
-    // Re-analyze active project if any track uses this drum so mapping stays synced;
-    // isolate follow-up refresh errors so the already-persisted profile still reports success.
+    // Re-analyze latest active project if any track uses this drum so mapping stays synced;
+    // read activeAnalysisRef.current (never stale pre-await closure) and isolate refresh errors.
+    const latestAnalysis = activeAnalysisRef.current;
     if (
       isTauriRuntime() &&
-      activeAnalysis?.project.tracks.some(
+      latestAnalysis?.project.tracks.some(
         (tr) => tr.mapping.targetInstrumentId === profile.instrumentId
       )
     ) {
-      const reqSeq = ++projectUpdateReqSeqRef.current;
-      projectUpdateInFlightRef.current += 1;
+      const reqSeq = beginProjectUpdate();
+      let appliedActiveAnalysis = false;
       try {
-        const res = await analyzeProject(activeAnalysis.project);
+        const res = await analyzeProject(latestAnalysis.project);
         if (reqSeq === projectUpdateReqSeqRef.current) {
           setActiveAnalysis(res);
+          appliedActiveAnalysis = true;
         }
+        finishProjectUpdate(reqSeq, appliedActiveAnalysis);
       } catch (e) {
-        if (reqSeq === projectUpdateReqSeqRef.current) {
-          showToast(t("toast.updateProjectFailed", { error: formatError(e) }));
+        const isLatest = reqSeq === projectUpdateReqSeqRef.current;
+        finishProjectUpdate(reqSeq, false);
+        if (isLatest) {
+          showToast(
+            t("toast.drumProfileSavedButRefreshFailed", {
+              error: formatError(e),
+            })
+          );
+          return true;
         }
-        return true;
-      } finally {
-        projectUpdateInFlightRef.current = Math.max(
-          0,
-          projectUpdateInFlightRef.current - 1
-        );
       }
     }
 
@@ -1891,47 +2090,85 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             onUpdateProject={handleUpdateProject}
             onRenameProject={handleRenameProject}
             onSplitTrack={async (trackId) => {
-              if (!activeAnalysis) return;
+              const current = activeAnalysisRef.current;
+              if (!current) return;
+              const reqSeq = beginProjectUpdate();
+              let appliedActiveAnalysis = false;
               try {
-                projectUpdateReqSeqRef.current += 1;
-                const res = await splitTrack(activeAnalysis.project, trackId);
-                setActiveAnalysis(res);
-                await refreshSavedProjects();
-                showToast(t("toast.trackSplit"));
+                const res = await splitTrack(current.project, trackId);
+                if (reqSeq === projectUpdateReqSeqRef.current) {
+                  setActiveAnalysis(res);
+                  appliedActiveAnalysis = true;
+                }
+                finishProjectUpdate(reqSeq, appliedActiveAnalysis);
               } catch (e) {
-                showToast(t("toast.trackSplitFailed", { error: formatError(e) }));
+                const isLatest = reqSeq === projectUpdateReqSeqRef.current;
+                finishProjectUpdate(reqSeq, false);
+                if (isLatest) {
+                  showToast(
+                    t("toast.trackSplitFailed", { error: formatError(e) })
+                  );
+                }
+                return;
               }
+              if (!appliedActiveAnalysis) return;
+              await refreshSavedProjects();
+              if (reqSeq !== projectUpdateReqSeqRef.current) return;
+              showToast(t("toast.trackSplit"));
             }}
             onDuplicateTrack={async (trackId) => {
-              if (!activeAnalysis) return;
+              const current = activeAnalysisRef.current;
+              if (!current) return;
+              const reqSeq = beginProjectUpdate();
+              let appliedActiveAnalysis = false;
               try {
-                projectUpdateReqSeqRef.current += 1;
-                const res = await duplicateTrack(
-                  activeAnalysis.project,
-                  trackId
-                );
-                setActiveAnalysis(res);
-                await refreshSavedProjects();
-                showToast(t("toast.trackDuplicated"));
+                const res = await duplicateTrack(current.project, trackId);
+                if (reqSeq === projectUpdateReqSeqRef.current) {
+                  setActiveAnalysis(res);
+                  appliedActiveAnalysis = true;
+                }
+                finishProjectUpdate(reqSeq, appliedActiveAnalysis);
               } catch (e) {
-                showToast(
-                  t("toast.trackDuplicateFailed", { error: formatError(e) })
-                );
+                const isLatest = reqSeq === projectUpdateReqSeqRef.current;
+                finishProjectUpdate(reqSeq, false);
+                if (isLatest) {
+                  showToast(
+                    t("toast.trackDuplicateFailed", { error: formatError(e) })
+                  );
+                }
+                return;
               }
+              if (!appliedActiveAnalysis) return;
+              await refreshSavedProjects();
+              if (reqSeq !== projectUpdateReqSeqRef.current) return;
+              showToast(t("toast.trackDuplicated"));
             }}
             onMergeTracks={async (trackIds) => {
-              if (!activeAnalysis) return;
+              const current = activeAnalysisRef.current;
+              if (!current) return;
+              const reqSeq = beginProjectUpdate();
+              let appliedActiveAnalysis = false;
               try {
-                projectUpdateReqSeqRef.current += 1;
-                const res = await mergeTracks(activeAnalysis.project, trackIds);
-                setActiveAnalysis(res);
-                await refreshSavedProjects();
-                showToast(t("toast.tracksMerged"));
+                const res = await mergeTracks(current.project, trackIds);
+                if (reqSeq === projectUpdateReqSeqRef.current) {
+                  setActiveAnalysis(res);
+                  appliedActiveAnalysis = true;
+                }
+                finishProjectUpdate(reqSeq, appliedActiveAnalysis);
               } catch (e) {
-                showToast(
-                  t("toast.tracksMergeFailed", { error: formatError(e) })
-                );
+                const isLatest = reqSeq === projectUpdateReqSeqRef.current;
+                finishProjectUpdate(reqSeq, false);
+                if (isLatest) {
+                  showToast(
+                    t("toast.tracksMergeFailed", { error: formatError(e) })
+                  );
+                }
+                return;
               }
+              if (!appliedActiveAnalysis) return;
+              await refreshSavedProjects();
+              if (reqSeq !== projectUpdateReqSeqRef.current) return;
+              showToast(t("toast.tracksMerged"));
             }}
             onExportProject={handleExportProject}
             onCopyProjectPath={handleCopyProjectPath}
