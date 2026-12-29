@@ -102,6 +102,6 @@ cd apps/desktop && pnpm test:desktop:win:self-test
 cd apps/desktop && pnpm tauri build --no-bundle && pnpm test:desktop:win
 ```
 
-- **日常 CI 门禁**：`.github/workflows/ci.yml` 覆盖 `governance-check`（校验 PR 标题、合入 `main` 提交与本机路径泄露）、前端构建/覆盖率/E2E、`ubuntu-latest` + `windows-latest` Python 插件测试及 `windows-latest`（全 workspace）+ `ubuntu-latest`（平台无关 crate `skyduet-core` / `skyduet-platform`）Rust 检查测试。
+- **日常 CI 门禁**：`.github/workflows/ci.yml` 覆盖 `governance-check`（校验 PR 标题、PR 关联 Issue 分诊就绪状态、合入 `main` 提交范围、全仓本机绝对路径扫描及公开文档私人邮箱/具体数字 noreply ID 隐私扫描）、前端构建/覆盖率/E2E、`ubuntu-latest` + `windows-latest` Python 插件测试及 `windows-latest`（全 workspace）+ `ubuntu-latest`（平台无关 crate `skyduet-core` / `skyduet-platform`）Rust 检查测试。
 - **Windows 真机主动巡检**：改动窗口生命周期、跨窗同步、本地持久化、诊断脱敏或双语界面后，在本机执行 `pnpm test:desktop:win` 或手动触发 `.github/workflows/windows-desktop-audit.yml`；游戏内 WASAPI 回环采音与 `SendInput` 联调仍需在 Windows 本机开启《光·遇》完成实机冒烟。
 - **版本发布**：推送语义化 Tag（如 `v0.2.0-alpha.1`）或手动触发 `.github/workflows/release.yml`，自动产出 Windows NSIS 安装包（`.exe`）、便携压缩包（`.zip`）与 `SHA256SUMS.txt`，并由 `git-cliff`（[`cliff.toml`](cliff.toml)）生成更新日志。
