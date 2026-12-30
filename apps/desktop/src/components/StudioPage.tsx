@@ -1965,27 +1965,65 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                         })}
                       </span>
                     </div>
-                    <div className="grid grid-cols-5 gap-1 text-xs font-mono-num">
-                      {[-2, -1, 0, 1, 2].map((shift) => (
-                        <button
-                          key={shift}
-                          onClick={() =>
-                            updateTrackMapping({ octaveShift: shift })
-                          }
-                          className={`py-1 rounded border cursor-pointer ${
-                            activeTrack.mapping.octaveShift === shift
-                              ? "border-[var(--accent-primary)] bg-[var(--accent-primary)]/10 text-[var(--accent-primary)] font-medium"
-                              : "border-[var(--border-subtle)] text-[var(--text-muted)]"
-                          }`}
-                        >
-                          {shift === 0
-                            ? t("studio.inspector.octaveAuto")
-                            : shift > 0
-                              ? `+${shift}`
-                              : shift}
-                        </button>
-                      ))}
-                    </div>
+                    {(() => {
+                      const isOctaveAuto =
+                        !activeTrack.mapping.lockOctaveShift &&
+                        activeTrack.mapping.octaveShift === 0;
+                      return (
+                        <div className="grid grid-cols-6 gap-1 text-xs font-mono-num">
+                          <button
+                            type="button"
+                            data-testid="studio-octave-auto-btn"
+                            aria-pressed={isOctaveAuto}
+                            title={t("studio.inspector.octaveAutoTooltip")}
+                            onClick={() =>
+                              updateTrackMapping({
+                                octaveShift: 0,
+                                lockOctaveShift: false,
+                              })
+                            }
+                            className={`py-1 rounded border cursor-pointer ${
+                              isOctaveAuto
+                                ? "border-[var(--accent-primary)] bg-[var(--accent-primary)]/10 text-[var(--accent-primary)] font-medium"
+                                : "border-[var(--border-subtle)] text-[var(--text-muted)]"
+                            }`}
+                          >
+                            {t("studio.inspector.octaveAuto")}
+                          </button>
+                          {[-2, -1, 0, 1, 2].map((shift) => {
+                            const selected =
+                              !isOctaveAuto &&
+                              activeTrack.mapping.octaveShift === shift;
+                            return (
+                              <button
+                                key={shift}
+                                type="button"
+                                data-testid={`studio-octave-shift-${shift}`}
+                                aria-pressed={selected}
+                                title={
+                                  shift === 0
+                                    ? t("studio.inspector.octaveLockZeroTooltip")
+                                    : undefined
+                                }
+                                onClick={() =>
+                                  updateTrackMapping({
+                                    octaveShift: shift,
+                                    lockOctaveShift: true,
+                                  })
+                                }
+                                className={`py-1 rounded border cursor-pointer ${
+                                  selected
+                                    ? "border-[var(--accent-primary)] bg-[var(--accent-primary)]/10 text-[var(--accent-primary)] font-medium"
+                                    : "border-[var(--border-subtle)] text-[var(--text-muted)]"
+                                }`}
+                              >
+                                {shift > 0 ? `+${shift}` : shift}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   <div className="rounded-md bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-2.5 text-xs space-y-1 font-mono-num">

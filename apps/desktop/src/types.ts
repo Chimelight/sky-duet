@@ -203,6 +203,7 @@ export interface TrackMapping {
   mode: MappingMode;
   targetInstrumentId: string;
   octaveShift: number;
+  lockOctaveShift?: boolean;
   drumSimplifyLevel?: DrumSimplifyLevel;
   drumMap?: Record<number, number>;
   melodyToDrumStrategy?: MelodyToDrumStrategy;

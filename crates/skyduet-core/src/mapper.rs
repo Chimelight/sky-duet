@@ -216,8 +216,11 @@ fn map_melody_15key(
     let base_min = raw_min + key_offset;
     let base_max = raw_max + key_offset;
 
-    // Determine best integer octave shift (if track.mapping.octave_shift == 0, auto-search)
-    let chosen_octave_shift = if track.mapping.octave_shift != 0 {
+    // Determine integer octave shift:
+    // - Explicit lock (`lock_octave_shift == true`) or non-zero shift skips auto-search.
+    // - Legacy/default (`octave_shift == 0 && !lock_octave_shift`) auto-searches best octave shift.
+    let chosen_octave_shift = if track.mapping.lock_octave_shift || track.mapping.octave_shift != 0
+    {
         track.mapping.octave_shift
     } else {
         choose_best_octave_shift(&track.source_notes, base_min, base_max)
@@ -680,6 +683,7 @@ mod tests {
                 mode: MappingMode::Melody15Key,
                 target_instrument_id: "violin_triumph".to_string(),
                 octave_shift: 0,
+                lock_octave_shift: false,
                 drum_simplify_level: None,
                 drum_map: None,
                 melody_to_drum_strategy: None,
@@ -942,5 +946,93 @@ mod tests {
             report_skip.accidental_count, 3,
             "Skip mode must still report all skipped accidental source notes"
         );
+    }
+
+    #[test]
+    fn test_contrabass_lock_octave_shift_preserves_original_octave_and_legacy_compat() {
+        let contrabass = InstrumentProfile {
+            id: "contrabass".to_string(),
+            name_zh: "低音提琴".to_string(),
+            name_en: "Contrabass".to_string(),
+            archetype: InstrumentArchetype::Melody15KeyNonsustain,
+            key_count: 15,
+            base_octave: 1,
+            min_midi_c: 24,
+            max_midi_c: 48,
+            custom_pitches_c: None,
+            supports_sustain: false,
+            recommended_roles: vec!["bass".to_string()],
+            synth_timbre: "bass_pluck".to_string(),
+            verified_on_steam: false,
+            icon_asset: Some("contrabass.webp".to_string()),
+        };
+        // Ab Major (key_offset = 8): contrabass valid range is MIDI 32..=56 (center 44.0).
+        let tuning_ab = TuningConfig {
+            target_key: 8,
+            accidental_policy: AccidentalPolicy::NearestDiatonic,
+        };
+        // Ab1..Ab2 diatonic bass line (MIDI 32..=44) anchored in the lower octave:
+        // all notes fit in [32, 56] at both shift=0 (avg dist 8.25 from center 44.0)
+        // and shift=+1 (avg dist 3.75 from center 44.0), so auto-search picks +1.
+        let bass_notes: Vec<SourceNote> = [32u8, 32, 34, 36, 37, 39, 32, 44]
+            .iter()
+            .enumerate()
+            .map(|(idx, &midi)| SourceNote {
+                time_ms: (idx as u64) * 250,
+                duration_ms: 200,
+                midi: Some(midi),
+                gm_drum: None,
+                velocity: 96,
+            })
+            .collect();
+
+        // 1. Legacy .skyduet TrackMapping JSON without `lockOctaveShift` defaults to false (auto)
+        let legacy_mapping_json = r#"{
+            "mode": "melody_15key",
+            "targetInstrumentId": "contrabass",
+            "octaveShift": 0
+        }"#;
+        let legacy_mapping: TrackMapping = serde_json::from_str(legacy_mapping_json)
+            .expect("legacy TrackMapping without lockOctaveShift must deserialize cleanly");
+        assert_eq!(legacy_mapping.octave_shift, 0);
+        assert!(!legacy_mapping.lock_octave_shift);
+
+        let auto_track = Track {
+            id: "bass_1".to_string(),
+            name: "Contrabass".to_string(),
+            source_kind: SourceKind::Pitched,
+            role: TrackRole::Bass,
+            record_order: 1,
+            is_anchor_track: true,
+            muted: false,
+            mapping: legacy_mapping,
+            source_notes: bass_notes.clone(),
+        };
+
+        let auto_report = map_track(&auto_track, &contrabass, &tuning_ab, 120.0, 35);
+        assert_eq!(
+            auto_report.chosen_octave_shift, 1,
+            "legacy auto mode preserves center-distance octave search (+1)"
+        );
+        assert_eq!(auto_report.folded_count, 0);
+
+        // 2. Explicit lock on original octave (`lock_octave_shift: true`, `octave_shift: 0`)
+        let mut locked_track = auto_track.clone();
+        locked_track.mapping.lock_octave_shift = true;
+        let locked_json = serde_json::to_string(&locked_track.mapping).unwrap();
+        assert!(locked_json.contains("\"lockOctaveShift\":true"));
+        let roundtripped_mapping: TrackMapping = serde_json::from_str(&locked_json).unwrap();
+        assert!(roundtripped_mapping.lock_octave_shift);
+        assert_eq!(roundtripped_mapping.octave_shift, 0);
+
+        let locked_report = map_track(&locked_track, &contrabass, &tuning_ab, 120.0, 35);
+        assert_eq!(locked_report.chosen_octave_shift, 0);
+        assert_eq!(locked_report.folded_count, 0);
+        assert_eq!(locked_report.mapped_notes, bass_notes.len());
+        assert_eq!(
+            locked_report.events[0].key_index, 0,
+            "Ab1 (MIDI 32) must map to lowest key 0 instead of being shifted up +1 octave"
+        );
+        assert_eq!(locked_report.events.last().unwrap().key_index, 7);
     }
 }

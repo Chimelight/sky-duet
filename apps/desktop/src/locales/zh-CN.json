@@ -235,6 +235,8 @@
   "studio.inspector.octaveShiftLabel": "八度微调",
   "studio.inspector.octaveEffective": "当前生效: {{shift}} 八度",
   "studio.inspector.octaveAuto": "自动",
+  "studio.inspector.octaveAutoTooltip": "自动搜索最少折叠的最佳八度",
+  "studio.inspector.octaveLockZeroTooltip": "锁定原八度（不自动移调）",
   "studio.inspector.statMapped": "映射命中",
   "studio.inspector.statAccidentals": "离调半音",
   "studio.inspector.statFoldRatio": "越界折叠率",

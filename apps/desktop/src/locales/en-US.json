@@ -235,6 +235,8 @@
   "studio.inspector.octaveShiftLabel": "Octave Shift",
   "studio.inspector.octaveEffective": "Active: {{shift}} oct",
   "studio.inspector.octaveAuto": "Auto",
+  "studio.inspector.octaveAutoTooltip": "Auto-search best octave with minimal folding",
+  "studio.inspector.octaveLockZeroTooltip": "Lock original octave (disable auto-shift)",
   "studio.inspector.statMapped": "Mapped Notes",
   "studio.inspector.statAccidentals": "Accidentals",
   "studio.inspector.statFoldRatio": "Octave Fold Rate",
