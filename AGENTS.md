@@ -10,7 +10,7 @@
 sky-duet/
 ├── AGENTS.md                 # L0 跨设备唯一权威入口（CLAUDE.md 引用本文件）
 ├── .agents/skills/           # 专项工程工作流 Skill（按需加载）
-├── .githooks/ & scripts/     # 本地 commit-msg Hook 与工程治理脚本（check-commit-msg.mjs）
+├── .githooks/ & scripts/     # 本地 commit-msg Hook 与工程治理脚本（check-commit-msg.mjs、check-pr-governance.mjs）
 ├── docs/ & data/             # 产品/架构/验收文档；data/instruments.json（37 款乐器基线）
 ├── crates/                   # skyduet-core（平台无关核心）/ skyduet-platform（Win32/WASAPI/调度）
 ├── plugins/audio-transcriber/# 离线 AI 音频分轨与扒谱 Sidecar 插件及单测
@@ -57,7 +57,7 @@ sky-duet/
 - **严禁本机绝对路径泄露**：禁止在提交信息、源码、测试或文档中写入包含真实用户名的 macOS / Linux / Windows 本机绝对用户路径，统一使用仓库相对路径、`$HOME` 或 `%USERPROFILE%`。
 - **Hook 自动生效与 PR 流程**：
   - `apps/desktop/package.json` 的 `prepare` 脚本会在 `pnpm install` 时自动运行 `scripts/setup-githooks.mjs` 配置 `git config core.hooksPath .githooks`（`.githooks/commit-msg` 调用 `scripts/check-commit-msg.mjs`）。
-  - 日常优先走「分支 + PR Squash Merge」，云端 CI（`governance-check`）在 PR 阶段校验 `--title` 与关联 Issue 分诊门禁（未获 `triage: ready` 且非 `complexity: low` 的 `triage: needs-diagnosis` 单将被拦截），并在全仓扫描本机绝对路径及公开文档硬编码私人邮箱/具体数字 noreply ID。
+  - 日常优先走「分支 + PR Squash Merge」，云端 CI（`governance-check`）在 PR 阶段校验 `--title`、经 `scripts/check-pr-governance.mjs` 联合扫描 PR 标题/正文与全部 PR commits 的关单关键字一致性（拦截未批准的 `triage: needs-diagnosis` 单、`duplicate` / `wontfix` / `not_planned` 目标及与 `Related to` 冲突）与公开文本内部代号分级检查，并在全仓扫描本机绝对路径及公开文档硬编码私人邮箱/具体数字 noreply ID。
 - **Git 分支命名约定**：
   - 复用上述 10 个 Commit Type，推荐格式为 `<type>/<slug>` 或 `<type>/issue-<N>-<slug>`（小写 kebab-case，正则 `^(feat|fix|perf|refactor|docs|test|ci|chore|build|style)/[a-z0-9]+(?:-[a-z0-9]+)*$`）；不引入 `feature/`、`bugfix/` 或 AI 工具前缀（归属由 `Co-authored-by` 承担）。
   - 明确豁免 `main`、自动化 Bot 分支（`dependabot/*`、`renovate/*`、`pre-commit-ci-*`、`copilot/*`、`revert-*`）以及外部 Fork PR（含 GitHub Web 端 `patch-*`）。
@@ -89,6 +89,7 @@ sky-duet/
 ```bash
 # 1. 工程治理校验脚本自测
 node scripts/check-commit-msg.mjs --self-test
+node scripts/check-pr-governance.mjs --self-test
 
 # 2. Rust 格式、Clippy 静态检查与全量单元测试
 cargo fmt --all -- --check
@@ -106,6 +107,6 @@ cd apps/desktop && pnpm test:desktop:win:self-test
 cd apps/desktop && pnpm tauri build --no-bundle && pnpm test:desktop:win
 ```
 
-- **日常 CI 门禁**：`.github/workflows/ci.yml` 覆盖 `governance-check`（校验 PR 标题、本仓分支命名非阻塞提醒、PR 关联 Issue 分诊就绪状态、合入 `main` 提交范围、全仓本机绝对路径扫描及公开文档私人邮箱/具体数字 noreply ID 隐私扫描）、前端构建/覆盖率/E2E、`ubuntu-latest` + `windows-latest` Python 插件测试及 `windows-latest`（全 workspace）+ `ubuntu-latest`（平台无关 crate `skyduet-core` / `skyduet-platform`）Rust 检查测试。
+- **日常 CI 门禁**：`.github/workflows/ci.yml` 覆盖 `governance-check`（校验 PR 标题、本仓分支命名非阻塞提醒、PR 标题/正文/commits 关单一致性与公开文本内部代号分级检查、合入 `main` 提交范围、全仓本机绝对路径扫描及公开文档私人邮箱/具体数字 noreply ID 隐私扫描）、前端构建/覆盖率/E2E、`ubuntu-latest` + `windows-latest` Python 插件测试及 `windows-latest`（全 workspace）+ `ubuntu-latest`（平台无关 crate `skyduet-core` / `skyduet-platform`）Rust 检查测试。
 - **Windows 真机主动巡检**：改动窗口生命周期、跨窗同步、本地持久化、诊断脱敏或双语界面后，在本机执行 `pnpm test:desktop:win` 或手动触发 `.github/workflows/windows-desktop-audit.yml`；游戏内 WASAPI 回环采音与 `SendInput` 联调仍需在 Windows 本机开启《光·遇》完成实机冒烟。
 - **版本发布**：推送语义化 Tag（如 `v0.2.0-alpha.1`）或手动触发 `.github/workflows/release.yml`，自动产出 Windows NSIS 安装包（`.exe`）、便携压缩包（`.zip`）与 `SHA256SUMS.txt`，并由 `git-cliff`（[`cliff.toml`](cliff.toml)）生成更新日志。
