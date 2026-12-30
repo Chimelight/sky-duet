@@ -8,7 +8,6 @@
 
 - Rust stable（建议通过 `rustup` 安装，遵循根目录 `rust-toolchain.toml`）
 - Node.js 22+ 与 `pnpm` 9+
-- Python 3.11+（可选，用于运行离线 AI 音频扒谱插件单元测试）
 - 如需在 Windows 实机联调 `SendInput` 与 WASAPI 回环，使用 Windows 10/11 64 位环境
 
 首次克隆仓库后，在 `apps/desktop` 执行 `pnpm install` 时，`package.json` 中的 `prepare` 脚本会自动配置 `git config core.hooksPath .githooks`，无需手工记忆 Hook 命令（若仅修改 Rust 或文档而不安装前端依赖，可手动运行一次 `git config core.hooksPath .githooks`）。
@@ -25,23 +24,22 @@ git config user.email "<id>+<username>@users.noreply.github.com"
 ## 二、本地开发与检查
 
 ```bash
-# 1. 运行提交规范与隐私校验脚本自测
+# 1. 运行治理校验脚本自测
 node scripts/check-commit-msg.mjs --self-test
+node scripts/check-pr-governance.mjs --self-test
+node scripts/check-issue-governance.mjs --self-test
 
 # 2. 运行全量 Rust 单元测试
 cargo test --workspace
 
-# 3. 运行离线 AI 音频扒谱插件单元测试
-python3 -m unittest discover -s plugins/audio-transcriber/tests -v
-
-# 4. 格式与静态检查
+# 3. 格式与静态检查
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 5. 前端依赖安装（同时自动启用 .githooks）、构建、单测覆盖率与 Playwright E2E 测试
+# 4. 前端依赖安装（同时自动启用 .githooks）、构建、单测覆盖率与 Playwright E2E 测试
 cd apps/desktop && pnpm install && pnpm build && pnpm test:coverage && pnpm test:e2e
 
-# 6. 启动 Tauri 2 本地开发窗口
+# 5. 启动 Tauri 2 本地开发窗口
 cd apps/desktop && pnpm tauri dev
 ```
 

@@ -10,12 +10,6 @@ import {
 } from "lucide-react";
 import {
   SOLO_MIXDOWN_TRACK_ID,
-  formatBytes,
-  isSupportedAudioFile,
-  type AiInstallOptions,
-  type AiProgressEvent,
-  type AiTranscribeOptions,
-  type AiTranscriberStatus,
   type AppSettings,
   type AudioDeviceInfo,
   type CustomRealmSpot,
@@ -36,7 +30,6 @@ import {
 import {
   analyzeProject,
   calibrateSceneKey,
-  cancelAiTask,
   cancelUpdateDownload,
   checkForUpdates,
   deleteCustomInstrumentIcon,
@@ -48,16 +41,13 @@ import {
   formatIpcError,
   getActiveAnalysis,
   getActiveProjectPath,
-  getAiTranscriberStatus,
   getAppVersion,
   getCustomRealmSpots,
   getDrumProfiles,
   getGithubTokenStatus,
   getPlaybackSnapshot,
   getSettings,
-  importAudioBase64,
   importScoreBase64,
-  installAiTranscriber,
   isTauriRuntime,
   listAudioDevices,
   listCustomInstrumentIcons,
@@ -67,7 +57,6 @@ import {
   loadDemoProject,
   loadSavedProject,
   mergeTracks,
-  onAiProgress,
   onHotkey,
   onInstrumentIconsUpdated,
   onInstrumentsUpdated,
@@ -77,11 +66,9 @@ import {
   onSamplerProgress,
   onSettingsUpdated,
   onUpdateProgress,
-  openAiRuntimeDir,
   openExternalUrl,
   prepareDiagnosticIssueDraft,
   recoverOverlayWindow,
-  refreshAiTranscriberStatus,
   registerCustomInstrument,
   reloadActiveProjectFromDisk,
   renameSavedProject,
@@ -96,7 +83,6 @@ import {
   startPlayback,
   togglePause,
   toggleProjectFavorite,
-  uninstallAiTranscriber,
   updateInstrumentSustain,
 } from "./lib/bridge";
 import { auditionEngine } from "./lib/auditionEngine";
@@ -278,22 +264,6 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   const [standaloneOverlayOpen, setStandaloneOverlayOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const [aiStatus, setAiStatus] = useState<AiTranscriberStatus | null>(null);
-  const [aiProgress, setAiProgress] = useState<AiProgressEvent | null>(null);
-  const [aiLastError, setAiLastError] = useState<string | null>(null);
-  const [aiInstallPrompt, setAiInstallPrompt] = useState<{
-    filename: string;
-  } | null>(null);
-  const [aiTranscribeOptions, setAiTranscribeOptions] =
-    useState<AiTranscribeOptions>({
-      mode: "multitrack",
-      minNoteMs: 65,
-      minVel: 32,
-    });
-  const [aiInstallOptions, setAiInstallOptions] = useState<AiInstallOptions>({
-    useChinaMirror: true,
-    enableCuda: false,
-  });
   const [githubTokenStatus, setGithubTokenStatus] = useState<GithubTokenStatus>(
     {
       configured: false,
@@ -316,7 +286,6 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   const samplerClearTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const snapshotInFlightRef = useRef(false);
-  const aiStatusReqSeqRef = useRef(0);
   const projectUpdateReqSeqRef = useRef(0);
   const projectUpdateInFlightRef = useRef(0);
   const deferredExternalSyncRef = useRef(false);
@@ -359,23 +328,6 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         toastTimerRef.current = null;
       }
     };
-  }, []);
-
-  const refreshAiStatus = useCallback(async (forceRefresh = false) => {
-    if (!isTauriRuntime()) return null;
-    const reqSeq = ++aiStatusReqSeqRef.current;
-    try {
-      const status = forceRefresh
-        ? await refreshAiTranscriberStatus(true)
-        : await getAiTranscriberStatus();
-      if (reqSeq !== aiStatusReqSeqRef.current) {
-        return null;
-      }
-      setAiStatus(status);
-      return status;
-    } catch {
-      return null;
-    }
   }, []);
 
   const refreshSavedProjects = useCallback(async () => {
@@ -621,7 +573,6 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           setGithubTokenStatus(ghStatus);
           setAppVersion(version);
           setSettingsLoaded(true);
-          void refreshAiStatus();
         }
       } catch (e) {
         if (!cancelled) {
@@ -633,7 +584,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     return () => {
       cancelled = true;
     };
-  }, [isOverlayWindow, refreshAiStatus, showToast, formatError]);
+  }, [isOverlayWindow, showToast, formatError]);
 
   // Silent startup update check (2500ms after initial settings load)
   useEffect(() => {
@@ -781,74 +732,6 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           unlisteners.push(uHotkey);
         }
 
-        const uAiProgress = await onAiProgress((ev) => {
-          setAiProgress(ev);
-          if (!ev.done) {
-            setAiLastError(null);
-            return;
-          }
-
-          // Invalidate any pre-completion in-flight refreshAiStatus() so a late
-          // `busy: true` / `installing: true` response cannot overwrite this
-          // terminal state, and immediately clear the corresponding flag locally.
-          aiStatusReqSeqRef.current += 1;
-          setAiStatus((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  busy: ev.task === "transcribe" ? false : prev.busy,
-                  installing: ev.task === "install" ? false : prev.installing,
-                }
-              : prev
-          );
-
-          if (ev.task === "install") {
-            void refreshAiStatus();
-            if (ev.error) {
-              setAiLastError(ev.error);
-              showToast(
-                tRef.current("toast.aiInstallFailed", { error: ev.error })
-              );
-            } else {
-              setAiLastError(null);
-              setAiInstallPrompt(null);
-              showToast(ev.message || tRef.current("toast.aiInstallDone"));
-            }
-          } else if (ev.task === "transcribe") {
-            void refreshAiStatus();
-            if (ev.error) {
-              setAiLastError(ev.error);
-              showToast(
-                tRef.current("toast.aiTranscribeFailed", { error: ev.error })
-              );
-            } else {
-              setAiLastError(null);
-              void (async () => {
-                await refreshSavedProjects();
-                const reqSeq = ++projectUpdateReqSeqRef.current;
-                try {
-                  const latest = await getActiveAnalysis();
-                  if (latest && reqSeq === projectUpdateReqSeqRef.current) {
-                    setActiveAnalysis(latest);
-                  }
-                } catch {
-                  // skyduet://project-updated also keeps activeAnalysis synced
-                }
-                if (reqSeq !== projectUpdateReqSeqRef.current) return;
-                await syncActiveProjectId(reqSeq);
-                if (reqSeq !== projectUpdateReqSeqRef.current) return;
-                setTab("studio");
-              })();
-              showToast(ev.message || tRef.current("toast.aiTranscribeDone"));
-            }
-          }
-        });
-        if (cancelled) {
-          uAiProgress();
-        } else {
-          unlisteners.push(uAiProgress);
-        }
-
         const uSampler = await onSamplerProgress((ev) => {
           setSamplerProgress(ev);
           if (samplerClearTimerRef.current !== null) {
@@ -912,7 +795,6 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     };
   }, [
     isOverlayWindow,
-    refreshAiStatus,
     refreshSavedProjects,
     refreshSnapshot,
     showToast,
@@ -1004,130 +886,9 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     }
   };
 
-  const handleInstallAi = async (optionsOverride?: AiInstallOptions) => {
-    if (!isTauriRuntime()) {
-      showToast(t("toast.tauriRequiredAi"));
-      return;
-    }
-    const opts = optionsOverride ?? aiInstallOptions;
-    setAiLastError(null);
-    setAiInstallPrompt(null);
-    setAiProgress({
-      task: "install",
-      stage: "starting",
-      progress: 0,
-      message: t("toast.aiInstallStarting"),
-      done: false,
-      error: null,
-    });
-    try {
-      const msg = await installAiTranscriber(opts);
-      showToast(msg);
-      void refreshAiStatus();
-    } catch (e) {
-      const errText = formatError(e);
-      setAiProgress(null);
-      setAiLastError(errText);
-      showToast(t("toast.aiInstallStartFailed", { error: errText }));
-      void refreshAiStatus();
-    }
-  };
-
-  const handleCancelAiTask = async () => {
-    if (!isTauriRuntime()) return;
-    try {
-      await cancelAiTask();
-      showToast(t("toast.aiCancelRequested"));
-    } catch (e) {
-      showToast(t("toast.aiCancelFailed", { error: formatError(e) }));
-    }
-  };
-
-  const handleOpenAiRuntimeDir = useCallback(async () => {
-    if (!isTauriRuntime()) {
-      showToast(tRef.current("toast.tauriRequiredAiDir"));
-      return;
-    }
-    try {
-      await openAiRuntimeDir();
-    } catch (e) {
-      showToast(tRef.current("toast.aiOpenDirFailed", { error: formatError(e) }));
-    }
-  }, [formatError, showToast]);
-
-  const handleUninstallAiTranscriber = useCallback(async () => {
-    if (!isTauriRuntime()) {
-      showToast(tRef.current("toast.tauriRequiredAi"));
-      return;
-    }
-    try {
-      const result = await uninstallAiTranscriber();
-      aiStatusReqSeqRef.current += 1;
-      setAiStatus(result.status);
-      setAiLastError(null);
-      showToast(
-        tRef.current("toast.aiUninstallDone", {
-          size: formatBytes(result.freedBytes),
-        })
-      );
-    } catch (e) {
-      const errText = formatError(e);
-      setAiLastError(errText);
-      showToast(tRef.current("toast.aiUninstallFailed", { error: errText }));
-      void refreshAiStatus();
-    }
-  }, [formatError, refreshAiStatus, showToast]);
-
   const handleImportFile = async (file: File) => {
     if (!isTauriRuntime()) {
       showToast(t("toast.tauriRequiredImport"));
-      return;
-    }
-
-    if (isSupportedAudioFile(file.name)) {
-      if ((aiProgress && !aiProgress.done) || aiStatus?.installing || aiStatus?.busy) {
-        showToast(t("toast.aiTaskBusy"));
-        return;
-      }
-
-      const currentStatus = aiStatus?.installed
-        ? aiStatus
-        : await refreshAiStatus();
-
-      if (!currentStatus?.installed) {
-        setAiInstallPrompt({ filename: file.name });
-        showToast(t("toast.aiNotInstalledPrompt"));
-        return;
-      }
-
-      setAiInstallPrompt(null);
-      setAiLastError(null);
-      beginLoading();
-      try {
-        const b64 = await fileToBase64(file);
-        setAiProgress({
-          task: "transcribe",
-          stage: "decoding",
-          progress: 2,
-          message: t("toast.aiSubmittingAudio", { filename: file.name }),
-          done: false,
-          error: null,
-        });
-        const msg = await importAudioBase64(
-          file.name,
-          b64,
-          aiTranscribeOptions
-        );
-        showToast(msg);
-        void refreshAiStatus();
-      } catch (e) {
-        const errText = formatError(e);
-        setAiProgress(null);
-        setAiLastError(errText);
-        showToast(t("toast.aiTranscribeStartFailed", { error: errText }));
-      } finally {
-        endLoading();
-      }
       return;
     }
 
@@ -2055,19 +1816,6 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           <LibraryPage
             projects={savedProjects}
             loading={loading}
-            aiStatus={aiStatus}
-            aiProgress={aiProgress}
-            aiLastError={aiLastError}
-            aiInstallPrompt={aiInstallPrompt}
-            aiTranscribeOptions={aiTranscribeOptions}
-            onChangeAiTranscribeOptions={setAiTranscribeOptions}
-            onInstallAiQuick={() =>
-              handleInstallAi({ useChinaMirror: true, enableCuda: false })
-            }
-            onCancelAiTask={handleCancelAiTask}
-            onDismissAiPrompt={() => setAiInstallPrompt(null)}
-            onDismissAiError={() => setAiLastError(null)}
-            onOpenAiSettings={() => setTab("settings")}
             onImportFile={handleImportFile}
             onLoadDemo={handleLoadDemo}
             onOpenStudio={handleOpenSavedProject}
@@ -2220,28 +1968,6 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           <SettingsPage
             settings={settings}
             audioDevices={audioDevices}
-            aiStatus={aiStatus}
-            aiProgress={aiProgress}
-            aiLastError={aiLastError}
-            aiInstallOptions={aiInstallOptions}
-            aiTranscribeOptions={aiTranscribeOptions}
-            onChangeAiInstallOptions={setAiInstallOptions}
-            onChangeAiTranscribeOptions={setAiTranscribeOptions}
-            onInstallAi={() => handleInstallAi()}
-            onCancelAiTask={handleCancelAiTask}
-            onRefreshAiStatus={async () => {
-              const status = await refreshAiStatus(true);
-              if (status) {
-                showToast(
-                  status.installed
-                    ? t("toast.aiStatusReady")
-                    : t("toast.aiStatusRefreshed", { message: status.message })
-                );
-              }
-            }}
-            onOpenAiRuntimeDir={handleOpenAiRuntimeDir}
-            onUninstallAi={handleUninstallAiTranscriber}
-            onDismissAiError={() => setAiLastError(null)}
             onSaveSettings={handleSaveSettings}
             onCalibrateKey={handleCalibrateKey}
             githubTokenStatus={githubTokenStatus}

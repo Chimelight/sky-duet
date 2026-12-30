@@ -79,7 +79,7 @@ jobs:
               "triage: needs-diagnosis": { color: "fbca04", description: "等待主控按 issue-diagnosis 规范完成初诊" },
               "triage: ready": { color: "0e8a16", description: "信息齐全且初诊完成，可进入开发" },
               "status: needs-logs": { color: "d93f0b", description: "Bug 反馈缺少脱敏诊断日志或环境信息" },
-              "area: ai-audio": { color: "5319e7", description: "离线 AI 音频分轨与扒谱模块" },
+              "area: ai-audio": { color: "5319e7", description: "外置 AI 编曲 Skill 套件与轻桥接" },
               "area: ui-i18n": { color: "1d76db", description: "桌面 UI、悬浮窗、文案与多语言国际化" },
               "area: platform-win": { color: "006b75", description: "Windows 键鼠模拟、WASAPI、采音与热键" },
               "area: core-music": { color: "0052cc", description: "曲谱拆分、移调、Highlight 与编配精修" },
@@ -148,7 +148,7 @@ jobs:
                 labelsToAdd.push(...new Set(formAreaLabels));
               } else if (!hasExistingAreaLabel) {
                 const issueLower = `${title}\n${body}`.toLowerCase();
-                if (/(\bmp3\b|\bwav\b|\bflac\b|\bm4a\b|demucs|basic.?pitch|\bai\b|扒谱|转谱|sidecar)/i.test(issueLower)) {
+                if (/(\bai\b|\bskill\b|arranger|扒谱|转谱|编曲\s*agent)/i.test(issueLower)) {
                   labelsToAdd.push("area: ai-audio");
                 }
                 if (/(\bi18n\b|多语言|双语|英文|文案|\bui\b|界面|悬浮窗|overlay|studio|卷帘)/i.test(issueLower)) {

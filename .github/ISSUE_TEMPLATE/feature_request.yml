@@ -10,7 +10,7 @@ body:
       options:
         - "桌面界面 / 悬浮窗 / 多语言 (area: ui-i18n)"
         - "Windows 驱动 / 热键 / 采音 / 音频 (area: platform-win)"
-        - "离线 AI 音频扒谱 (area: ai-audio)"
+        - "外置 AI 编曲与 Skill (area: ai-audio)"
         - "曲谱映射 / 移调 / 编配引擎 (area: core-music)"
         - "工程治理 / CI / 上报反馈 (area: feedback-ops)"
     validations:

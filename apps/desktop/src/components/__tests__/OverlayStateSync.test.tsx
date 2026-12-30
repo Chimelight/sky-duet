@@ -85,13 +85,6 @@ vi.mock("../../lib/bridge", () => ({
     activeKeys: [],
     statusMessage: "",
   }),
-  getAiTranscriberStatus: vi.fn().mockResolvedValue(null),
-  refreshAiTranscriberStatus: vi.fn().mockResolvedValue(null),
-  importAudioBase64: vi.fn(),
-  installAiTranscriber: vi.fn(),
-  cancelAiTask: vi.fn().mockResolvedValue(undefined),
-  uninstallAiTranscriber: vi.fn(),
-  openAiRuntimeDir: vi.fn().mockResolvedValue(undefined),
   importScoreBase64: vi.fn(),
   loadDemoProject: vi.fn(),
   loadSavedProject: vi.fn(),
@@ -139,7 +132,6 @@ vi.mock("../../lib/bridge", () => ({
   onOverlayBanner: vi.fn().mockResolvedValue(() => {}),
   onSamplerProgress: vi.fn().mockResolvedValue(() => {}),
   onUpdateProgress: vi.fn().mockResolvedValue(() => {}),
-  onAiProgress: vi.fn().mockResolvedValue(() => {}),
   onOverlayVisibility: vi
     .fn()
     .mockImplementation(async (cb: (visible: boolean) => void) => {

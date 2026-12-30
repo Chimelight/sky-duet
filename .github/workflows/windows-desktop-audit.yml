@@ -8,8 +8,8 @@ name: Windows Desktop Proactive Audit
 #   directories under os.tmpdir() with PID-tree-only cleanup (never touches user %APPDATA%).
 # - Covered: real skyduet-desktop.exe startup & WebView2 CDP across main/overlay windows,
 #   concurrency race guards, real Rust backend persistence across full restarts (with Run 2
-#   pageerror/console/unhandledrejection guards), real WASAPI list_audio_devices IPC, AI refresh
-#   & update check completion (zero IPC_TIMEOUT), privacy redaction, bilingual i18n sweep, Atlas
+#   pageerror/console/unhandledrejection guards), real WASAPI list_audio_devices IPC, update
+#   check completion (zero IPC_TIMEOUT), privacy redaction, bilingual i18n sweep, Atlas
 #   icon/audition checks, 8-cycle same-page DOM + CDP heap/nodes/listeners + WebView2 memory &
 #   real overlay open/close round-trips, multi-state WM_CLOSE exit (0 zombies), and isolated log scan.
 # - Not covered on hosted runners (still requires a local Windows machine with Sky running):

@@ -5,7 +5,7 @@ description: Tauri 2 + Windows desktop concurrency, anti-freeze, resource lifecy
 
 # SkyDuet Tauri 桌面并发、工程契约与测试防漏规范
 
-更新：2026-12-27
+更新：2026-12-31
 
 适用范围：`Chimelight/sky-duet` 全仓开发与独立审校（Helium / Reviewer）。本规范吸收高星 Tauri 2 桌面项目工程实践（`clash-verge-rev/clash-verge-rev` 167k⭐、`cjpais/Handy` 44k⭐、`mediar-ai/screenpipe` 22.9k⭐）并结合本仓 Windows 实机复盘沉淀。凡改动 `apps/desktop/src-tauri/`、`crates/skyduet-platform/`、`apps/desktop/src/lib/bridge.ts` 或桌面窗口/热键/子进程/音频链路时，开发与审校均须逐条核对。
 
@@ -46,7 +46,7 @@ description: Tauri 2 + Windows desktop concurrency, anti-freeze, resource lifecy
    - 所有超时定时器必须在 `finally` 中 `clearTimeout`，超时或失败时必须释放按钮 loading 状态与全屏模态框关闭锁，并弹出可读错误提示，禁止静默吞错。
 
 2. **首屏启动解耦与时序防覆写**
-   - 设备枚举（`listAudioDevices`）、自定义图标拉取（`listCustomInstrumentIcons`）、AI 环境探测（`getAiTranscriberStatus`）等易受驱动/磁盘影响的调用，必须与核心首屏数据拆开独立异步加载并各自 `.catch()`，不得放进阻塞首屏渲染的同一个 `Promise.all`。
+   - 设备枚举（`listAudioDevices`）、自定义图标拉取（`listCustomInstrumentIcons`）等易受驱动/磁盘影响的调用，必须与核心首屏数据拆开独立异步加载并各自 `.catch()`，不得放进阻塞首屏渲染的同一个 `Promise.all`。
    - 异步返回写入前需注意避免旧响应覆盖新状态；每个定时器、事件监听、缓存键须在刷新/重试/卸载时 100% 清理。
 
 3. **图片/资源瞬态自愈**
@@ -60,7 +60,7 @@ description: Tauri 2 + Windows desktop concurrency, anti-freeze, resource lifecy
    - 凡缺陷修复，必须证明新增或已有自动化测试**在修复前确实会暴露原故障**（而非只测快乐路径）。
 
 2. **必跑的 4 层自动化门禁**
-   - **Rust 源码契约测试（架构适应度函数）**：静态校验全部窗口/诊断/AI 探测/WASAPI/键位/重 I/O 命令为 `async fn`、热键 `toggle_overlay` 不在主线程同步建窗、运行路径零 `.lock().unwrap()`。
+   - **Rust 源码契约测试（架构适应度函数）**：静态校验全部窗口/诊断/WASAPI/键位/重 I/O 命令为 `async fn`、热键 `toggle_overlay` 不在主线程同步建窗、运行路径零 `.lock().unwrap()`。
    - **Rust 真实边界与并发回归测试（Ubuntu + Windows CI）**：覆盖孙进程继承管道句柄超时回收、多线程并发压测、旧版 `custom_instruments.json` 覆盖保护、历史别名规范化、内置与自定义乐器属性不被采音覆写。
    - **前端超时、恢复与内存泄漏测试（Vitest + Playwright CI）**：Vitest 必测永不 settle 的 `invoke` 按时 reject 且零定时器泄漏并维持核心逻辑覆盖率 `>= 75%`；Playwright 必测失败/超时后 UI 恢复、静默期零 IPC 轮询（`E2E-9`）及 Chromium CDP 0 DOM/0 监听器泄漏（`E2E-10`）。
    - **原生边界校验**：涉及窗口、热键、退出生命周期或打包更新的变更，除在 `windows-latest` CI 全量编测通过外，涉及游戏内 WASAPI/按键交互的改动须在发正式版前于 Windows 实机冒烟。

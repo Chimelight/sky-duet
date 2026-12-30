@@ -1,6 +1,6 @@
 # SkyDuet 架构边界、Non-Goals 与硬不变量清单
 
-更新：2026-12-27
+更新：2026-12-31
 
 本文件是 `SkyDuet` 的架构权威基线与裁决依据。Investigator 在评估 Issue 合理性、做出「改道」或「建议拒绝（wontfix）」裁决，以及判定「权威所有者根治 vs 消费端补丁」时，**必须引用本文的具体条款编号（`NG-*` / `INV-*`）**，不得凭主观直觉拍板。
 
@@ -13,10 +13,10 @@
 | `core` | `crates/skyduet-core/` | 平台无关乐谱模型（`.skyduet` v1.1）、MIDI/SkyJSON 解析、分合轨、移调、映射、Highlight 推荐与基础 DSP | 严禁引入 Windows/macOS 专属 API、文件 UI 逻辑或持久化路径拼接 |
 | `tauri` | `apps/desktop/src-tauri/`、`crates/skyduet-platform/`（窗口/IPC/热键/持久化/Win32 调度） | Tauri 2 命令层、异步建窗与跨窗事件广播、热键与 `SendInput` / `SafeKeyGuard`、配置与工程持久化、诊断脱敏 | 严禁阻塞主线程、严禁运行时 `.lock().unwrap()`、严禁绕过 `SafeKeyGuard` 直接发键 |
 | `ui` | `apps/desktop/src/`（不含词典正文） | React 18 主工作台与三态悬浮窗视图、交互状态、经 `bridge.ts` 消费后端事件与命令 | 严禁直接绕过 `invokeWithTimeout` 调用 Tauri IPC、严禁高频空闲轮询、严禁在视图层糊补丁掩盖后端状态缺陷 |
-| `ai` | `plugins/audio-transcriber/`、`crates/skyduet-platform/src/transcriber.rs` | 离线 AI 分轨与扒谱 Sidecar、独立运行时安装/探测缓存与 UTF-8 子进程通信 | 严禁侵入确定性编配核心（`NG-3`）、严禁在默认安装目录内丢失用户已下载模型 |
+| `ai` | 外置 Agent 编曲 Skill 套件与 `.skyduet` 轻桥接接口 | 面向外置 AI Agent 的乐谱编曲、降噪、精修工作流与本地 `.skyduet` 工程桥接协议 | 严禁侵入确定性编配核心（`NG-3`）、严禁在桌面端内置重型黑盒推理运行时 |
 | `audio` | `crates/skyduet-platform/`（WASAPI/自动采音）、`apps/desktop/src/lib/auditionEngine.ts` | WASAPI 回环采音、音高/节拍音频触发、本地 `AuditionEngine` 多轨试听与 LRU 采样缓存 | 严禁探测或覆写乐器 `supportsSustain` 固定属性（`INV-3`）、严禁提交游戏解包音频（`NG-2`） |
 | `i18n` | `apps/desktop/src/locales/zh-CN.json`、`en-US.json` 及词典加载逻辑 | 面向用户的双语文案字典、系统语言检测与跨窗语言同步 | 严禁硬编码用户可见文案、严禁中英文键位或语义失配 |
-| `deps` | `Cargo.toml`、`Cargo.lock`、`apps/desktop/package.json`、`pnpm-lock.yaml`、工具链版本文件 | Rust / Node / Python 依赖版本升级与锁文件维护 | 严禁为次要功能引入重型黑盒依赖或破坏离线/跨平台构建 |
+| `deps` | `Cargo.toml`、`Cargo.lock`、`apps/desktop/package.json`、`pnpm-lock.yaml`、工具链版本文件 | Rust / Node 依赖版本升级与锁文件维护 | 严禁为次要功能引入重型黑盒依赖或破坏离线/跨平台构建 |
 | `release` | `.github/workflows/release.yml`、`cliff.toml`、安装包与签名校验清单 | 发版打包（NSIS / 便携包）、`SHA256SUMS.txt` 校验、版本号同步与更新日志生成 | 严禁绕过 `SHA256SUMS.txt` 完整性校验或破坏静默覆写升级路径 |
 
 ## 二、Non-Goals 清单（`NG-1` ~ `NG-6`）

@@ -39,13 +39,6 @@ use skyduet_platform::storage::{
     write_file_atomic, AppLogger, CustomRealmSpot, DrumInstrumentProfile, DrumProfileStore,
     InstrumentIconStore, ProjectStore, RealmSpotStore, SavedProjectMeta,
 };
-use skyduet_platform::transcriber::{
-    compute_dir_size_bytes, default_shared_ai_root, install_runtime_with_shared,
-    is_supported_audio_ext, plugin_root_dir_with_shared, probe_status_cached,
-    probe_status_fast_for_diagnostics, run_transcribe_audio_with_shared,
-    uninstall_runtime_with_shared, AiInstallOptions, AiProgressEvent, AiTranscribeOptions,
-    AiTranscriberStatus, AiUninstallResult,
-};
 use skyduet_platform::updater::{
     check_for_updates as fetch_latest_release, download_and_verify_update, UpdateCheckResult,
     UpdateProgressEvent,
@@ -54,20 +47,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 const INSTRUMENT_OVERRIDES_FILENAME: &str = "instrument_overrides.json";
-const AI_STATE_IDLE: u8 = 0;
-const AI_STATE_INSTALLING: u8 = 1;
-const AI_STATE_TRANSCRIBING: u8 = 2;
-const AI_STATE_UNINSTALLING: u8 = 3;
-const AUDIO_CACHE_MAX_ENTRIES: usize = 12;
-const AUDIO_CACHE_MAX_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -685,8 +672,6 @@ pub struct SharedAppState {
     pub app_shutting_down: Arc<AtomicBool>,
     pub sampler_running: Arc<AtomicBool>,
     pub sampler_cancel_flag: Arc<AtomicBool>,
-    pub ai_task_state: Arc<AtomicU8>,
-    pub ai_cancel_flag: Arc<AtomicBool>,
     pub update_cancel: Arc<AtomicBool>,
     pub update_running: Arc<AtomicBool>,
     pub hotkey_guard: Arc<Mutex<HotkeyGuardState>>,
@@ -695,7 +680,6 @@ pub struct SharedAppState {
     pub overlay_window_lock: Arc<Mutex<()>>,
     pub config_write_lock: Arc<Mutex<()>>,
     pub data_dir: PathBuf,
-    pub ai_shared_dir: Option<PathBuf>,
     pub logger: Arc<AppLogger>,
     pub project_store: Arc<ProjectStore>,
     pub drum_profile_store: Arc<DrumProfileStore>,
@@ -705,10 +689,6 @@ pub struct SharedAppState {
 
 impl SharedAppState {
     pub fn new(data_dir: PathBuf) -> Self {
-        Self::with_ai_shared_dir(data_dir, None)
-    }
-
-    pub fn with_ai_shared_dir(data_dir: PathBuf, ai_shared_dir: Option<PathBuf>) -> Self {
         let _ = fs::create_dir_all(&data_dir);
         let logger = Arc::new(AppLogger::new(&data_dir));
         let project_store = Arc::new(ProjectStore::new(&data_dir));
@@ -792,9 +772,8 @@ impl SharedAppState {
             .collect();
 
         logger.info(&format!(
-            "SharedAppState initialized (data_dir={}, ai_shared_dir={:?}, instruments={})",
+            "SharedAppState initialized (data_dir={}, instruments={})",
             data_dir.display(),
-            ai_shared_dir,
             registry.len()
         ));
 
@@ -819,8 +798,6 @@ impl SharedAppState {
             app_shutting_down: Arc::new(AtomicBool::new(false)),
             sampler_running: Arc::new(AtomicBool::new(false)),
             sampler_cancel_flag: Arc::new(AtomicBool::new(false)),
-            ai_task_state: Arc::new(AtomicU8::new(AI_STATE_IDLE)),
-            ai_cancel_flag: Arc::new(AtomicBool::new(false)),
             update_cancel: Arc::new(AtomicBool::new(false)),
             update_running: Arc::new(AtomicBool::new(false)),
             hotkey_guard: Arc::new(Mutex::new(HotkeyGuardState::new())),
@@ -829,7 +806,6 @@ impl SharedAppState {
             overlay_window_lock: Arc::new(Mutex::new(())),
             config_write_lock: Arc::new(Mutex::new(())),
             data_dir,
-            ai_shared_dir,
             logger,
             project_store,
             drum_profile_store,
@@ -940,7 +916,6 @@ impl SharedAppState {
     }
 
     fn quiesce_runtime_for_update_launch(&self, reason: &str) {
-        self.ai_cancel_flag.store(true, Ordering::SeqCst);
         self.sampler_cancel_flag.store(true, Ordering::SeqCst);
         self.trigger_emergency_stop(reason);
     }
@@ -948,7 +923,6 @@ impl SharedAppState {
     fn mark_shutting_down(&self, reason: &str) {
         self.app_shutting_down.store(true, Ordering::SeqCst);
         self.hotkey_shutdown.store(true, Ordering::SeqCst);
-        self.ai_cancel_flag.store(true, Ordering::SeqCst);
         self.update_cancel.store(true, Ordering::SeqCst);
         self.sampler_cancel_flag.store(true, Ordering::SeqCst);
         self.trigger_emergency_stop(reason);
@@ -971,42 +945,6 @@ impl SharedAppState {
             self.sampler_cancel_flag.store(true, Ordering::SeqCst);
             drop(guard);
             return Err("应用正在退出，已取消自动采音".to_string());
-        }
-        Ok(guard)
-    }
-
-    fn try_acquire_ai_state(
-        &self,
-        target_state: u8,
-        requested_action: &str,
-    ) -> Result<AiTaskStateGuard, String> {
-        if self.app_shutting_down.load(Ordering::SeqCst) {
-            return Err("应用正在退出，无法启动离线 AI 任务".to_string());
-        }
-        let guard = self
-            .ai_task_state
-            .compare_exchange(
-                AI_STATE_IDLE,
-                target_state,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .map(|_| AiTaskStateGuard {
-                state: Arc::clone(&self.ai_task_state),
-                expected_state: target_state,
-            })
-            .map_err(|cur| ai_state_busy_error(cur, requested_action))?;
-
-        // Reset cancellation only after acquiring exclusive AI state ownership, then re-verify
-        // `app_shutting_down` with SeqCst ordering so a concurrent `mark_shutting_down()` can
-        // never have its cancellation signal cleared.
-        if target_state != AI_STATE_UNINSTALLING {
-            self.ai_cancel_flag.store(false, Ordering::SeqCst);
-        }
-        if self.app_shutting_down.load(Ordering::SeqCst) {
-            self.ai_cancel_flag.store(true, Ordering::SeqCst);
-            drop(guard);
-            return Err("应用正在退出，无法启动离线 AI 任务".to_string());
         }
         Ok(guard)
     }
@@ -1906,18 +1844,12 @@ fn build_diagnostic_draft_for_state(
     state: &SharedAppState,
 ) -> Result<DiagnosticDraft, String> {
     let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
-    let mut ai_status =
-        probe_status_fast_for_diagnostics(&state.data_dir, state.ai_shared_dir.as_deref());
-    let ai_state = state.ai_task_state.load(Ordering::SeqCst);
-    ai_status.installing = ai_state == AI_STATE_INSTALLING;
-    ai_status.busy = matches!(ai_state, AI_STATE_TRANSCRIBING | AI_STATE_UNINSTALLING);
     let recent_logs = state.logger.read_recent_lines(150);
 
     let ctx = DiagnosticContext {
         data_dir: &state.data_dir,
         app_version: env!("CARGO_PKG_VERSION"),
         settings: &settings,
-        ai_status: &ai_status,
         recent_logs: &recent_logs,
     };
     build_diagnostic_markdown(input, &ctx).map_err(|e| e.to_string())
@@ -3831,693 +3763,6 @@ impl Drop for AtomicFlagGuard {
     }
 }
 
-struct AiTaskStateGuard {
-    state: Arc<AtomicU8>,
-    expected_state: u8,
-}
-
-impl Drop for AiTaskStateGuard {
-    fn drop(&mut self) {
-        let _ = self.state.compare_exchange(
-            self.expected_state,
-            AI_STATE_IDLE,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        );
-    }
-}
-
-fn ai_state_busy_error(current_state: u8, requested_action: &str) -> String {
-    match current_state {
-        AI_STATE_INSTALLING => {
-            format!(
-                "AI 扒谱插件正在安装中，请等待安装完成后再{}",
-                requested_action
-            )
-        }
-        AI_STATE_TRANSCRIBING => {
-            format!(
-                "当前有 AI 音频扒谱任务正在运行，请等待完成或先取消后再{}",
-                requested_action
-            )
-        }
-        AI_STATE_UNINSTALLING => {
-            format!(
-                "正在卸载离线 AI 运行环境，请等待完成后再{}",
-                requested_action
-            )
-        }
-        _ => format!("当前有离线 AI 任务正在运行，请稍后再{}", requested_action),
-    }
-}
-
-/// Runs an AI background task while holding `guard`, ensuring the guard (and its
-/// underlying `AtomicU8` state machine) is reset to `AI_STATE_IDLE` BEFORE `emit_final`
-/// broadcasts the terminal `done: true` event. If `work` panics, the panic is caught,
-/// `guard` is already released, and a terminal `stage: "error", done: true` event is
-/// emitted so the frontend never gets permanently blocked.
-fn run_guarded_ai_task<W, E>(
-    task_name: &str,
-    guard: AiTaskStateGuard,
-    logger: Option<&Arc<AppLogger>>,
-    work: W,
-    emit_final: E,
-) where
-    W: FnOnce() -> AiProgressEvent,
-    E: FnOnce(AiProgressEvent),
-{
-    let outcome = {
-        let _guard = guard;
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-    };
-    let final_event = match outcome {
-        Ok(ev) => ev,
-        Err(payload) => {
-            let detail = panic_payload_to_string(payload);
-            let msg = format!("AI 任务执行发生内部异常：{}", detail);
-            if let Some(log) = logger {
-                log_warn_nonblocking(
-                    log,
-                    format!("AI background task '{}' panicked: {}", task_name, detail),
-                );
-            }
-            AiProgressEvent {
-                task: task_name.to_string(),
-                stage: "error".to_string(),
-                progress: 0,
-                message: msg.clone(),
-                done: true,
-                error: Some(msg),
-            }
-        }
-    };
-    emit_final(final_event);
-}
-
-/// Prunes oldest cached files in `cache_dir` so total file count stays `<= max_entries`
-/// and total size stays `<= max_total_bytes`, while never deleting any path listed in
-/// `keep_paths`. Returns total freed bytes.
-fn prune_audio_cache_dir(
-    cache_dir: &Path,
-    max_entries: usize,
-    max_total_bytes: u64,
-    keep_paths: &[&Path],
-) -> u64 {
-    if !cache_dir.is_dir() {
-        return 0;
-    }
-
-    let canonical_cache_dir = fs::canonicalize(cache_dir).ok();
-    let kept_canonical: BTreeSet<PathBuf> = keep_paths
-        .iter()
-        .filter_map(|p| fs::canonicalize(p).ok())
-        .collect();
-    let kept_in_dir_names: BTreeSet<OsString> = keep_paths
-        .iter()
-        .filter(|p| {
-            p.parent() == Some(cache_dir)
-                || canonical_cache_dir.as_ref().is_some_and(|cd| {
-                    p.parent()
-                        .and_then(|par| fs::canonicalize(par).ok())
-                        .as_ref()
-                        == Some(cd)
-                })
-        })
-        .filter_map(|p| p.file_name().map(|n| n.to_os_string()))
-        .collect();
-
-    struct CacheEntry {
-        path: PathBuf,
-        name: OsString,
-        size: u64,
-        modified: SystemTime,
-        keep: bool,
-    }
-
-    let Ok(read_dir) = fs::read_dir(cache_dir) else {
-        return 0;
-    };
-
-    let mut entries = Vec::new();
-    let mut total_bytes = 0u64;
-    for dir_entry in read_dir.flatten() {
-        let path = dir_entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            continue;
-        }
-        let size = meta.len();
-        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
-        let name = dir_entry.file_name();
-        let keep = keep_paths.contains(&path.as_path())
-            || fs::canonicalize(&path)
-                .ok()
-                .is_some_and(|cp| kept_canonical.contains(&cp))
-            || kept_in_dir_names.contains(&name);
-        total_bytes = total_bytes.saturating_add(size);
-        entries.push(CacheEntry {
-            path,
-            name,
-            size,
-            modified,
-            keep,
-        });
-    }
-
-    // Oldest first; tie-break by filename ascending for deterministic pruning.
-    entries.sort_by(|a, b| {
-        a.modified
-            .cmp(&b.modified)
-            .then_with(|| a.name.cmp(&b.name))
-    });
-
-    let mut remaining_count = entries.len();
-    let mut freed_bytes = 0u64;
-
-    for entry in entries {
-        if remaining_count <= max_entries && total_bytes <= max_total_bytes {
-            break;
-        }
-        if entry.keep {
-            continue;
-        }
-        if fs::remove_file(&entry.path).is_ok() {
-            remaining_count = remaining_count.saturating_sub(1);
-            total_bytes = total_bytes.saturating_sub(entry.size);
-            freed_bytes = freed_bytes.saturating_add(entry.size);
-        }
-    }
-
-    freed_bytes
-}
-
-fn cleanup_audio_cache_dir(data_dir: &Path) -> u64 {
-    let cache_dir = data_dir.join("audio_cache");
-    if !cache_dir.exists() {
-        return 0;
-    }
-    let bytes = compute_dir_size_bytes(&cache_dir);
-    if fs::remove_dir_all(&cache_dir).is_ok() {
-        bytes
-    } else {
-        0
-    }
-}
-
-fn sanitize_cache_filename(raw: &str) -> String {
-    let base = PathBuf::from(raw)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("audio.mp3")
-        .to_string();
-    let cleaned: String = base
-        .chars()
-        .map(|c| {
-            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
-    if trimmed.is_empty() {
-        "audio.mp3".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn now_epoch_millis() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-}
-
-#[tauri::command]
-async fn get_ai_transcriber_status(
-    state: State<'_, SharedAppState>,
-    force_refresh: Option<bool>,
-) -> Result<AiTranscriberStatus, String> {
-    let data_dir = state.data_dir.clone();
-    let ai_shared_dir = state.ai_shared_dir.clone();
-    let ai_task_state = Arc::clone(&state.ai_task_state);
-    let refresh = force_refresh.unwrap_or(false);
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut status = probe_status_cached(&data_dir, ai_shared_dir.as_deref(), refresh);
-        let cur_state = ai_task_state.load(Ordering::SeqCst);
-        status.installing = cur_state == AI_STATE_INSTALLING;
-        status.busy = matches!(cur_state, AI_STATE_TRANSCRIBING | AI_STATE_UNINSTALLING);
-        if cur_state == AI_STATE_INSTALLING {
-            status.message = "正在安装 AI 扒谱插件运行环境...".to_string();
-        } else if cur_state == AI_STATE_TRANSCRIBING {
-            status.message = "AI 音频扒谱任务正在运行中...".to_string();
-        } else if cur_state == AI_STATE_UNINSTALLING {
-            status.message = "正在卸载离线 AI 运行环境...".to_string();
-        }
-        Ok(status)
-    })
-    .await
-    .map_err(|e| format!("探测 AI 运行环境任务执行异常: {}", e))?
-}
-
-#[tauri::command]
-async fn install_ai_transcriber(
-    app: AppHandle,
-    options: AiInstallOptions,
-    state: State<'_, SharedAppState>,
-) -> Result<String, String> {
-    let installing_guard = state.try_acquire_ai_state(AI_STATE_INSTALLING, "安装")?;
-
-    let data_dir = state.data_dir.clone();
-    let ai_shared_dir = state.ai_shared_dir.clone();
-    let cancel_flag = Arc::clone(&state.ai_cancel_flag);
-    let logger = Arc::clone(&state.logger);
-
-    thread::spawn(move || {
-        logger.info(&format!(
-            "Starting AI transcriber runtime install (china_mirror={}, enable_cuda={}, ai_shared_dir={:?})",
-            options.use_china_mirror, options.enable_cuda, ai_shared_dir
-        ));
-        let emit_app = app.clone();
-        run_guarded_ai_task(
-            "install",
-            installing_guard,
-            Some(&logger),
-            move || {
-                let mut deferred_done_event: Option<AiProgressEvent> = None;
-                let result = install_runtime_with_shared(
-                    &data_dir,
-                    ai_shared_dir.as_deref(),
-                    &options,
-                    &cancel_flag,
-                    |ev| {
-                        // Hold terminal progress events until `ai_task_state` returns to IDLE.
-                        if ev.stage == "error" {
-                            // Error will be emitted as the final `done: true` event after guard drop.
-                        } else if ev.stage == "done" || ev.done {
-                            deferred_done_event = Some(ev);
-                        } else {
-                            let _ = app.emit("skyduet://ai-progress", &ev);
-                        }
-                    },
-                );
-
-                match result {
-                    Ok(status) => {
-                        if let Some(st) = app.try_state::<SharedAppState>() {
-                            st.logger.info(&format!(
-                                "AI transcriber runtime installed successfully (demucs={}, basic_pitch={}, onnx={}, gpu={})",
-                                status.has_demucs, status.has_basic_pitch, status.has_onnx, status.gpu_available
-                            ));
-                        }
-                        deferred_done_event
-                            .map(|mut ev| {
-                                ev.done = true;
-                                ev
-                            })
-                            .unwrap_or(AiProgressEvent {
-                                task: "install".to_string(),
-                                stage: "done".to_string(),
-                                progress: 100,
-                                message: status.message,
-                                done: true,
-                                error: None,
-                            })
-                    }
-                    Err(err) => {
-                        let err_msg = err.to_string();
-                        if let Some(st) = app.try_state::<SharedAppState>() {
-                            st.logger.warn(&format!(
-                                "AI transcriber install aborted/failed: {}",
-                                err_msg
-                            ));
-                        }
-                        AiProgressEvent {
-                            task: "install".to_string(),
-                            stage: "error".to_string(),
-                            progress: 0,
-                            message: err_msg.clone(),
-                            done: true,
-                            error: Some(err_msg),
-                        }
-                    }
-                }
-            },
-            move |final_event| {
-                let _ = emit_app.emit("skyduet://ai-progress", &final_event);
-            },
-        );
-    });
-
-    Ok("已启动 AI 扒谱插件后台安装任务".to_string())
-}
-
-fn spawn_audio_transcribe_task(
-    app: AppHandle,
-    input_audio_path: PathBuf,
-    title: String,
-    options: AiTranscribeOptions,
-    busy_guard: AiTaskStateGuard,
-) {
-    let state_ref = app.state::<SharedAppState>();
-    let data_dir = state_ref.data_dir.clone();
-    let ai_shared_dir = state_ref.ai_shared_dir.clone();
-    let cancel_flag = Arc::clone(&state_ref.ai_cancel_flag);
-    let logger = Arc::clone(&state_ref.logger);
-    state_ref.logger.info(&format!(
-        "Starting AI audio transcription: input='{}', title='{}', mode='{}', min_note_ms={}, min_vel={}",
-        input_audio_path.display(),
-        title,
-        options.mode,
-        options.min_note_ms,
-        options.min_vel
-    ));
-
-    thread::spawn(move || {
-        let emit_app = app.clone();
-        run_guarded_ai_task(
-            "transcribe",
-            busy_guard,
-            Some(&logger),
-            move || {
-                let cache_dir = data_dir.join("audio_cache");
-                let _ = fs::create_dir_all(&cache_dir);
-                let _ = prune_audio_cache_dir(
-                    &cache_dir,
-                    AUDIO_CACHE_MAX_ENTRIES,
-                    AUDIO_CACHE_MAX_TOTAL_BYTES,
-                    &[input_audio_path.as_path()],
-                );
-                let safe_stem = sanitize_cache_filename(&title);
-                let output_midi_path =
-                    cache_dir.join(format!("{}_{}.mid", now_epoch_millis(), safe_stem));
-
-                let _ = app.emit(
-                    "skyduet://ai-progress",
-                    &AiProgressEvent {
-                        task: "transcribe".to_string(),
-                        stage: "decoding".to_string(),
-                        progress: 2,
-                        message: format!("正在启动 AI 扒谱引擎：{}", title),
-                        done: false,
-                        error: None,
-                    },
-                );
-
-                let transcribe_res = run_transcribe_audio_with_shared(
-                    &data_dir,
-                    ai_shared_dir.as_deref(),
-                    &input_audio_path,
-                    &output_midi_path,
-                    &options,
-                    &cancel_flag,
-                    |ev| {
-                        // Hold terminal "done"/"error" events until MIDI is imported and `ai_task_state` returns to IDLE.
-                        if ev.stage == "error" {
-                            // Error will be emitted as the final `done: true` event after guard drop.
-                        } else if ev.stage == "done" || ev.done {
-                            let _ = app.emit(
-                                "skyduet://ai-progress",
-                                &AiProgressEvent {
-                                    task: "transcribe".to_string(),
-                                    stage: "importing".to_string(),
-                                    progress: 96,
-                                    message: "AI 扒谱完成，正在自动导入曲库并分析最优调性..."
-                                        .to_string(),
-                                    done: false,
-                                    error: None,
-                                },
-                            );
-                        } else {
-                            let _ = app.emit("skyduet://ai-progress", &ev);
-                        }
-                    },
-                );
-
-                let midi_path = match transcribe_res {
-                    Ok(p) => p,
-                    Err(err) => {
-                        let _ = prune_audio_cache_dir(
-                            &cache_dir,
-                            AUDIO_CACHE_MAX_ENTRIES,
-                            AUDIO_CACHE_MAX_TOTAL_BYTES,
-                            &[],
-                        );
-                        let err_msg = err.to_string();
-                        if let Some(st) = app.try_state::<SharedAppState>() {
-                            st.logger.warn(&format!(
-                                "AI audio transcription failed/cancelled: {}",
-                                err_msg
-                            ));
-                        }
-                        return AiProgressEvent {
-                            task: "transcribe".to_string(),
-                            stage: "error".to_string(),
-                            progress: 0,
-                            message: err_msg.clone(),
-                            done: true,
-                            error: Some(err_msg),
-                        };
-                    }
-                };
-
-                let import_result: Result<ProjectAnalysisResponse, String> = (|| {
-                    let bytes = fs::read(&midi_path)
-                        .map_err(|e| format!("读取 AI 生成 MIDI 文件失败: {}", e))?;
-                    let mut project = MidiImporter
-                        .import_bytes(&title, &bytes)
-                        .map_err(|e| format!("解析 AI 生成 MIDI 失败: {}", e))?;
-
-                    let key_info = find_optimal_major_key(&project.tracks);
-                    project.tuning.target_key = key_info.best_key;
-                    let highlights = recommend_highlights(&project, 3);
-                    if let Some(top) = highlights.first() {
-                        project.duet_clip.start_ms = top.start_ms;
-                        project.duet_clip.end_ms = top.end_ms;
-                    }
-
-                    let state = app.state::<SharedAppState>();
-                    analyze_and_store_new(&app, project, &state)
-                })();
-
-                let _ = prune_audio_cache_dir(
-                    &cache_dir,
-                    AUDIO_CACHE_MAX_ENTRIES,
-                    AUDIO_CACHE_MAX_TOTAL_BYTES,
-                    &[],
-                );
-
-                match import_result {
-                    Ok(analysis) => {
-                        if let Some(st) = app.try_state::<SharedAppState>() {
-                            st.logger.info(&format!(
-                                "AI transcribed audio imported into library: title='{}', tracks={}, best_key={}",
-                                analysis.project.meta.title,
-                                analysis.project.tracks.len(),
-                                analysis.best_key_name
-                            ));
-                        }
-                        AiProgressEvent {
-                            task: "transcribe".to_string(),
-                            stage: "done".to_string(),
-                            progress: 100,
-                            message: format!(
-                                "AI 扒谱完成：共导入 {} 轨（推荐 {} 大调）",
-                                analysis.project.tracks.len(),
-                                analysis.best_key_name
-                            ),
-                            done: true,
-                            error: None,
-                        }
-                    }
-                    Err(err_msg) => {
-                        if let Some(st) = app.try_state::<SharedAppState>() {
-                            st.logger.warn(&format!(
-                                "Failed to import AI-transcribed MIDI: {}",
-                                err_msg
-                            ));
-                        }
-                        AiProgressEvent {
-                            task: "transcribe".to_string(),
-                            stage: "error".to_string(),
-                            progress: 0,
-                            message: err_msg.clone(),
-                            done: true,
-                            error: Some(err_msg),
-                        }
-                    }
-                }
-            },
-            move |final_event| {
-                let _ = emit_app.emit("skyduet://ai-progress", &final_event);
-            },
-        );
-    });
-}
-
-#[tauri::command]
-async fn import_audio_base64(
-    app: AppHandle,
-    filename: String,
-    content_base64: String,
-    options: AiTranscribeOptions,
-    state: State<'_, SharedAppState>,
-) -> Result<String, String> {
-    if !is_supported_audio_ext(&filename) {
-        return Err(format!(
-            "不支持的音频格式: {}（支持 .mp3 / .wav / .flac / .m4a / .ogg）",
-            filename
-        ));
-    }
-    let st = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(content_base64)
-            .map_err(|e| format!("音频 base64 解码失败: {}", e))?;
-
-        let busy_guard = st.try_acquire_ai_state(AI_STATE_TRANSCRIBING, "导入音频")?;
-
-        let cache_dir = st.data_dir.join("audio_cache");
-        fs::create_dir_all(&cache_dir).map_err(|e| format!("创建音频缓存目录失败: {}", e))?;
-        let safe_name = sanitize_cache_filename(&filename);
-        let cached_path = cache_dir.join(format!("{}_{}", now_epoch_millis(), safe_name));
-        fs::write(&cached_path, bytes).map_err(|e| format!("写入音频缓存文件失败: {}", e))?;
-        let _ = prune_audio_cache_dir(
-            &cache_dir,
-            AUDIO_CACHE_MAX_ENTRIES,
-            AUDIO_CACHE_MAX_TOTAL_BYTES,
-            &[cached_path.as_path()],
-        );
-
-        let title = filename
-            .rsplit_once('.')
-            .map(|(stem, _)| stem.to_string())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "AI 扒谱音频".to_string());
-
-        spawn_audio_transcribe_task(app, cached_path, title.clone(), options, busy_guard);
-        Ok(format!("已开始 AI 音频扒谱：{}", title))
-    })
-    .await
-    .map_err(|e| format!("导入音频缓存任务执行异常: {}", e))?
-}
-
-#[tauri::command]
-async fn import_audio_path(
-    app: AppHandle,
-    file_path: String,
-    options: AiTranscribeOptions,
-    state: State<'_, SharedAppState>,
-) -> Result<String, String> {
-    let st = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let path = PathBuf::from(&file_path);
-        if !path.is_file() {
-            return Err(format!("音频文件不存在: {}", file_path));
-        }
-        if !is_supported_audio_ext(&file_path) {
-            return Err(format!(
-                "不支持的音频格式: {}（支持 .mp3 / .wav / .flac / .m4a / .ogg）",
-                file_path
-            ));
-        }
-        let busy_guard = st.try_acquire_ai_state(AI_STATE_TRANSCRIBING, "导入音频")?;
-
-        let title = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_string())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "AI 扒谱音频".to_string());
-
-        spawn_audio_transcribe_task(app, path, title.clone(), options, busy_guard);
-        Ok(format!("已开始 AI 音频扒谱：{}", title))
-    })
-    .await
-    .map_err(|e| format!("导入音频路径任务执行异常: {}", e))?
-}
-
-#[tauri::command]
-fn cancel_ai_task(state: State<'_, SharedAppState>) -> Result<(), String> {
-    state.ai_cancel_flag.store(true, Ordering::SeqCst);
-    log_warn_nonblocking(
-        &state.logger,
-        "IPC cancel_ai_task triggered: cancelling active AI task",
-    );
-    Ok(())
-}
-
-#[tauri::command]
-async fn uninstall_ai_transcriber(
-    state: State<'_, SharedAppState>,
-) -> Result<AiUninstallResult, String> {
-    let uninstall_guard = state.try_acquire_ai_state(AI_STATE_UNINSTALLING, "卸载")?;
-
-    let data_dir = state.data_dir.clone();
-    let ai_shared_dir = state.ai_shared_dir.clone();
-    let logger = Arc::clone(&state.logger);
-
-    tauri::async_runtime::spawn_blocking(move || {
-        let _guard = uninstall_guard;
-        logger.info(&format!(
-            "Uninstalling offline AI runtime (data_dir={}, ai_shared_dir={:?})",
-            data_dir.display(),
-            ai_shared_dir
-        ));
-        let mut result = uninstall_runtime_with_shared(&data_dir, ai_shared_dir.as_deref())
-            .map_err(|e| e.to_string())?;
-        let freed_cache = cleanup_audio_cache_dir(&data_dir);
-        result.freed_bytes = result.freed_bytes.saturating_add(freed_cache);
-        logger.info(&format!(
-            "Uninstalled offline AI runtime (freed_bytes={}, freed_audio_cache={}, runtime_dir={})",
-            result.freed_bytes, freed_cache, result.status.runtime_dir
-        ));
-        Ok(result)
-    })
-    .await
-    .map_err(|e| format!("卸载离线 AI 运行环境任务执行异常: {}", e))?
-}
-
-#[tauri::command]
-async fn open_ai_runtime_dir(state: State<'_, SharedAppState>) -> Result<(), String> {
-    let data_dir = state.data_dir.clone();
-    let ai_shared_dir = state.ai_shared_dir.clone();
-    let logger = Arc::clone(&state.logger);
-    tauri::async_runtime::spawn_blocking(move || {
-        let target_dir = plugin_root_dir_with_shared(&data_dir, ai_shared_dir.as_deref());
-        fs::create_dir_all(&target_dir).map_err(|e| format!("无法创建离线 AI 运行目录: {}", e))?;
-        #[cfg(target_os = "windows")]
-        {
-            std::process::Command::new("explorer")
-                .arg(&target_dir)
-                .spawn()
-                .map_err(|e| format!("无法打开离线 AI 运行目录: {}", e))?;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            std::process::Command::new("open")
-                .arg(&target_dir)
-                .spawn()
-                .map_err(|e| format!("无法打开离线 AI 运行目录: {}", e))?;
-        }
-        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-        {
-            std::process::Command::new("xdg-open")
-                .arg(&target_dir)
-                .spawn()
-                .map_err(|e| format!("无法打开离线 AI 运行目录: {}", e))?;
-        }
-        logger.info(&format!("Opened AI runtime dir: {}", target_dir.display()));
-        Ok(())
-    })
-    .await
-    .map_err(|e| format!("打开离线 AI 目录任务执行异常: {}", e))?
-}
-
 struct BoxedKeyDriver(Box<dyn skyduet_platform::driver::KeyOutputDriver>);
 
 impl skyduet_platform::driver::KeyOutputDriver for BoxedKeyDriver {
@@ -4868,7 +4113,7 @@ pub fn run() {
                 .unwrap_or_else(|_| PathBuf::from("./skyduet_data"));
             let data_dir =
                 resolve_app_data_dir(std::env::var_os("SKYDUET_DATA_DIR"), default_data_dir);
-            let state = SharedAppState::with_ai_shared_dir(data_dir, default_shared_ai_root());
+            let state = SharedAppState::new(data_dir);
 
             let mut registered_count = 0usize;
             let mut statuses = Vec::with_capacity(default_global_shortcuts().len());
@@ -5005,13 +4250,6 @@ pub fn run() {
             get_data_dir_path,
             open_data_dir,
             test_key_sequence,
-            get_ai_transcriber_status,
-            install_ai_transcriber,
-            uninstall_ai_transcriber,
-            open_ai_runtime_dir,
-            import_audio_base64,
-            import_audio_path,
-            cancel_ai_task,
         ])
         .run(tauri::generate_context!())
         .expect("error while running SkyDuet desktop application");
@@ -5020,6 +4258,13 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn now_epoch_millis() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    }
 
     #[test]
     fn test_default_global_shortcuts_unique_and_complete() {
@@ -5050,22 +4295,6 @@ mod tests {
         assert!(state.live_active_keys.lock().unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_sanitize_cache_filename_strips_traversal_and_illegal_chars() {
-        assert_eq!(
-            sanitize_cache_filename("../../evil:song?.mp3"),
-            "evil_song_.mp3"
-        );
-        assert_eq!(
-            sanitize_cache_filename("My Song (Live).wav"),
-            "My Song (Live).wav"
-        );
-        assert_eq!(
-            sanitize_cache_filename("光遇合奏曲.flac"),
-            "光遇合奏曲.flac"
-        );
     }
 
     #[test]
@@ -5240,26 +4469,41 @@ mod tests {
     }
 
     #[test]
-    fn test_shared_app_state_with_ai_shared_dir_isolation() {
-        let base = std::env::temp_dir().join(format!(
-            "skyduet_desktop_ai_shared_test_{}",
+    fn test_legacy_audio_ai_skyduet_project_loads_and_analyzes_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_legacy_audio_ai_{}",
             now_epoch_millis()
         ));
-        let _ = fs::remove_dir_all(&base);
-        let data_dir = base.join("app_data");
-        let shared_dir = base.join("SkyDuet-AI");
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
 
-        let isolated = SharedAppState::new(data_dir.clone());
-        assert!(isolated.ai_shared_dir.is_none());
+        let bytes = build_demo_midi_bytes();
+        let mut legacy_project = MidiImporter.import_bytes("Legacy AI Song", &bytes).unwrap();
+        legacy_project.meta.source_type = "audio_ai".to_string();
 
-        let with_shared =
-            SharedAppState::with_ai_shared_dir(data_dir.clone(), Some(shared_dir.clone()));
-        assert_eq!(
-            with_shared.ai_shared_dir.as_deref(),
-            Some(shared_dir.as_path())
-        );
+        // Save as historical `.skyduet` JSON on disk and verify smooth reload + analysis (NG-6)
+        let saved_meta = state
+            .project_store
+            .save_project(Some("legacy_ai_01"), &legacy_project, "C")
+            .expect("legacy audio_ai project must persist");
+        assert_eq!(saved_meta.source_type, "audio_ai");
 
-        let _ = fs::remove_dir_all(&base);
+        let reloaded = state
+            .project_store
+            .load_project("legacy_ai_01")
+            .expect("legacy audio_ai project must deserialize cleanly");
+        assert_eq!(reloaded.meta.source_type, "audio_ai");
+        assert_eq!(reloaded.meta.title, "Legacy AI Song");
+        assert!(!reloaded.tracks.is_empty());
+
+        let analysis =
+            analyze_project_for_state(reloaded, Some("legacy_ai_01".to_string()), &state)
+                .expect("legacy audio_ai project must analyze cleanly");
+        assert_eq!(analysis.project.meta.source_type, "audio_ai");
+        assert!(!analysis.mapped_tracks.is_empty());
+        assert!(analysis.best_hit_rate > 0.0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5447,7 +4691,6 @@ mod tests {
             "toggle_pause_cmd",       // instant atomic pause toggle + short memory lock
             "emergency_stop_cmd",     // instant atomic stop + memory reset + non-blocking log
             "cancel_update_download", // instant atomic cancel flag + non-blocking log
-            "cancel_ai_task",         // instant atomic cancel flag + non-blocking log
         ]
         .into_iter()
         .collect();
@@ -5493,8 +4736,8 @@ mod tests {
         }
 
         assert!(
-            parsed_commands.len() >= 60,
-            "Reverse audit parser expected >= 60 #[tauri::command] items, found {}",
+            parsed_commands.len() >= 55,
+            "Reverse audit parser expected >= 55 #[tauri::command] items, found {}",
             parsed_commands.len()
         );
 
@@ -6200,161 +5443,6 @@ mod tests {
     }
 
     #[test]
-    fn test_run_guarded_ai_task_releases_flag_before_final_done_emit() {
-        // 1. Success path: state is TRANSCRIBING during work, guaranteed IDLE when `done: true` is observed.
-        let ai_state = Arc::new(AtomicU8::new(AI_STATE_TRANSCRIBING));
-        let mut observed_state_during_work = AI_STATE_IDLE;
-        let mut observed_state_at_done_emit = AI_STATE_TRANSCRIBING;
-        let mut observed_event: Option<AiProgressEvent> = None;
-
-        let state_in_work = Arc::clone(&ai_state);
-        let state_in_emit = Arc::clone(&ai_state);
-        run_guarded_ai_task(
-            "transcribe",
-            AiTaskStateGuard {
-                state: Arc::clone(&ai_state),
-                expected_state: AI_STATE_TRANSCRIBING,
-            },
-            None,
-            || {
-                observed_state_during_work = state_in_work.load(Ordering::SeqCst);
-                AiProgressEvent {
-                    task: "transcribe".to_string(),
-                    stage: "done".to_string(),
-                    progress: 100,
-                    message: "AI 扒谱完成".to_string(),
-                    done: true,
-                    error: None,
-                }
-            },
-            |ev| {
-                observed_state_at_done_emit = state_in_emit.load(Ordering::SeqCst);
-                observed_event = Some(ev);
-            },
-        );
-
-        assert_eq!(
-            observed_state_during_work, AI_STATE_TRANSCRIBING,
-            "state must remain TRANSCRIBING while task work is executing"
-        );
-        assert_eq!(
-            observed_state_at_done_emit, AI_STATE_IDLE,
-            "state must already be IDLE BEFORE final done:true event is emitted (Issue #38 & #54)"
-        );
-        assert_eq!(ai_state.load(Ordering::SeqCst), AI_STATE_IDLE);
-        assert!(observed_event
-            .as_ref()
-            .is_some_and(|e| e.done && e.error.is_none()));
-
-        // 2. Error / cancel path: state is also guaranteed IDLE when error `done: true` is emitted.
-        let install_state = Arc::new(AtomicU8::new(AI_STATE_INSTALLING));
-        let mut observed_installing_at_error_emit = AI_STATE_INSTALLING;
-        let state_in_err_emit = Arc::clone(&install_state);
-        run_guarded_ai_task(
-            "install",
-            AiTaskStateGuard {
-                state: Arc::clone(&install_state),
-                expected_state: AI_STATE_INSTALLING,
-            },
-            None,
-            || AiProgressEvent {
-                task: "install".to_string(),
-                stage: "error".to_string(),
-                progress: 0,
-                message: "cancelled".to_string(),
-                done: true,
-                error: Some("cancelled".to_string()),
-            },
-            |ev| {
-                assert!(ev.done);
-                assert_eq!(ev.error.as_deref(), Some("cancelled"));
-                observed_installing_at_error_emit = state_in_err_emit.load(Ordering::SeqCst);
-            },
-        );
-        assert_eq!(
-            observed_installing_at_error_emit, AI_STATE_IDLE,
-            "install state must be IDLE BEFORE error done:true event is emitted"
-        );
-        assert_eq!(install_state.load(Ordering::SeqCst), AI_STATE_IDLE);
-
-        // 3. Panic path (Issue #54): catches panic, releases state to IDLE BEFORE emitting
-        //    synthesized terminal error event (`done: true, stage: "error", error: Some(...)`).
-        let panic_state = Arc::new(AtomicU8::new(AI_STATE_TRANSCRIBING));
-        let mut state_at_panic_emit = AI_STATE_TRANSCRIBING;
-        let mut panic_event: Option<AiProgressEvent> = None;
-        let state_in_panic_emit = Arc::clone(&panic_state);
-        run_guarded_ai_task(
-            "transcribe",
-            AiTaskStateGuard {
-                state: Arc::clone(&panic_state),
-                expected_state: AI_STATE_TRANSCRIBING,
-            },
-            None,
-            || -> AiProgressEvent { panic!("simulated worker panic") },
-            |ev| {
-                state_at_panic_emit = state_in_panic_emit.load(Ordering::SeqCst);
-                panic_event = Some(ev);
-            },
-        );
-        assert_eq!(
-            state_at_panic_emit, AI_STATE_IDLE,
-            "state must be IDLE BEFORE terminal panic event is emitted"
-        );
-        assert_eq!(panic_state.load(Ordering::SeqCst), AI_STATE_IDLE);
-        let ev = panic_event.expect("panic must synthesize and emit terminal error event");
-        assert!(ev.done);
-        assert_eq!(ev.task, "transcribe");
-        assert_eq!(ev.stage, "error");
-        assert!(ev
-            .error
-            .as_deref()
-            .is_some_and(|m| m.contains("simulated worker panic")));
-    }
-
-    #[test]
-    fn test_ai_background_tasks_release_guard_before_done_emit_contract() {
-        let src = include_str!("lib.rs");
-        let runtime_src = src
-            .split("#[cfg(test)]")
-            .next()
-            .expect("lib.rs must contain #[cfg(test)]");
-
-        let install_start = runtime_src
-            .find("fn install_ai_transcriber(")
-            .expect("install_ai_transcriber must exist");
-        let transcribe_start = runtime_src
-            .find("fn spawn_audio_transcribe_task(")
-            .expect("spawn_audio_transcribe_task must exist");
-        let import_b64_start = runtime_src
-            .find("async fn import_audio_base64(")
-            .expect("import_audio_base64 must exist");
-
-        let install_src = &runtime_src[install_start..transcribe_start];
-        let transcribe_src = &runtime_src[transcribe_start..import_b64_start];
-
-        assert!(
-            install_src.contains("run_guarded_ai_task("),
-            "install_ai_transcriber must release ai_task_state via run_guarded_ai_task before final emit"
-        );
-        assert!(
-            install_src.contains("deferred_done_event"),
-            "install_ai_transcriber must defer install_runtime_with_shared's done:true event until after guard drop"
-        );
-        assert!(
-            transcribe_src.contains("run_guarded_ai_task("),
-            "spawn_audio_transcribe_task must release ai_task_state via run_guarded_ai_task before final emit"
-        );
-        assert!(
-            !install_src.contains("let _guard = AtomicFlagGuard("),
-            "install_ai_transcriber must not hold _guard across done:true emit"
-        );
-        assert!(
-            !transcribe_src.contains("let _guard = busy_guard;"),
-            "spawn_audio_transcribe_task must not hold _guard across done:true emit"
-        );
-    }
-
-    #[test]
     fn test_playback_run_token_isolation_prevents_old_run_clobbering_new_run() {
         let dir = std::env::temp_dir().join(format!(
             "skyduet_desktop_run_token_test_{}",
@@ -6824,13 +5912,6 @@ mod tests {
         assert!(
             update_src.contains("run_guarded_update_task("),
             "download_and_install_update must release update_running via run_guarded_update_task before final emit"
-        );
-
-        // AI command entry points must delegate cancel flag reset exclusively to try_acquire_ai_state
-        assert_eq!(
-            runtime_src.matches("ai_cancel_flag.store(false").count(),
-            1,
-            "only try_acquire_ai_state may clear ai_cancel_flag after checking app_shutting_down"
         );
 
         let ensure_start = runtime_src
@@ -7410,7 +6491,6 @@ mod tests {
         state.mark_shutting_down("unit test unified shutdown");
         assert!(state.app_shutting_down.load(Ordering::SeqCst));
         assert!(state.hotkey_shutdown.load(Ordering::SeqCst));
-        assert!(state.ai_cancel_flag.load(Ordering::SeqCst));
         assert!(state.update_cancel.load(Ordering::SeqCst));
         assert!(state.sampler_cancel_flag.load(Ordering::SeqCst));
         assert!(state.stop_flag.load(Ordering::SeqCst));
@@ -7499,127 +6579,6 @@ mod tests {
                 }
             }
         }
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_issue_54_ai_state_machine_mutex_and_audio_cache_pruning() {
-        let dir = std::env::temp_dir().join(format!(
-            "skyduet_desktop_issue54_ai_test_{}",
-            now_epoch_millis()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        let state = SharedAppState::new(dir.clone());
-
-        // 1. Single AtomicU8 state machine enforces strict mutual exclusion across all 3 active states
-        assert_eq!(state.ai_task_state.load(Ordering::SeqCst), AI_STATE_IDLE);
-        for active_state in [
-            AI_STATE_INSTALLING,
-            AI_STATE_TRANSCRIBING,
-            AI_STATE_UNINSTALLING,
-        ] {
-            let guard = state
-                .try_acquire_ai_state(active_state, "测试")
-                .expect("acquire from IDLE must succeed");
-            assert_eq!(state.ai_task_state.load(Ordering::SeqCst), active_state);
-
-            for other in [
-                AI_STATE_INSTALLING,
-                AI_STATE_TRANSCRIBING,
-                AI_STATE_UNINSTALLING,
-            ] {
-                assert_eq!(
-                    state.try_acquire_ai_state(other, "测试").err(),
-                    Some(ai_state_busy_error(active_state, "测试")),
-                    "state {} must block concurrent acquisition of state {}",
-                    active_state,
-                    other
-                );
-            }
-            drop(guard);
-            assert_eq!(state.ai_task_state.load(Ordering::SeqCst), AI_STATE_IDLE);
-        }
-
-        // 2. prune_audio_cache_dir trims by count & byte budget while keeping newest + explicitly protected files
-        let cache_dir = dir.join("audio_cache");
-        fs::create_dir_all(&cache_dir).unwrap();
-
-        // Create 6 files (1000 bytes each), sleeping slightly or relying on deterministic name tie-break
-        // to make f_00 oldest and f_05 newest.
-        let mut files = Vec::new();
-        for i in 0..6usize {
-            let p = cache_dir.join(format!("f_{:02}.mp3", i));
-            fs::write(&p, vec![i as u8; 1000]).unwrap();
-            files.push(p);
-            thread::sleep(Duration::from_millis(15));
-        }
-
-        // Add a nested subdirectory and (on Unix) a symlink inside cache_dir to ensure both are skipped safely
-        let nested_dir = cache_dir.join("nested_subdir");
-        fs::create_dir_all(&nested_dir).unwrap();
-        let external_same_name_dir = dir.join("external_audio");
-        fs::create_dir_all(&external_same_name_dir).unwrap();
-        let external_f01 = external_same_name_dir.join("f_01.mp3");
-        fs::write(&external_f01, b"external").unwrap();
-        #[cfg(unix)]
-        let symlink_path = {
-            let link = cache_dir.join("keep_link.mp3");
-            std::os::unix::fs::symlink(&external_f01, &link).unwrap();
-            link
-        };
-
-        // Protect oldest file `f_00.mp3` (inside cache_dir) AND pass an unrelated external file
-        // with the same basename `f_01.mp3` (must NOT protect `cache_dir/f_01.mp3`!).
-        // Cap at max_entries=3 and max_total_bytes=3500:
-        // Remaining should be: f_00 (kept), f_04, f_05 (newest); f_01, f_02, f_03 pruned (3000 bytes freed)!
-        let freed = prune_audio_cache_dir(
-            &cache_dir,
-            3,
-            3_500,
-            &[files[0].as_path(), external_f01.as_path()],
-        );
-        assert_eq!(freed, 3000);
-        assert!(
-            files[0].is_file(),
-            "explicitly kept active file must survive"
-        );
-        assert!(
-            !files[1].exists(),
-            "old unkept cache_dir/f_01 must be pruned even when external path shares basename"
-        );
-        assert!(!files[2].exists(), "old unkept f_02 must be pruned");
-        assert!(!files[3].exists(), "old unkept f_03 must be pruned");
-        assert!(files[4].is_file(), "recent f_04 must survive");
-        assert!(files[5].is_file(), "newest f_05 must survive");
-        assert!(nested_dir.is_dir(), "subdirectories must be skipped");
-        assert!(
-            external_f01.is_file(),
-            "external files must remain untouched"
-        );
-        #[cfg(unix)]
-        assert!(
-            fs::symlink_metadata(&symlink_path)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false),
-            "symlinks inside cache_dir must be skipped, not removed or followed"
-        );
-
-        // Now enforce a strict byte budget (1500 bytes, max_entries=10, no keep_paths):
-        // Oldest remaining (f_00, f_04) should be pruned so only f_05 (1000 bytes) remains!
-        let freed_bytes_budget = prune_audio_cache_dir(&cache_dir, 10, 1_500, &[]);
-        assert_eq!(freed_bytes_budget, 2000);
-        assert!(!files[0].exists());
-        assert!(!files[4].exists());
-        assert!(files[5].is_file());
-
-        // 3. cleanup_audio_cache_dir removes audio_cache/ completely while preserving sibling user files
-        let settings_file = dir.join("settings.json");
-        fs::write(&settings_file, b"{}").unwrap();
-        let freed_uninstall = cleanup_audio_cache_dir(&dir);
-        assert_eq!(freed_uninstall, 1000);
-        assert!(!cache_dir.exists());
-        assert!(settings_file.is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -7779,43 +6738,6 @@ mod tests {
                 "capabilities/default.json must include permission '{required_permission}', got: {permissions:?}"
             );
         }
-    }
-
-    #[test]
-    fn test_issue_67_ai_acquisition_rejected_during_shutdown_and_keeps_cancel_flag() {
-        let dir = std::env::temp_dir().join(format!(
-            "skyduet_desktop_issue67_ai_shutdown_{}",
-            now_epoch_millis()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        let state = SharedAppState::new(dir.clone());
-
-        state.mark_shutting_down("issue #67 shutdown test");
-        assert!(state.app_shutting_down.load(Ordering::SeqCst));
-        assert!(state.ai_cancel_flag.load(Ordering::SeqCst));
-
-        for (target_state, action) in [
-            (AI_STATE_INSTALLING, "安装"),
-            (AI_STATE_TRANSCRIBING, "导入音频"),
-            (AI_STATE_UNINSTALLING, "卸载"),
-        ] {
-            let err = state
-                .try_acquire_ai_state(target_state, action)
-                .err()
-                .expect("AI task acquisition must fail once app_shutting_down is true");
-            assert_eq!(err, "应用正在退出，无法启动离线 AI 任务");
-            assert_eq!(
-                state.ai_task_state.load(Ordering::SeqCst),
-                AI_STATE_IDLE,
-                "failed shutdown acquisition must keep ai_task_state IDLE"
-            );
-            assert!(
-                state.ai_cancel_flag.load(Ordering::SeqCst),
-                "failed shutdown acquisition must NEVER clear ai_cancel_flag"
-            );
-        }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -8002,7 +6924,6 @@ mod tests {
         // Active tasks were cleanly quiesced...
         assert_eq!(*state.playback_state.lock().unwrap(), PlaybackState::Idle);
         assert!(state.live_active_keys.lock().unwrap().is_empty());
-        assert!(state.ai_cancel_flag.load(Ordering::SeqCst));
         assert!(state.sampler_cancel_flag.load(Ordering::SeqCst));
         // ...but irreversible shutdown flags MUST remain false so the live app stays usable!
         assert!(
@@ -8015,9 +6936,6 @@ mod tests {
         );
         assert!(ensure_overlay_allowed(&state).is_ok());
         assert!(state.try_acquire_sampler().is_ok());
-        assert!(state
-            .try_acquire_ai_state(AI_STATE_TRANSCRIBING, "重试")
-            .is_ok());
 
         // 2. Subsequent successful spawn() latches both app_shutting_down & hotkey_shutdown to true
         let ok_events = std::cell::RefCell::new(Vec::new());
@@ -8037,9 +6955,6 @@ mod tests {
         assert!(state.app_shutting_down.load(Ordering::SeqCst));
         assert!(state.hotkey_shutdown.load(Ordering::SeqCst));
         assert!(ensure_overlay_allowed(&state).is_err());
-        assert!(state
-            .try_acquire_ai_state(AI_STATE_INSTALLING, "安装")
-            .is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

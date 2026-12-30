@@ -6,7 +6,7 @@ A desktop auto-player and solo Shared Memory multi-track duet assistant for *Sky
 
 ## Key Features
 
-- **Offline AI Audio-to-Multi-Track MIDI (V2 Sidecar)**: Drop `.mp3`, `.wav`, `.flac`, `.m4a`, or `.ogg` files directly into the Library. Powered by free, local open-source models (Demucs 4-stem separation + Basic Pitch ONNX transcription + 3-band drum onset detection + Sky note filtering), SkyDuet generates standard multi-track `.mid` files with a Channel 10 drum track—all offline. The main installer stays lightweight, with one-click isolated setup (including optional mirror and CUDA support) in Settings.
+- **Multi-Format Score Import & External AI Arrangement**: Drop standard MIDI (`.mid` / `.midi`), Sky Studio sheets (`.json` / `.txt`), or `.skyduet` projects directly into the Library. High-quality transcription and multi-track arrangement connect via external AI Agent workflows, paired with Studio's `.skyduet` path copy and safe hot-reload from disk. Legacy `audio_ai` projects remain fully readable and playable (if you previously installed the legacy offline AI environment, you may manually delete `%LOCALAPPDATA%\SkyDuet-AI` to reclaim disk space; SkyDuet never deletes it silently).
 - **37 Built-In Playable Sky Instruments with In-Game Icons**: Ships with range and sustain profiles plus bundled in-game icons (attributed in `THIRD_PARTY_NOTICES.md`) for all 37 playable Sky instruments, along with runtime custom instrument registration, custom local icon upload, and an 8-key drum pad calibration wizard. On Windows, the WASAPI Loopback Auto-Sampler records each key from your own in-game instruments, and local audition automatically prefers your recorded samples.
 - **Dual Play Modes**: Switch seamlessly between **Public Solo** (no duration limit; melody-first mixdown to a single 15-key track) and **Shared Memory Duets** (configurable 60s / 30s recording window for layered solo overdubs).
 - **Lossless Track Arrangement & Melody-to-Drum**: The `.skyduet` v1.1 format separates original `sourceNotes` from dynamic mapping rules. Split, duplicate, merge, or delete tracks freely, and hot-swap between 4 mapping modes: `melody_15key`, `pitched_8key`, `gm_drum_8key`, and `melody_to_drum_8key` (play a full melody line on an 8-key drum).
@@ -18,7 +18,7 @@ A desktop auto-player and solo Shared Memory multi-track duet assistant for *Sky
 ## Security & Privacy
 
 - **No Memory Reading or Injection**: Operates strictly through OS-level keyboard input simulation and audio loopback without touching game memory or game files.
-- **Offline Local AI Processing**: The V2 audio stem-separation and transcription pipeline runs locally in an isolated environment without uploading your audio or score files.
+- **Local-First Processing**: Score parsing, track arrangement, and local audition run entirely on your machine without uploading your scores or projects.
 - **Automatic Path & Token Redaction**: Diagnostic reports automatically redact local user directories to `%USERPROFILE%` / `$HOME`, along with GitHub tokens and Bearer credentials.
 - **Isolated Secret Storage**: The optional GitHub Fine-grained PAT is saved exclusively in a standalone `github_token.secret` file under the data directory, not written to `settings.json` or runtime logs.
 
@@ -32,18 +32,15 @@ sky-duet/
 ├── crates/
 │   ├── skyduet-core/      # OS-agnostic pure Rust engine (arrangement, transposition, highlights, DSP, offline WAV synth)
 │   └── skyduet-platform/  # Cross-platform scheduler, SafeKeyGuard, Auto-Sampler, and Windows SendInput/WASAPI drivers
-├── plugins/
-│   └── audio-transcriber/ # Offline AI stem-separation & transcription Sidecar scripts and unit tests
 └── apps/desktop/          # Tauri 2 + React desktop workbench and 3-state in-game overlay
 ```
 
 ## Development & Running Locally
 
-### 1. Run Core, Platform & Offline Plugin Tests (macOS / Windows)
+### 1. Run Core & Platform Tests (macOS / Windows)
 
 ```bash
 cargo test --workspace
-python3 -m unittest discover -s plugins/audio-transcriber/tests -v
 ```
 
 ### 2. Test Any MIDI / Sky JSON via CLI and Render Offline Audition WAV
@@ -69,4 +66,4 @@ Run `cd apps/desktop && pnpm tauri build` on Windows 10/11, or push a `v*` tag /
 ## Collaboration & GitHub Issue Workflow
 
 - All features and bug fixes start from a GitHub Issue: post a diagnosis plan for maintainer confirmation before implementation, and link commits or PRs with `Closes #<N>`.
-- Before opening a PR, run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `python3 -m unittest discover -s plugins/audio-transcriber/tests -v`, and `cd apps/desktop && pnpm build`. See [CONTRIBUTING.en.md](CONTRIBUTING.en.md) for full guidelines.
+- Before opening a PR, run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cd apps/desktop && pnpm build`. See [CONTRIBUTING.en.md](CONTRIBUTING.en.md) for full guidelines.
