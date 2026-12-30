@@ -2418,15 +2418,19 @@ fn build_project_analysis(
         mapped_tracks.push(rep);
     }
 
-    let track_refs: Vec<&Track> = project.tracks.iter().collect();
-    let solo_track = solo_mixdown(&track_refs, 4, 35);
-    let solo_rep = map_track(
-        &solo_track,
-        &solo_inst,
-        &project.tuning,
-        project.meta.bpm,
-        gap_ms,
-    );
+    let solo_mixdown_report = if project.tracks.len() > 1 {
+        let track_refs: Vec<&Track> = project.tracks.iter().collect();
+        let solo_track = solo_mixdown(&track_refs, 4, 35);
+        Some(map_track(
+            &solo_track,
+            &solo_inst,
+            &project.tuning,
+            project.meta.bpm,
+            gap_ms,
+        ))
+    } else {
+        None
+    };
 
     Ok(ProjectAnalysisResponse {
         project,
@@ -2438,7 +2442,7 @@ fn build_project_analysis(
         anchor_track_id: anchor.as_ref().map(|(id, _)| id.clone()),
         anchor_time_ms: anchor.as_ref().map(|(_, t)| *t),
         mapped_tracks,
-        solo_mixdown_report: Some(solo_rep),
+        solo_mixdown_report,
     })
 }
 
@@ -4502,6 +4506,104 @@ mod tests {
         assert_eq!(analysis.project.meta.source_type, "audio_ai");
         assert!(!analysis.mapped_tracks.is_empty());
         assert!(analysis.best_hit_rate > 0.0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_single_track_solo_project_skips_mixdown_and_preserves_sustain() {
+        use skyduet_core::model::{
+            AccidentalPolicy, DuetClip, MappingMode, PlayMode, ProjectMeta, SourceKind, SourceNote,
+            TrackMapping, TrackRole, TuningConfig, SCHEMA_VERSION,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_single_track_solo_sustain_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+
+        let violin_track = Track {
+            id: "track_violin".to_string(),
+            name: "Violin Lead".to_string(),
+            source_kind: SourceKind::Pitched,
+            role: TrackRole::Melody,
+            record_order: 1,
+            is_anchor_track: true,
+            muted: false,
+            mapping: TrackMapping {
+                mode: MappingMode::Melody15Key,
+                target_instrument_id: "violin_triumph".to_string(),
+                octave_shift: 0,
+                drum_simplify_level: None,
+                drum_map: None,
+                melody_to_drum_strategy: None,
+            },
+            source_notes: vec![
+                SourceNote {
+                    time_ms: 0,
+                    duration_ms: 900,
+                    midi: Some(60),
+                    gm_drum: None,
+                    velocity: 100,
+                },
+                SourceNote {
+                    time_ms: 1000,
+                    duration_ms: 1200,
+                    midi: Some(64),
+                    gm_drum: None,
+                    velocity: 96,
+                },
+            ],
+        };
+
+        let single_project = SkyDuetProject {
+            schema_version: SCHEMA_VERSION.to_string(),
+            meta: ProjectMeta {
+                title: "Single Violin Solo".to_string(),
+                source_type: "midi".to_string(),
+                bpm: 120.0,
+                duration_ms: 2500,
+            },
+            play_mode: PlayMode::Solo,
+            tuning: TuningConfig {
+                target_key: 0,
+                accidental_policy: AccidentalPolicy::NearestDiatonic,
+            },
+            duet_clip: DuetClip::default_for_duration(2500),
+            tracks: vec![violin_track.clone()],
+        };
+
+        let single_analysis = build_project_analysis(single_project.clone(), &state)
+            .expect("single-track solo analysis must succeed");
+        assert!(
+            single_analysis.solo_mixdown_report.is_none(),
+            "single-track project must not emit a fake piano_standard solo_mixdown_report"
+        );
+        assert_eq!(single_analysis.mapped_tracks.len(), 1);
+        let violin_report = &single_analysis.mapped_tracks[0];
+        assert_eq!(violin_report.instrument_id, "violin_triumph");
+        assert_eq!(violin_report.events.len(), 2);
+        assert_eq!(violin_report.events[0].duration_ms, 900);
+        assert_eq!(violin_report.events[1].duration_ms, 1200);
+
+        // Multi-track solo project still generates solo_mixdown_report
+        let mut second_track = violin_track;
+        second_track.id = "track_harmony".to_string();
+        second_track.name = "Harmony".to_string();
+        second_track.role = TrackRole::Harmony;
+        second_track.is_anchor_track = false;
+        second_track.record_order = 2;
+
+        let mut multi_project = single_project;
+        multi_project.tracks.push(second_track);
+        let multi_analysis = build_project_analysis(multi_project, &state)
+            .expect("multi-track solo analysis must succeed");
+        let mixdown = multi_analysis
+            .solo_mixdown_report
+            .expect("multi-track project must still generate solo_mixdown_report");
+        assert!(mixdown.mapped_notes > 0);
 
         let _ = fs::remove_dir_all(&dir);
     }
