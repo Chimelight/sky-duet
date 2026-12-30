@@ -256,7 +256,9 @@ jobs:
                 const holdsNeedsDiagnosis =
                   role === "maintainer" &&
                   !existingLabels.has("triage: ready") &&
-                  !existingLabels.has("complexity: low");
+                  !existingLabels.has("complexity: low") &&
+                  !existingLabels.has("duplicate") &&
+                  !existingLabels.has("wontfix");
 
                 if (!result.ok && holdsNeedsDiagnosis) {
                   labelsToAdd.push("triage: needs-diagnosis");
