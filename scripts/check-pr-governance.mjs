@@ -45,7 +45,8 @@ const HIGH_CONFIDENCE_CODENAME_RULES = Object.freeze([
   {
     id: 'temp-pr-plan',
     label: 'temporary PR plan code (PR-<UPPER> / PR <UPPER> / PR-<1-2 digits>)',
-    regex: /(?<![A-Za-z0-9_])PR(?:-[A-Z]| [A-Z]|-\d{1,2})(?![A-Za-z0-9_])/g,
+    regex:
+      /(?<![A-Za-z0-9_])PR(?:(?:-[A-Z]|-\d{1,2})(?![A-Za-z0-9_])| [A-HJ-Z](?![A-Za-z0-9_/]))/g,
   },
   {
     id: 'composite-breakdown',
@@ -55,7 +56,8 @@ const HIGH_CONFIDENCE_CODENAME_RULES = Object.freeze([
   {
     id: 'en-session-agent-codename',
     label: 'multi-agent session/worker codename',
-    regex: /(?<![A-Za-z0-9_-])(?:[Ss]ession|[Aa]gent)[ \t-]+(?:[A-Z]|\d{1,2})(?![A-Za-z0-9_])/g,
+    regex:
+      /(?<![A-Za-z0-9_-])(?:[Ss]ession|[Aa]gent)(?:-(?:[A-Z]|\d{1,2})(?![A-Za-z0-9_])|[ \t]+(?:[A-HJ-Z](?![A-Za-z0-9_/])|\d{1,2}(?![A-Za-z0-9_])))/g,
   },
   {
     id: 'en-sprint-codename',
@@ -758,22 +760,22 @@ function runSelfTest() {
       },
     },
     {
-      name: 'hard-block case-sensitive temporary PR plan codes (PR-A, PR B, PR-12) without blocking PR #70 or lowercase',
+      name: 'hard-block case-sensitive temporary PR plan codes (PR-A, PR B, PR-12) without blocking PR #70, lowercase, PR I, or PR A/B',
       run: () => {
         const blocked = validatePrGovernance({
-          prTitle: 'ci: 对齐 PR-A 门禁',
+          prTitle: 'ci: 对齐 PR-A/PR-B 与 PR-I 门禁',
           prBody: '依赖 PR B 与 PR-12 的前置调整',
           commits: [],
         });
         const allowed = validatePrGovernance({
           prTitle: 'ci: 同步 PR #70 后的治理校验',
           prBody:
-            'PR Squash Merge 与 PR CI 均保持兼容；允许 pr-a、pr-1、PR 70、PR_TITLE、probe_cache。',
+            'PR Squash Merge 与 PR CI 均保持兼容；The PR I opened yesterday fixes the issue. 在 PR A/B 对比测试中验证通过；允许 pr-a、pr-1、PR 70、PR_TITLE、probe_cache。',
           commits: [],
         });
         return (
           blocked.ok === false &&
-          blocked.codenameFindings.errors.length === 3 &&
+          blocked.codenameFindings.errors.length === 5 &&
           allowed.ok === true &&
           allowed.warnings.length === 0
         );
@@ -812,7 +814,7 @@ function runSelfTest() {
         const allowed = validatePrGovernance({
           prTitle: 'ci: 强化公开文本内部代号检查',
           prBody:
-            '本校验用于拦截内部批次代号、波次编号与多会话代号。In this session a user can open Agent Marketplace, keep 当前会话 active, set user-agent 2, or wrap wave\n2 across lines.',
+            '本校验用于拦截内部批次代号、波次编号与多会话代号。In this session a user can open Agent Marketplace, keep 当前会话 active, set user-agent 2, or wrap wave\n2 across lines. In the session I tested on Windows, it crashed. The agent I ran caught a race condition. Session A/B comparison passed.',
           commits: [],
         });
         return (
