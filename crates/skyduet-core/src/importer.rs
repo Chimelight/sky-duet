@@ -281,26 +281,60 @@ fn tick_to_ms(tick: u64, tempo_map: &[TempoPoint], ticks_per_beat: f64) -> u64 {
     ms.round().max(0.0) as u64
 }
 
+fn median_midi_pitch(notes: &[SourceNote]) -> f64 {
+    let mut pitches: Vec<u8> = notes.iter().filter_map(|n| n.midi).collect();
+    if pitches.is_empty() {
+        return 60.0;
+    }
+    pitches.sort_unstable();
+    let mid = pitches.len() / 2;
+    if pitches.len() % 2 == 1 {
+        pitches[mid] as f64
+    } else {
+        (pitches[mid - 1] as f64 + pitches[mid] as f64) * 0.5
+    }
+}
+
 fn classify_pitched_track(notes: &[SourceNote], program: Option<u8>) -> (TrackRole, &'static str) {
-    let avg_midi = notes
-        .iter()
-        .filter_map(|n| n.midi.map(|m| m as f64))
-        .sum::<f64>()
-        / (notes.len().max(1) as f64);
+    // Use median pitch instead of arithmetic mean so isolated high-octave overtones
+    // do not pull bass or mid-range harmony tracks into the wrong Sky octave family.
+    let median_midi = median_midi_pitch(notes);
 
     if let Some(p) = program {
         match p {
+            // Piano family (GM 0..=7): choose bright Oct 5 winter piano for very high sparkling lines
+            0..=7 => {
+                return if median_midi < 43.0 {
+                    (TrackRole::Bass, "contrabass")
+                } else if median_midi < 54.0 {
+                    (TrackRole::Bass, "cello")
+                } else if median_midi >= 78.0 {
+                    (TrackRole::Melody, "piano_winter")
+                } else if median_midi < 62.0 {
+                    (TrackRole::Harmony, "piano_standard")
+                } else {
+                    (TrackRole::Melody, "piano_standard")
+                };
+            }
             // Bowed strings: Violin / Viola / Cello / Contrabass / Strings
             40 => return (TrackRole::Melody, "violin_triumph"),
             41..=43 | 48..=51 => {
-                return if avg_midi < 55.0 {
+                return if median_midi < 43.0 {
+                    (TrackRole::Bass, "contrabass")
+                } else if median_midi < 56.0 {
                     (TrackRole::Bass, "cello")
                 } else {
                     (TrackRole::Melody, "violin_triumph")
                 };
             }
-            // Bass
-            32..=39 => return (TrackRole::Bass, "contrabass"),
+            // Bass (GM 32..=39): match Oct 1 contrabass vs Oct 2 cello by actual pitch register
+            32..=39 => {
+                return if median_midi < 48.0 {
+                    (TrackRole::Bass, "contrabass")
+                } else {
+                    (TrackRole::Bass, "cello")
+                };
+            }
             // Acoustic / Electric Guitar
             24..=25 => return (TrackRole::Harmony, "guitar_acoustic"),
             26..=31 => return (TrackRole::Melody, "guitar_electric"),
@@ -311,7 +345,7 @@ fn classify_pitched_track(notes: &[SourceNote], program: Option<u8>) -> (TrackRo
             72..=79 => return (TrackRole::Melody, "flute"),
             // Brass
             56..=63 => {
-                return if avg_midi < 56.0 {
+                return if median_midi < 58.0 {
                     (TrackRole::Bass, "horn")
                 } else {
                     (TrackRole::Melody, "piano_standard")
@@ -323,10 +357,14 @@ fn classify_pitched_track(notes: &[SourceNote], program: Option<u8>) -> (TrackRo
         }
     }
 
-    if avg_midi < 50.0 {
+    if median_midi < 43.0 {
+        (TrackRole::Bass, "contrabass")
+    } else if median_midi < 54.0 {
         (TrackRole::Bass, "cello")
-    } else if avg_midi < 62.0 {
-        (TrackRole::Harmony, "piano_standard")
+    } else if median_midi < 62.0 {
+        (TrackRole::Harmony, "harp")
+    } else if median_midi >= 78.0 {
+        (TrackRole::Melody, "piano_winter")
     } else {
         (TrackRole::Melody, "piano_standard")
     }
@@ -473,4 +511,54 @@ fn parse_sky_key(key: &str) -> Option<u8> {
     // Supports "1Key0".."1Key14" or "2Key0".."2Key14"
     let pos = key.find("Key")?;
     key[pos + 3..].parse::<u8>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notes_from_midis(midis: &[u8]) -> Vec<SourceNote> {
+        midis
+            .iter()
+            .enumerate()
+            .map(|(i, &m)| SourceNote {
+                time_ms: (i as u64) * 300,
+                duration_ms: 250,
+                midi: Some(m),
+                gm_drum: None,
+                velocity: 90,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_classify_pitched_track_uses_median_and_matches_sky_octave_families() {
+        // Deep bass with one spurious high overtone must still classify as contrabass (Oct 1)
+        let deep_bass = notes_from_midis(&[36, 38, 40, 41, 36, 84]);
+        assert_eq!(
+            classify_pitched_track(&deep_bass, None),
+            (TrackRole::Bass, "contrabass")
+        );
+
+        // Mid-low bass (Oct 2) -> cello
+        let mid_bass = notes_from_midis(&[45, 48, 50, 52]);
+        assert_eq!(
+            classify_pitched_track(&mid_bass, Some(42)),
+            (TrackRole::Bass, "cello")
+        );
+
+        // Warm Oct 3 harmony without GM program -> harp (avoids folding into Oct 4 piano)
+        let warm_harmony = notes_from_midis(&[55, 57, 60, 59]);
+        assert_eq!(
+            classify_pitched_track(&warm_harmony, None),
+            (TrackRole::Harmony, "harp")
+        );
+
+        // Sparkling Oct 5 high line -> piano_winter
+        let high_bell = notes_from_midis(&[79, 81, 84, 86]);
+        assert_eq!(
+            classify_pitched_track(&high_bell, Some(0)),
+            (TrackRole::Melody, "piano_winter")
+        );
+    }
 }

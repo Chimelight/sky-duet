@@ -211,63 +211,179 @@ pub fn merge_tracks(tracks: &[&Track], new_id: &str, new_name: &str) -> Result<T
     })
 }
 
+#[derive(Debug, Clone)]
+struct TaggedNote {
+    note: SourceNote,
+    role: TrackRole,
+}
+
+fn role_priority(role: TrackRole) -> u8 {
+    match role {
+        TrackRole::Melody => 3,
+        TrackRole::Bass => 2,
+        TrackRole::Harmony => 1,
+        TrackRole::Percussion => 0,
+    }
+}
+
+fn clashes_closely_with_melody(melody_midi: u8, cand_midi: u8) -> bool {
+    let diff = melody_midi.abs_diff(cand_midi);
+    // Avoid harsh minor-2nd / major-2nd adjacent masking right beside the zero-velocity melody,
+    // as well as minor-9th / major-7th close rubs inside the same cluster.
+    matches!(diff, 1 | 2 | 11 | 13)
+}
+
 /// Combines selected pitched tracks into a single clean solo track for Public Live Full-Song mode.
-/// Enforces max concurrent notes per cluster, prioritizing highest melody note and lowest bass root,
-/// while removing duplicate pitch classes when over limit.
+/// Enforces max concurrent notes per cluster with strict Melody-first priority (so zero-velocity
+/// accompaniment never swallows the lead vocal line), followed by a clean Bass root and
+/// non-masking distinct-pitch-class Harmony tones.
 pub fn solo_mixdown(tracks: &[&Track], max_concurrent: usize, cluster_window_ms: u64) -> Track {
     let limit = max_concurrent.max(1);
-    let mut all_notes: Vec<SourceNote> = tracks
+    let mut all_notes: Vec<TaggedNote> = tracks
         .iter()
         .filter(|t| !t.muted && t.source_kind == SourceKind::Pitched)
-        .flat_map(|t| t.source_notes.iter().filter(|n| n.midi.is_some()).cloned())
+        .flat_map(|t| {
+            let role = t.role;
+            t.source_notes
+                .iter()
+                .filter(|n| n.midi.is_some())
+                .cloned()
+                .map(move |note| TaggedNote { note, role })
+        })
         .collect();
-    all_notes.sort_by_key(|n| (n.time_ms, n.midi.unwrap_or(0)));
+    all_notes.sort_by_key(|tn| (tn.note.time_ms, tn.note.midi.unwrap_or(0)));
 
-    let clusters = group_into_clusters(&all_notes, cluster_window_ms);
+    let clusters = group_tagged_into_clusters(&all_notes, cluster_window_ms);
     let mut kept: Vec<SourceNote> = Vec::new();
 
     for mut cluster in clusters {
-        // Deduplicate exact same MIDI pitch in the same cluster (keep longest duration)
-        cluster.sort_by_key(|n| (n.midi.unwrap_or(0), std::cmp::Reverse(n.duration_ms)));
-        cluster.dedup_by_key(|n| n.midi.unwrap_or(0));
+        // Deduplicate exact same MIDI pitch in the same cluster (keep highest role priority,
+        // then longest duration and highest velocity).
+        cluster.sort_by_key(|tn| {
+            (
+                tn.note.midi.unwrap_or(0),
+                std::cmp::Reverse(role_priority(tn.role)),
+                std::cmp::Reverse(tn.note.duration_ms),
+                std::cmp::Reverse(tn.note.velocity),
+            )
+        });
+        cluster.dedup_by_key(|tn| tn.note.midi.unwrap_or(0));
 
-        if cluster.len() <= limit {
-            kept.extend(cluster);
+        // Check whether this cluster contains any explicit Melody-role note.
+        let has_melody_role = cluster.iter().any(|tn| tn.role == TrackRole::Melody);
+        let has_non_melody_role = cluster.iter().any(|tn| tn.role != TrackRole::Melody);
+
+        // If cluster is already within limit AND has no multi-track masking conflict, keep all.
+        if cluster.len() <= limit && !(has_melody_role && has_non_melody_role) {
+            kept.extend(cluster.into_iter().map(|tn| tn.note));
             continue;
         }
 
-        // Priority: highest note (melody) + lowest note (bass root) + distinct pitch classes from top down
-        let mut selected: Vec<SourceNote> = Vec::with_capacity(limit);
-        let highest = cluster.pop().unwrap();
-        let lowest = cluster.remove(0);
-        selected.push(highest);
-        if limit >= 2 {
-            selected.push(lowest);
+        let mut selected: Vec<TaggedNote> = Vec::with_capacity(limit);
+
+        // 1. Sacred Melody Lead: highest Melody-role note if present, else highest overall.
+        let Some(lead_idx) = (if has_melody_role {
+            cluster
+                .iter()
+                .enumerate()
+                .filter(|(_, tn)| tn.role == TrackRole::Melody)
+                .max_by_key(|(_, tn)| (tn.note.midi.unwrap_or(0), tn.note.velocity))
+                .map(|(i, _)| i)
+        } else {
+            cluster
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, tn)| (tn.note.midi.unwrap_or(0), tn.note.velocity))
+                .map(|(i, _)| i)
+        }) else {
+            continue;
+        };
+        let lead = cluster.remove(lead_idx);
+        let lead_midi = lead.note.midi.unwrap_or(60);
+        selected.push(lead);
+
+        // 2. Bass / Lowest Root Anchor (when limit >= 2): prefer Bass-role note below lead that
+        // does not clash harshly with the melody lead, falling back to lowest remaining note.
+        if limit >= 2 && !cluster.is_empty() {
+            let bass_idx = cluster
+                .iter()
+                .enumerate()
+                .filter(|(_, tn)| {
+                    tn.role == TrackRole::Bass
+                        && tn.note.midi.unwrap_or(0) < lead_midi
+                        && !clashes_closely_with_melody(lead_midi, tn.note.midi.unwrap_or(0))
+                })
+                .min_by_key(|(_, tn)| tn.note.midi.unwrap_or(0))
+                .or_else(|| {
+                    cluster
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, tn)| {
+                            !clashes_closely_with_melody(lead_midi, tn.note.midi.unwrap_or(0))
+                        })
+                        .min_by_key(|(_, tn)| tn.note.midi.unwrap_or(0))
+                })
+                .or_else(|| {
+                    cluster
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, tn)| tn.note.midi.unwrap_or(0))
+                })
+                .map(|(i, _)| i);
+
+            if let Some(bi) = bass_idx {
+                let cand = cluster[bi].clone();
+                if !(has_melody_role
+                    && cand.role != TrackRole::Melody
+                    && clashes_closely_with_melody(lead_midi, cand.note.midi.unwrap_or(0)))
+                {
+                    selected.push(cluster.remove(bi));
+                }
+            }
         }
 
-        // Fill remaining slots from high-to-low, preferring non-duplicate pitch classes
-        cluster.reverse();
+        // 3. Remaining Harmony Slots: prioritize non-masking tones with distinct pitch classes,
+        // ordered by role priority (Melody > Harmony > Bass) then pitch descending.
+        cluster.sort_by_key(|tn| {
+            (
+                std::cmp::Reverse(role_priority(tn.role)),
+                std::cmp::Reverse(tn.note.midi.unwrap_or(0)),
+                std::cmp::Reverse(tn.note.velocity),
+            )
+        });
+
         for cand in &cluster {
             if selected.len() >= limit {
                 break;
             }
-            let pc = cand.midi.unwrap_or(0) % 12;
-            let dup_pc = selected.iter().any(|s| s.midi.unwrap_or(0) % 12 == pc);
+            let cm = cand.note.midi.unwrap_or(0);
+            if has_melody_role
+                && cand.role != TrackRole::Melody
+                && clashes_closely_with_melody(lead_midi, cm)
+            {
+                continue;
+            }
+            let pc = cm % 12;
+            let dup_pc = selected.iter().any(|s| s.note.midi.unwrap_or(0) % 12 == pc);
             if !dup_pc {
                 selected.push(cand.clone());
             }
         }
-        // If still under limit, fill with remaining highest notes
-        for cand in cluster {
-            if selected.len() >= limit {
-                break;
-            }
-            if !selected.iter().any(|s| s.midi == cand.midi) {
-                selected.push(cand);
+
+        // If still under limit and single-role track (e.g. solo piano chord), fill cleanly
+        if !has_non_melody_role {
+            for cand in cluster {
+                if selected.len() >= limit {
+                    break;
+                }
+                if !selected.iter().any(|s| s.note.midi == cand.note.midi) {
+                    selected.push(cand);
+                }
             }
         }
-        selected.sort_by_key(|n| (n.time_ms, n.midi.unwrap_or(0)));
-        kept.extend(selected);
+
+        selected.sort_by_key(|tn| (tn.note.time_ms, tn.note.midi.unwrap_or(0)));
+        kept.extend(selected.into_iter().map(|tn| tn.note));
     }
 
     kept.sort_by_key(|n| (n.time_ms, n.midi.unwrap_or(0)));
@@ -289,6 +405,21 @@ pub fn solo_mixdown(tracks: &[&Track], max_concurrent: usize, cluster_window_ms:
         },
         source_notes: kept,
     }
+}
+
+fn group_tagged_into_clusters(notes: &[TaggedNote], window_ms: u64) -> Vec<Vec<TaggedNote>> {
+    let mut clusters: Vec<Vec<TaggedNote>> = Vec::new();
+    for item in notes {
+        if let Some(last) = clusters.last_mut() {
+            let anchor_t = last[0].note.time_ms;
+            if item.note.time_ms.saturating_sub(anchor_t) <= window_ms {
+                last.push(item.clone());
+                continue;
+            }
+        }
+        clusters.push(vec![item.clone()]);
+    }
+    clusters
 }
 
 fn group_into_clusters(notes: &[SourceNote], window_ms: u64) -> Vec<Vec<SourceNote>> {
@@ -434,5 +565,38 @@ mod tests {
         assert_eq!(merged.source_notes[1].midi, Some(64));
 
         assert!(merge_tracks(&[], "empty", "空").is_err());
+    }
+
+    #[test]
+    fn test_solo_mixdown_prioritizes_melody_role_and_drops_adjacent_masking_harmony() {
+        let mut melody = make_pitched_track("mel", 67, 100); // G4 vocal melody
+        melody.role = TrackRole::Melody;
+
+        let mut harmony = make_pitched_track("har", 79, 105); // High G5 ornament
+        harmony.role = TrackRole::Harmony;
+        harmony.source_notes.push(SourceNote {
+            time_ms: 105,
+            duration_ms: 300,
+            midi: Some(68), // Ab4 minor-2nd clash right next to G4 melody!
+            gm_drum: None,
+            velocity: 95,
+        });
+        harmony.source_notes.push(SourceNote {
+            time_ms: 105,
+            duration_ms: 300,
+            midi: Some(64), // E4 consonant 3rd below G4
+            gm_drum: None,
+            velocity: 85,
+        });
+
+        let mut bass = make_pitched_track("bas", 48, 100); // C3 root
+        bass.role = TrackRole::Bass;
+
+        // Capped at 3 notes: must preserve Melody G4 (67 at 100ms), Bass C3 (48 at 100ms), and
+        // consonant Harmony E4 (64 at 105ms), dropping both the minor-2nd clash Ab4 (68) and
+        // duplicate-pitch-class high ornament G5 (79).
+        let mixed = solo_mixdown(&[&melody, &harmony, &bass], 3, 35);
+        let midis: Vec<u8> = mixed.source_notes.iter().filter_map(|n| n.midi).collect();
+        assert_eq!(midis, vec![48, 67, 64]);
     }
 }

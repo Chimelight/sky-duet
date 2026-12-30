@@ -29,12 +29,16 @@ from transcribe import (  # noqa: E402
     configure_utf8_stdio,
     decode_audio_to_wav,
     detect_drums_from_pcm,
+    estimate_beat_grid_phase,
     estimate_bpm_from_pcm,
     extract_drums_to_events,
     filter_sky_notes,
+    merge_same_pitch_rearticulations,
     run_self_check,
     run_transcription_pipeline,
     separate_stems_demucs,
+    soft_quantize_notes,
+    thin_polyphonic_accompaniment,
     write_multitrack_midi,
 )
 
@@ -625,6 +629,96 @@ class TestFastSelfCheck(unittest.TestCase):
         cli_report = json.loads(proc.stdout.strip())
         self.assertTrue(cli_report["fast"])
         self.assertFalse(cli_report["gpuAvailable"])
+
+
+class TestIssue41FilteringAndQuantization(unittest.TestCase):
+    def test_skyline_suppresses_weak_upper_octave_overtone_in_favor_of_fundamental(self) -> None:
+        raw = [
+            # Strong fundamental Bb3 (58, vel=92) + weak upper-octave overtone Bb4 (70, vel=46)
+            NoteEvent(0.00, 0.60, 58, 92),
+            NoteEvent(0.01, 0.40, 70, 46),
+            # Short weak +12st overtone interrupting an active fundamental
+            NoteEvent(0.20, 0.35, 70, 50),
+            # Next genuine melodic note C4 (60, vel=88)
+            NoteEvent(0.65, 1.10, 60, 88),
+        ]
+        mono, filtered = filter_sky_notes(raw, min_note_ms=65.0, min_vel=32, monophonic=True)
+        self.assertEqual([n.pitch for n in mono], [58, 60])
+        self.assertGreaterEqual(filtered, 2)
+
+    def test_preserves_loud_octaves_and_continuing_overlapping_octave_leaps(self) -> None:
+        # 1. Fortissimo octave chord (vel=120 + vel=102) must NOT be suppressed as weak overtone
+        chord = [
+            NoteEvent(0.00, 0.50, 48, 120),
+            NoteEvent(0.01, 0.50, 60, 102),
+            NoteEvent(0.01, 0.50, 64, 95),
+        ]
+        thinned, _ = thin_polyphonic_accompaniment(chord, max_polyphony=3)
+        self.assertEqual([n.pitch for n in thinned], [48, 60, 64])
+
+        # 2. Legitimate continuing octave leap (C4 0.00..1.00 vel=100 -> C5 0.92..1.60 vel=70)
+        # must preserve the continuing C5 tail after C4 ends instead of dropping it outright.
+        leap = [
+            NoteEvent(0.00, 1.00, 60, 100),
+            NoteEvent(0.92, 1.60, 72, 70),
+        ]
+        mono, _ = filter_sky_notes(leap, min_note_ms=65.0, min_vel=32, monophonic=True)
+        self.assertEqual([n.pitch for n in mono], [60, 72])
+        self.assertAlmostEqual(mono[1].start_sec, 1.00, places=3)
+        self.assertAlmostEqual(mono[1].end_sec, 1.60, places=3)
+
+    def test_merges_fragmented_same_pitch_rearticulations(self) -> None:
+        raw = [
+            NoteEvent(0.44, 0.60, 56, 80),
+            NoteEvent(0.64, 0.80, 56, 85),  # 40ms gap <= 85ms -> merged
+            NoteEvent(0.85, 1.02, 56, 78),  # 50ms gap <= 85ms -> merged
+            NoteEvent(1.40, 1.75, 56, 90),  # 380ms gap > 85ms -> distinct note
+        ]
+        merged, cnt = merge_same_pitch_rearticulations(raw, max_gap_ms=85.0)
+        self.assertEqual(cnt, 2)
+        self.assertEqual(len(merged), 2)
+        self.assertAlmostEqual(merged[0].start_sec, 0.44, places=3)
+        self.assertAlmostEqual(merged[0].end_sec, 1.02, places=3)
+        self.assertEqual(merged[0].velocity, 85)
+        self.assertAlmostEqual(merged[1].start_sec, 1.40, places=3)
+
+    def test_thin_polyphonic_accompaniment_caps_density_and_drops_weak_chatter(self) -> None:
+        raw = [
+            # Dense 6-note cluster + weak upper-octave overtone on C5
+            NoteEvent(0.00, 0.50, 48, 95),
+            NoteEvent(0.01, 0.50, 52, 80),
+            NoteEvent(0.01, 0.50, 55, 88),
+            NoteEvent(0.02, 0.50, 60, 45),  # weak +12st overtone of 48
+            NoteEvent(0.02, 0.50, 64, 72),
+            NoteEvent(0.02, 0.50, 67, 92),
+            # Rapid weak chatter 45ms later -> dropped
+            NoteEvent(0.045, 0.16, 62, 42),
+        ]
+        thinned, dropped = thin_polyphonic_accompaniment(raw, max_polyphony=3)
+        self.assertEqual(len(thinned), 3)
+        self.assertGreaterEqual(dropped, 4)
+        pitches = [n.pitch for n in thinned]
+        self.assertIn(48, pitches)  # lowest root preserved
+        self.assertIn(67, pitches)  # highest voice preserved
+        self.assertNotIn(62, pitches)  # weak chatter dropped
+
+    def test_soft_quantize_aligns_drifted_onsets_to_shared_beat_grid(self) -> None:
+        # 120 BPM => 1/8 beat grid = 0.25s
+        raw = [
+            NoteEvent(0.03, 0.25, 60, 95),   # +30ms drift from 0.00
+            NoteEvent(0.24, 0.45, 64, 90),   # -10ms drift from 0.25
+            NoteEvent(0.54, 0.78, 67, 92),   # +40ms drift from 0.50
+            NoteEvent(0.73, 0.98, 72, 94),   # -20ms drift from 0.75
+        ]
+        phase = estimate_beat_grid_phase(raw, bpm=120.0, subdivision=2)
+        quantized = soft_quantize_notes(
+            raw, bpm=120.0, subdivision=2, strength=0.75, phase_sec=phase
+        )
+        self.assertEqual(len(quantized), 4)
+        # Onset deviations from 0.25s grid shrink substantially
+        raw_err = sum(abs(n.start_sec - round(n.start_sec / 0.25) * 0.25) for n in raw)
+        q_err = sum(abs(n.start_sec - round(n.start_sec / 0.25) * 0.25) for n in quantized)
+        self.assertLess(q_err, raw_err * 0.5)
 
 
 if __name__ == "__main__":

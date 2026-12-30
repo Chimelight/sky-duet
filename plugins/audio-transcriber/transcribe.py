@@ -288,6 +288,242 @@ def load_mono_pcm(wav_path: str | Path) -> Tuple[Any, int]:
     return mono_list, int(sr)
 
 
+def _is_weak_octave_overtone(low: NoteEvent, high: NoteEvent) -> bool:
+    """Return True when `high` is a strict upper-octave (+12/+24 st) weak harmonic of `low`."""
+    diff = high.pitch - low.pitch
+    if diff not in (12, 24):
+        return False
+    return (
+        high.velocity <= int(round(low.velocity * 0.72))
+        and (low.velocity - high.velocity) >= 15
+    )
+
+
+def merge_same_pitch_rearticulations(
+    notes: Sequence[NoteEvent],
+    max_gap_ms: float = 85.0,
+) -> Tuple[List[NoteEvent], int]:
+    """Merge fragmented same-pitch notes separated by tiny gaps (<= max_gap_ms) into held tones."""
+    if not notes:
+        return [], 0
+    max_gap_sec = max(0.0, float(max_gap_ms) / 1000.0)
+    ordered = sorted(notes, key=lambda n: (n.pitch, n.start_sec, -n.velocity))
+    merged: List[NoteEvent] = []
+    merged_count = 0
+
+    for note in ordered:
+        if (
+            merged
+            and merged[-1].pitch == note.pitch
+            and (note.start_sec - merged[-1].end_sec) <= max_gap_sec
+        ):
+            prev = merged[-1]
+            prev.end_sec = max(prev.end_sec, note.end_sec)
+            prev.velocity = max(prev.velocity, note.velocity)
+            merged_count += 1
+        else:
+            merged.append(
+                NoteEvent(
+                    start_sec=note.start_sec,
+                    end_sec=note.end_sec,
+                    pitch=note.pitch,
+                    velocity=note.velocity,
+                )
+            )
+
+    merged.sort(key=lambda n: (n.start_sec, n.pitch))
+    return merged, merged_count
+
+
+def thin_polyphonic_accompaniment(
+    notes: Sequence[NoteEvent],
+    max_polyphony: int = 3,
+    cluster_window_ms: float = 35.0,
+    min_onset_gap_ms: float = 90.0,
+    weak_chatter_vel: int = 55,
+) -> Tuple[List[NoteEvent], int]:
+    """Limit concurrent chord density and drop rapid weak accompaniment chatter for zero-velocity Sky."""
+    if not notes:
+        return [], 0
+    limit = max(1, int(max_polyphony))
+    cluster_sec = max(0.0, float(cluster_window_ms) / 1000.0)
+    min_gap_sec = max(0.0, float(min_onset_gap_ms) / 1000.0)
+
+    ordered = sorted(notes, key=lambda n: (n.start_sec, n.pitch, -n.velocity))
+    kept: List[NoteEvent] = []
+    dropped = 0
+
+    idx = 0
+    last_strong_onset = -1e9
+    while idx < len(ordered):
+        anchor_start = ordered[idx].start_sec
+        cluster = [ordered[idx]]
+        j = idx + 1
+        while j < len(ordered) and (ordered[j].start_sec - anchor_start) <= cluster_sec:
+            cluster.append(ordered[j])
+            j += 1
+
+        # Deduplicate exact pitch in cluster (keep strongest/longest)
+        by_pitch: Dict[int, NoteEvent] = {}
+        for cand in cluster:
+            prev = by_pitch.get(cand.pitch)
+            if prev is None:
+                by_pitch[cand.pitch] = cand
+            else:
+                if (cand.velocity, cand.end_sec - cand.start_sec) > (
+                    prev.velocity,
+                    prev.end_sec - prev.start_sec,
+                ):
+                    by_pitch[cand.pitch] = cand
+                dropped += 1
+        uniq = sorted(by_pitch.values(), key=lambda n: n.pitch)
+
+        # Suppress weak upper-octave overtones inside chord clusters
+        pruned: List[NoteEvent] = []
+        for cand in uniq:
+            if any(_is_weak_octave_overtone(low, cand) for low in uniq if low.pitch < cand.pitch):
+                dropped += 1
+            else:
+                pruned.append(cand)
+        if not pruned:
+            pruned = uniq
+
+        # Drop isolated weak rapid chatter immediately after a stronger onset
+        if (
+            len(pruned) == 1
+            and pruned[0].velocity < weak_chatter_vel
+            and (anchor_start - last_strong_onset) < min_gap_sec
+        ):
+            dropped += 1
+            idx = j
+            continue
+
+        if len(pruned) <= limit:
+            selected = pruned
+        else:
+            # Keep lowest root + highest voice, then strongest distinct pitch classes
+            selected = [pruned[0], pruned[-1]] if limit >= 2 else [max(pruned, key=lambda n: (n.velocity, n.pitch))]
+            middle = sorted(
+                pruned[1:-1] if limit >= 2 else [],
+                key=lambda n: (n.velocity, n.end_sec - n.start_sec, n.pitch),
+                reverse=True,
+            )
+            used_pcs = {n.pitch % 12 for n in selected}
+            for cand in middle:
+                if len(selected) >= limit:
+                    break
+                if (cand.pitch % 12) not in used_pcs:
+                    selected.append(cand)
+                    used_pcs.add(cand.pitch % 12)
+            for cand in middle:
+                if len(selected) >= limit:
+                    break
+                if cand not in selected:
+                    selected.append(cand)
+            dropped += len(pruned) - len(selected)
+
+        if any(n.velocity >= weak_chatter_vel for n in selected) or len(selected) >= 2:
+            last_strong_onset = anchor_start
+
+        selected.sort(key=lambda n: (n.start_sec, n.pitch))
+        kept.extend(selected)
+        idx = j
+
+    kept.sort(key=lambda n: (n.start_sec, n.pitch))
+    return kept, dropped
+
+
+def estimate_beat_grid_phase(
+    notes: Sequence[NoteEvent],
+    bpm: float,
+    subdivision: int = 2,
+    steps: int = 24,
+) -> float:
+    """Estimate optimal phase offset in [0, grid_step) aligning note onsets to a beat grid."""
+    if not notes or bpm <= 0.0 or subdivision <= 0:
+        return 0.0
+    grid_step = (60.0 / max(40.0, min(240.0, float(bpm)))) / float(subdivision)
+    if grid_step <= 1e-4:
+        return 0.0
+
+    best_phase = 0.0
+    best_score = -1.0
+    sigma = grid_step * 0.22
+    inv_2sig2 = 1.0 / max(1e-9, 2.0 * sigma * sigma)
+
+    for s in range(max(1, steps)):
+        phase = (s / float(steps)) * grid_step
+        score = 0.0
+        for note in notes:
+            rel = (note.start_sec - phase) / grid_step
+            dist = abs(rel - round(rel)) * grid_step
+            weight = max(1.0, float(note.velocity))
+            score += weight * math.exp(-(dist * dist) * inv_2sig2)
+        if score > best_score:
+            best_score = score
+            best_phase = phase
+    return best_phase
+
+
+def soft_quantize_notes(
+    notes: Sequence[NoteEvent],
+    bpm: float,
+    subdivision: int = 2,
+    strength: float = 0.65,
+    max_shift_ratio: float = 0.40,
+    phase_sec: Optional[float] = None,
+) -> List[NoteEvent]:
+    """Gently pull note onsets toward a beat-subdivision grid without flattening natural phrasing."""
+    if not notes or bpm <= 0.0 or subdivision <= 0 or strength <= 0.0:
+        return [
+            NoteEvent(n.start_sec, n.end_sec, n.pitch, n.velocity) for n in notes
+        ]
+
+    grid_step = (60.0 / max(40.0, min(240.0, float(bpm)))) / float(subdivision)
+    alpha = max(0.0, min(1.0, float(strength)))
+    max_shift = grid_step * max(0.0, min(0.5, float(max_shift_ratio)))
+    phase = (
+        float(phase_sec)
+        if phase_sec is not None
+        else estimate_beat_grid_phase(notes, bpm, subdivision=subdivision)
+    )
+
+    adjusted: List[NoteEvent] = []
+    for note in notes:
+        dur = max(0.03, note.end_sec - note.start_sec)
+        nearest_idx = round((note.start_sec - phase) / grid_step)
+        target = phase + nearest_idx * grid_step
+        delta = target - note.start_sec
+        if abs(delta) <= max_shift:
+            new_start = max(0.0, note.start_sec + delta * alpha)
+        else:
+            new_start = max(0.0, note.start_sec)
+        adjusted.append(
+            NoteEvent(
+                start_sec=new_start,
+                end_sec=new_start + dur,
+                pitch=note.pitch,
+                velocity=note.velocity,
+            )
+        )
+
+    # Guard against accidental same-pitch overlaps or duplicate zero-delta snaps
+    adjusted.sort(key=lambda n: (n.start_sec, n.pitch, -n.velocity))
+    deduped_q: List[NoteEvent] = []
+    last_by_pitch: Dict[int, NoteEvent] = {}
+    for note in adjusted:
+        prev = last_by_pitch.get(note.pitch)
+        if prev is not None and (note.start_sec - prev.start_sec) < 0.015:
+            prev.end_sec = max(prev.end_sec, note.end_sec)
+            prev.velocity = max(prev.velocity, note.velocity)
+            continue
+        if prev is not None and note.start_sec < prev.end_sec:
+            prev.end_sec = max(prev.start_sec + 0.03, note.start_sec)
+        deduped_q.append(note)
+        last_by_pitch[note.pitch] = note
+    return deduped_q
+
+
 def filter_sky_notes(
     notes: Sequence[NoteEvent],
     min_note_ms: float = 65.0,
@@ -295,8 +531,10 @@ def filter_sky_notes(
     monophonic: bool = False,
     min_pitch: Optional[int] = None,
     max_pitch: Optional[int] = None,
+    merge_gap_ms: float = 85.0,
 ) -> Tuple[List[NoteEvent], int]:
-    """Filter short/weak ghost notes and optionally apply Skyline monophonic pruning.
+    """Filter short/weak ghost notes, merge same-pitch fragments, suppress weak octave
+    overtones, and optionally apply Skyline monophonic pruning.
 
     Returns:
         (filtered_notes, filtered_out_count)
@@ -333,6 +571,13 @@ def filter_sky_notes(
     if not cleaned:
         return [], filtered_count
 
+    # Merge fragmented same-pitch re-articulations before deduplicating/pruning
+    if merge_gap_ms > 0.0:
+        cleaned, merged_cnt = merge_same_pitch_rearticulations(
+            cleaned, max_gap_ms=merge_gap_ms
+        )
+        filtered_count += merged_cnt
+
     # Deduplicate near-simultaneous same-pitch re-triggers within 25ms
     cleaned.sort(key=lambda n: (n.start_sec, -n.pitch, -n.velocity))
     deduped: List[NoteEvent] = []
@@ -356,24 +601,36 @@ def filter_sky_notes(
         deduped.sort(key=lambda n: (n.start_sec, n.pitch))
         return deduped, filtered_count
 
-    # Skyline monophonic pass: cluster simultaneous onsets within 30ms -> keep highest pitch
+    # Skyline monophonic pass: cluster simultaneous onsets within 30ms.
+    # Suppress weak upper-octave overtones (+12/+24 st) so true fundamentals are never swallowed.
     onset_cluster_sec = 0.030
     clustered: List[NoteEvent] = []
     idx = 0
     while idx < len(deduped):
         anchor_start = deduped[idx].start_sec
-        best = deduped[idx]
+        cluster = [deduped[idx]]
         j = idx + 1
         while j < len(deduped) and (deduped[j].start_sec - anchor_start) <= onset_cluster_sec:
-            cand = deduped[j]
-            if (cand.pitch, cand.velocity, cand.end_sec - cand.start_sec) > (
-                best.pitch,
-                best.velocity,
-                best.end_sec - best.start_sec,
-            ):
-                best = cand
-            filtered_count += 1
+            cluster.append(deduped[j])
             j += 1
+
+        candidates = [
+            cand
+            for cand in cluster
+            if not any(
+                _is_weak_octave_overtone(low, cand)
+                for low in cluster
+                if low.pitch < cand.pitch
+            )
+        ]
+        if not candidates:
+            candidates = cluster
+
+        best = max(
+            candidates,
+            key=lambda c: (c.pitch, c.velocity, c.end_sec - c.start_sec),
+        )
+        filtered_count += len(cluster) - 1
         clustered.append(
             NoteEvent(
                 start_sec=best.start_sec,
@@ -384,13 +641,33 @@ def filter_sky_notes(
         )
         idx = j
 
-    # Resolve temporal overlaps sequentially keeping upper skyline melody
+    # Resolve temporal overlaps sequentially keeping upper skyline melody,
+    # while rejecting weak upper-octave overtone blips that interrupt an active fundamental.
     mono_out: List[NoteEvent] = []
     active = clustered[0]
     for nxt in clustered[1:]:
         if nxt.start_sec >= active.end_sec:
             mono_out.append(active)
             active = nxt
+            continue
+
+        if _is_weak_octave_overtone(active, nxt):
+            # Only drop outright when `nxt` is a contained harmonic blip inside `active`;
+            # preserve continuing upper-octave melody leaps after `active` finishes.
+            if nxt.end_sec <= active.end_sec + 0.05:
+                filtered_count += 1
+                continue
+            tail_dur = nxt.end_sec - active.end_sec
+            if tail_dur >= min_dur_sec:
+                mono_out.append(active)
+                active = NoteEvent(
+                    start_sec=active.end_sec,
+                    end_sec=nxt.end_sec,
+                    pitch=nxt.pitch,
+                    velocity=nxt.velocity,
+                )
+            else:
+                filtered_count += 1
             continue
 
         if nxt.pitch >= active.pitch:
@@ -1102,14 +1379,18 @@ def run_transcription_pipeline(
             )
             raw_notes = transcribe_stem_basic_pitch(decoded_wav)
 
-            emit_progress("filtering", 82, "正在应用光遇碎音与弱鬼音过滤...")
+            emit_progress("filtering", 82, "正在应用光遇碎音过滤、密度收敛与柔和节拍对齐...")
             clean_notes, filtered_cnt = filter_sky_notes(
                 raw_notes,
                 min_note_ms=min_note_ms,
                 min_vel=min_vel,
                 monophonic=False,
             )
-            total_filtered_short += filtered_cnt
+            clean_notes, thinned_cnt = thin_polyphonic_accompaniment(
+                clean_notes, max_polyphony=3
+            )
+            total_filtered_short += filtered_cnt + thinned_cnt
+            clean_notes = soft_quantize_notes(clean_notes, bpm=bpm, subdivision=2, strength=0.65)
             tracks.append(
                 MidiTrackSpec(
                     name="Main Melody",
@@ -1130,7 +1411,7 @@ def run_transcription_pipeline(
                 emit_progress(
                     "transcribing_melody",
                     56,
-                    "正在提取人声主旋律（Basic Pitch + Skyline 单音化）...",
+                    "正在提取人声主旋律（Basic Pitch + 泛音抑制与单音整理）...",
                 )
                 vocal_raw = transcribe_stem_basic_pitch(stems["vocals"])
                 vocal_clean, cnt = filter_sky_notes(
@@ -1151,7 +1432,7 @@ def run_transcription_pipeline(
                     )
 
             if "other" in stems:
-                emit_progress("transcribing_melody", 68, "正在提取和声伴奏轨（Accompaniment）...")
+                emit_progress("transcribing_melody", 68, "正在提取和声伴奏轨并收敛密度（Accompaniment）...")
                 other_raw = transcribe_stem_basic_pitch(stems["other"])
                 other_clean, cnt = filter_sky_notes(
                     other_raw,
@@ -1159,7 +1440,10 @@ def run_transcription_pipeline(
                     min_vel=min_vel,
                     monophonic=False,
                 )
-                total_filtered_short += cnt
+                other_clean, thinned_cnt = thin_polyphonic_accompaniment(
+                    other_clean, max_polyphony=3
+                )
+                total_filtered_short += cnt + thinned_cnt
                 if other_clean:
                     tracks.append(
                         MidiTrackSpec(
@@ -1207,6 +1491,21 @@ def run_transcription_pipeline(
                             program=None,
                             notes=drum_events,
                         )
+                    )
+
+            # Align all extracted stems gently to a shared beat-grid phase so duet tracks lock together.
+            # Use finer 1/16-beat grid (subdivision=4) for percussion to preserve crisp hi-hat grooves.
+            all_track_notes = [n for tr in tracks for n in tr.notes]
+            if all_track_notes:
+                shared_phase = estimate_beat_grid_phase(all_track_notes, bpm=bpm, subdivision=2)
+                for tr in tracks:
+                    sub = 4 if tr.channel == 9 else 2
+                    tr.notes = soft_quantize_notes(
+                        tr.notes,
+                        bpm=bpm,
+                        subdivision=sub,
+                        strength=0.65,
+                        phase_sec=shared_phase,
                     )
 
         emit_progress("filtering", 94, "正在合成标准 Type 1 多轨 MIDI 文件...")
