@@ -1,6 +1,6 @@
 # SkyDuet 仓库工程契约（L0 唯一权威入口）
 
-更新：2026-12-30
+更新：2026-12-31
 
 本文件是 `SkyDuet` 在任意设备（macOS / Windows）与任意 AI 编程工具下的唯一顶层工程规范入口（`CLAUDE.md` 直接指向本文件）。动手前先按路由表加载对应 Skill，不依赖对话记忆或猜测。
 
@@ -10,7 +10,7 @@
 sky-duet/
 ├── AGENTS.md                 # L0 跨设备唯一权威入口（CLAUDE.md 引用本文件）
 ├── .agents/skills/           # 专项工程工作流 Skill（按需加载）
-├── .githooks/ & scripts/     # 本地 commit-msg Hook 与工程治理脚本（check-commit-msg.mjs、check-pr-governance.mjs）
+├── .githooks/ & scripts/     # 本地 commit-msg Hook 与工程治理脚本（check-commit-msg.mjs、check-pr-governance.mjs、check-issue-governance.mjs）
 ├── docs/ & data/             # 产品/架构/验收文档；data/instruments.json（37 款乐器基线）
 ├── crates/                   # skyduet-core（平台无关核心）/ skyduet-platform（Win32/WASAPI/调度）
 ├── plugins/audio-transcriber/# 离线 AI 音频分轨与扒谱 Sidecar 插件及单测
@@ -67,6 +67,8 @@ sky-duet/
 
 完整操作细则与模板见 [`.agents/skills/issue-diagnosis/SKILL.md`](.agents/skills/issue-diagnosis/SKILL.md)，以下为全局铁律：
 
+- **建单与评论源头校验（强制）**：AI 会话与维护者通过 `gh issue create` / `gh issue comment` 发布前，必须先运行 `node scripts/check-issue-governance.mjs --issue --title "<标题>" --body-file <文件> [--labels "..."]` 或 `node scripts/check-issue-governance.mjs --comment --body-file <文件>` 校验通过后再提交；云端 [`.github/workflows/issue-triage.yml`](.github/workflows/issue-triage.yml) 同步执行分层巡检（全员隐私脱敏提醒 + 维护者侧格式/代号提醒）与初始分诊标签自愈。
+
 ### 4.1 复杂度分级
 
 - **简单 Bug / 明确小改动**：黑盒提单（只写现象，不强制标题前缀，类型与模块由表单标签驱动；可贴 `complexity: low` 放行 PR 门禁）→ 直接修复 → `Fixes #<N>` + 简短说明关单，不强制写初诊报告。
@@ -90,6 +92,7 @@ sky-duet/
 # 1. 工程治理校验脚本自测
 node scripts/check-commit-msg.mjs --self-test
 node scripts/check-pr-governance.mjs --self-test
+node scripts/check-issue-governance.mjs --self-test
 
 # 2. Rust 格式、Clippy 静态检查与全量单元测试
 cargo fmt --all -- --check
@@ -107,6 +110,6 @@ cd apps/desktop && pnpm test:desktop:win:self-test
 cd apps/desktop && pnpm tauri build --no-bundle && pnpm test:desktop:win
 ```
 
-- **日常 CI 门禁**：`.github/workflows/ci.yml` 覆盖 `governance-check`（校验 PR 标题、本仓分支命名非阻塞提醒、PR 标题/正文/commits 关单一致性与公开文本内部代号分级检查、合入 `main` 提交范围、全仓本机绝对路径扫描及公开文档私人邮箱/具体数字 noreply ID 隐私扫描）、前端构建/覆盖率/E2E、`ubuntu-latest` + `windows-latest` Python 插件测试及 `windows-latest`（全 workspace）+ `ubuntu-latest`（平台无关 crate `skyduet-core` / `skyduet-platform`）Rust 检查测试。
+- **日常 CI 门禁**：`.github/workflows/ci.yml` 覆盖 `governance-check`（校验 PR 标题、本仓分支命名非阻塞提醒、PR 标题/正文/commits 关单一致性与公开文本内部代号分级检查、Issue 治理脚本自测、合入 `main` 提交范围、全仓本机绝对路径扫描及公开文档私人邮箱/具体数字 noreply ID 隐私扫描）、前端构建/覆盖率/E2E、`ubuntu-latest` + `windows-latest` Python 插件测试及 `windows-latest`（全 workspace）+ `ubuntu-latest`（平台无关 crate `skyduet-core` / `skyduet-platform`）Rust 检查测试；`.github/workflows/issue-triage.yml` 负责新建单分诊标签防漏与 Issue/评论公开文本卫生分层巡检。
 - **Windows 真机主动巡检**：改动窗口生命周期、跨窗同步、本地持久化、诊断脱敏或双语界面后，在本机执行 `pnpm test:desktop:win` 或手动触发 `.github/workflows/windows-desktop-audit.yml`；游戏内 WASAPI 回环采音与 `SendInput` 联调仍需在 Windows 本机开启《光·遇》完成实机冒烟。
 - **版本发布**：推送语义化 Tag（如 `v0.2.0-alpha.1`）或手动触发 `.github/workflows/release.yml`，自动产出 Windows NSIS 安装包（`.exe`）、便携压缩包（`.zip`）与 `SHA256SUMS.txt`，并由 `git-cliff`（[`cliff.toml`](cliff.toml)）生成更新日志。

@@ -5,7 +5,7 @@ description: Standardized GitHub Issue workflow for SkyDuet covering complexity 
 
 # SkyDuet GitHub Issue 生命周期与标准开发规范
 
-更新：2026-12-27
+更新：2026-12-31
 
 范围：适用于 `Chimelight/sky-duet` 仓库中所有缺陷反馈（`bug`）、功能需求（`enhancement`）、文档治理与测试建设任务的建单、分级流转、诊断、实现、独立审校与关单全流程。
 
@@ -39,7 +39,11 @@ description: Standardized GitHub Issue workflow for SkyDuet covering complexity 
    - **环境版本**（Bug 类必写）：SkyDuet 版本、操作系统、Steam 客户端、管理员权限、偏移值或 AI 运行状态；
    - **期望行为**：清晰描述预期的结果或交互；
    - **脱敏日志（如有）**：仅粘贴脱敏后的 `skyduet.log` 片段或诊断摘要，严禁包含真实本机用户路径或 Token。
-3. **提单正文红线**：严禁在提单正文里提前写入「根因定位」「源码分析」或「代码改法」。
+3. **提单正文红线**：严禁在提单正文里提前写入「根因定位」「源码分析」或「代码改法」（Bug 提单正文代码块外不得出现仓库源码路径+行号引用）。
+4. **CLI 建单前强制本地校验**：通过 `gh issue create` 建单前，必须先将正文写入临时文件并运行校验脚本通过后再发布：
+   ```bash
+   node scripts/check-issue-governance.mjs --issue --title "<标题>" --body-file <正文文件> --labels "bug,area: ..."
+   ```
 
 ## 四、复杂 Issue 的独立只读初诊（合理性裁决、全局扫描与固定格式）
 
@@ -77,7 +81,7 @@ description: Standardized GitHub Issue workflow for SkyDuet covering complexity 
 
 ### 4. 固定三级标题初诊模板
 
-通过 `gh issue comment <N> --body-file -` 回写，严格使用以下固定三级标题结构（按证据精简，不填空模板）：
+通过 `gh issue comment <N> --body-file <评论文件>` 回写前，必须先运行 `node scripts/check-issue-governance.mjs --comment --body-file <评论文件>` 校验通过（拦截 `---`、`## `、`### 1.`、隐私泄露与高置信内部代号），并严格使用以下固定三级标题结构（按证据精简，不填空模板）：
 
 ```markdown
 ### Issue 概要
@@ -142,7 +146,7 @@ description: Standardized GitHub Issue workflow for SkyDuet covering complexity 
    - **Author 署名与 Hook**：统一使用 GitHub noreply 邮箱（`<id>+<username>@users.noreply.github.com`），不另造 AI 专用假邮箱；AI 协助参与统一附标准 trailer：`Co-authored-by: <模型名>[-<档位>]@<工具名> <noreply@<提供方域名>>`（如 `Co-authored-by: Gemini-Neon-High@Antigravity <noreply@google.com>`，据实填写不编造）；严禁泄露本机绝对用户路径。`cd apps/desktop && pnpm install` 会通过 `prepare` 运行 `scripts/setup-githooks.mjs` 自动配置 `core.hooksPath .githooks`；日常优先走「分支 + PR Squash Merge」，云端 CI 在 PR 校验 `--title`、合入 `main` 校验最终提交。
 3. **干净上下文独立审校（Gemini Helium）**：凡涉及面向用户的双语文案（`zh-CN.json` / `en-US.json`）、仓库文档（含 `README*`、`CONTRIBUTING*`、`AGENTS.md`、`CHANGELOG.md` 与 Skill）或关键 UX / 回归测试变更，提交前必须启动干净上下文的只读 **Gemini Helium** Reviewer，仅喂入「原 Issue + PR Diff + 测试结果」，整改复验通过后再提交。
 4. **4 层自动化测试与云端 CI**：按改动范围执行对应校验（全量交付全跑）：
-   - `node scripts/check-commit-msg.mjs --self-test`
+   - `node scripts/check-commit-msg.mjs --self-test && node scripts/check-pr-governance.mjs --self-test && node scripts/check-issue-governance.mjs --self-test`
    - `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
    - `python3 -m unittest discover -s plugins/audio-transcriber/tests -v`
    - `cd apps/desktop && pnpm build && pnpm test:coverage && pnpm test:e2e`

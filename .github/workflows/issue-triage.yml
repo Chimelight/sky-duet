@@ -7,40 +7,70 @@ on:
     types: [created, edited]
 
 permissions:
+  contents: read
   issues: write
 
 concurrency:
-  group: issue-triage-${{ github.event.issue.number || github.run_id }}
+  # Protect `issues.opened` in its own concurrency slot so simultaneous `labeled`
+  # bursts on multi-label issue creation can never evict/cancel initial triage.
+  group: issue-triage-${{ github.event.issue.number || github.run_id }}-${{ github.event_name == 'issues' && github.event.action == 'opened' && 'opened' || 'updates' }}
   cancel-in-progress: false
 
 jobs:
   triage:
-    name: Auto Label & Diagnostic Log Check
+    name: Auto Label, Diagnostic Log & Hygiene Check
     runs-on: ubuntu-latest
     steps:
-      - name: Triage issue and verify diagnostic logs
+      - name: Checkout governance scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts
+          sparse-checkout-cone-mode: false
+          fetch-depth: 1
+
+      - name: Triage issue, verify diagnostic logs, and patrol public text hygiene
         uses: actions/github-script@v7
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const issue = context.payload.issue;
-            if (!issue || issue.pull_request) return;
+            const path = require("node:path");
+            const { pathToFileURL } = require("node:url");
+
+            const payloadIssue = context.payload.issue;
+            if (!payloadIssue || payloadIssue.pull_request) return;
 
             const owner = context.repo.owner;
             const repo = context.repo.repo;
-            const issue_number = issue.number;
+            const issue_number = payloadIssue.number;
             const eventName = context.eventName;
             const action = context.payload.action;
             const isOpened = eventName === "issues" && action === "opened";
+            const isEdited = eventName === "issues" && action === "edited";
             const isClosed = eventName === "issues" && action === "closed";
-            const isOpen = issue.state === "open";
+            const isCommentEvent = eventName === "issue_comment";
 
+            // Always fetch live issue state & labels so concurrent events never act on stale snapshots
+            const { data: issue } = await github.rest.issues.get({
+              owner,
+              repo,
+              issue_number,
+            });
+            if (!issue || issue.pull_request) return;
+
+            const isOpen = issue.state === "open";
             const title = issue.title || "";
             const body = issue.body || "";
-            const isBotComment = context.payload.comment?.user?.type === "Bot";
-            const commentBody = isBotComment ? "" : (context.payload.comment?.body || "");
+            const payloadComment = context.payload.comment || null;
+            const isBotIssue = issue.user?.type === "Bot";
+            const isBotComment = payloadComment?.user?.type === "Bot";
+            const commentBody = isBotComment ? "" : (payloadComment?.body || "");
 
-            const existingLabels = new Set((issue.labels || []).map((l) => l.name));
+            const existingLabels = new Set(
+              (issue.labels || [])
+                .map((l) => (typeof l === "string" ? l : l?.name))
+                .filter(Boolean)
+            );
             const labelsToAdd = [];
             const labelsToRemove = new Set();
 
@@ -105,7 +135,7 @@ jobs:
             // 3. Module area routing: ONLY on issues.opened (never scan issue_comment)
             if (isOpened) {
               const formAreaLabels = [];
-              const moduleSectionMatch = body.match(/###\s+涉及模块(?:（Module）)?\s*\r?\n([\s\S]*?)(?=\r?\n###\s+|$)/);
+              const moduleSectionMatch = body.match(/###\s+涉及模块(?:[（(]Module[）)])?\s*\r?\n([\s\S]*?)(?=\r?\n###\s+|$)/);
               const moduleSectionText = moduleSectionMatch ? moduleSectionMatch[1] : "";
               const formAreaRe = /\(area:\s*(ai-audio|ui-i18n|platform-win|core-music|feedback-ops)\)/gi;
               for (const match of moduleSectionText.matchAll(formAreaRe)) {
@@ -117,7 +147,6 @@ jobs:
               if (formAreaLabels.length > 0) {
                 labelsToAdd.push(...new Set(formAreaLabels));
               } else if (!hasExistingAreaLabel) {
-                // Lightweight keyword fallback only when form area is absent and issue has no area:* label
                 const issueLower = `${title}\n${body}`.toLowerCase();
                 if (/(\bmp3\b|\bwav\b|\bflac\b|\bm4a\b|demucs|basic.?pitch|\bai\b|扒谱|转谱|sidecar)/i.test(issueLower)) {
                   labelsToAdd.push("area: ai-audio");
@@ -140,11 +169,9 @@ jobs:
             // 4. Bug diagnostic log check (only for open Bug issues)
             function hasDiagnosticLogEvidence(text) {
               const source = String(text || "");
-              // Real structured log line with level tag ([INFO]/[WARN]/[ERROR]/[DEBUG]/[TRACE]) + message
               if (/(?:^|\n)\s*(?:\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\]?\s+)?\[(INFO|WARN|ERROR|DEBUG|TRACE)\]\s+\S+/m.test(source)) {
                 return true;
               }
-              // Require structured timestamp log lines (ISO millisecond/Z or at least 2 timestamped lines)
               if (/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+Z?|Z)\b/.test(source)) {
                 return true;
               }
@@ -152,14 +179,12 @@ jobs:
               if (timestampLines && timestampLines.length >= 2) {
                 return true;
               }
-              // Fenced code block containing skyduet.log or non-empty ```log block
               if (/```[^\n]*\n[\s\S]*?skyduet\.log[\s\S]*?```/i.test(source)) {
                 return true;
               }
               if (/```log\s*\n(?!\s*\(no log lines recorded\)\s*\n)\s*\S[\s\S]*?```/i.test(source)) {
                 return true;
               }
-              // GitHub uploaded file attachment URL (repo /files/ or /user-attachments/files/)
               if (/https:\/\/github\.com\/(?:user-attachments\/files\/|[^/\s]+\/[^/\s]+\/files\/)\d+\//i.test(source)) {
                 return true;
               }
@@ -179,9 +204,88 @@ jobs:
               }
             }
 
-            // 5. Initial triage state on opened issue
-            if (isOpened && isOpen && !existingLabels.has("triage: ready")) {
-              labelsToAdd.push("triage: needs-diagnosis");
+            // 5. Idempotent triage self-heal across all open `issues` events
+            // Ensures an open issue never lacks `triage: needs-diagnosis` unless it already has
+            // an approved/bypass/terminal label.
+            const TRIAGE_OR_TERMINAL_LABELS = [
+              "triage: ready",
+              "triage: needs-diagnosis",
+              "complexity: low",
+              "duplicate",
+              "wontfix",
+            ];
+            if (eventName === "issues" && isOpen) {
+              const hasAnyTriageOrTerminal = TRIAGE_OR_TERMINAL_LABELS.some((l) =>
+                existingLabels.has(l)
+              );
+              if (!hasAnyTriageOrTerminal) {
+                labelsToAdd.push("triage: needs-diagnosis");
+              }
+            }
+
+            // 6. Tiered public text hygiene & format patrol (content-changing events only)
+            // Runs only on issues.opened/edited and issue_comment.created/edited so `labeled`
+            // bursts never race with comment creation.
+            const shouldPatrolIssue = (isOpened || isEdited) && isOpen && !isBotIssue;
+            const shouldPatrolComment =
+              isCommentEvent &&
+              isOpen &&
+              !isBotComment &&
+              payloadComment &&
+              !String(payloadComment.body || "").includes("<!-- skyduet-issue-governance:");
+
+            let pendingReminder = null;
+
+            if (shouldPatrolIssue || shouldPatrolComment) {
+              const gov = await import(
+                pathToFileURL(path.resolve("scripts/check-issue-governance.mjs")).href
+              );
+
+              if (shouldPatrolIssue) {
+                const assoc = String(
+                  issue.author_association || payloadIssue.author_association || ""
+                ).toUpperCase();
+                const role = assoc === "OWNER" || assoc === "MEMBER" ? "maintainer" : "external";
+                const result = gov.validateIssueGovernance({
+                  title,
+                  body,
+                  labels: [...existingLabels],
+                  role,
+                });
+
+                const holdsNeedsDiagnosis =
+                  role === "maintainer" &&
+                  !existingLabels.has("triage: ready") &&
+                  !existingLabels.has("complexity: low");
+
+                if (!result.ok && holdsNeedsDiagnosis) {
+                  labelsToAdd.push("triage: needs-diagnosis");
+                }
+
+                pendingReminder = {
+                  gov,
+                  kind: "issue",
+                  role,
+                  holdsNeedsDiagnosis,
+                  marker: `${gov.GOVERNANCE_MARKER_PREFIX}issue -->`,
+                  result,
+                };
+              } else if (shouldPatrolComment) {
+                const assoc = String(payloadComment.author_association || "").toUpperCase();
+                const role = assoc === "OWNER" || assoc === "MEMBER" ? "maintainer" : "external";
+                const result = gov.validateCommentGovernance({
+                  body: commentBody,
+                  role,
+                });
+
+                pendingReminder = {
+                  gov,
+                  kind: "comment",
+                  role,
+                  marker: `${gov.GOVERNANCE_MARKER_PREFIX}comment:${payloadComment.id} -->`,
+                  result,
+                };
+              }
             }
 
             // Apply label removals
@@ -203,7 +307,7 @@ jobs:
               });
             }
 
-            // 6. Only post a concise reminder when a newly opened Bug lacks diagnostic logs
+            // Post diagnostic log reminder on newly opened Bug lacking logs
             if (shouldRequestLogs) {
               await github.rest.issues.createComment({
                 owner,
@@ -211,4 +315,60 @@ jobs:
                 issue_number,
                 body: "未检测到脱敏诊断日志，已暂标 `status: needs-logs`。请通过软件内「一键脱敏上报」或在评论补充 `skyduet.log` 片段/日志附件，补齐后会自动移除该标签。",
               });
+            }
+
+            // Post or update anti-spam governance reminder comment
+            if (pendingReminder) {
+              const { gov, kind, role, marker, result } = pendingReminder;
+              const existingComments = await github.paginate(
+                github.rest.issues.listComments,
+                { owner, repo, issue_number, per_page: 100 }
+              );
+              const matchedReminder = existingComments.find(
+                (c) => c.user?.type === "Bot" && String(c.body || "").includes(marker)
+              );
+
+              if (!result.ok) {
+                const reminderBody = gov.formatGovernanceReminderComment({
+                  marker,
+                  kind,
+                  role,
+                  publicPrivacyReminders: result.publicPrivacyReminders,
+                  publicMaintainerReminders: result.publicMaintainerReminders,
+                  holdsNeedsDiagnosis: Boolean(pendingReminder.holdsNeedsDiagnosis),
+                  resolved: false,
+                });
+                if (matchedReminder) {
+                  if (matchedReminder.body !== reminderBody) {
+                    await github.rest.issues.updateComment({
+                      owner,
+                      repo,
+                      comment_id: matchedReminder.id,
+                      body: reminderBody,
+                    });
+                  }
+                } else {
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number,
+                    body: reminderBody,
+                  });
+                }
+              } else if (matchedReminder) {
+                const resolvedBody = gov.formatGovernanceReminderComment({
+                  marker,
+                  kind,
+                  role,
+                  resolved: true,
+                });
+                if (matchedReminder.body !== resolvedBody) {
+                  await github.rest.issues.updateComment({
+                    owner,
+                    repo,
+                    comment_id: matchedReminder.id,
+                    body: resolvedBody,
+                  });
+                }
+              }
             }
