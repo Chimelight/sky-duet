@@ -395,7 +395,11 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       String(project.duetClip.startMs),
       String(project.duetClip.endMs),
     ];
-    if (project.playMode === "solo" && analysis.soloMixdownReport) {
+    if (
+      project.playMode === "solo" &&
+      project.tracks.length > 1 &&
+      analysis.soloMixdownReport
+    ) {
       parts.push(
         `solo:${analysis.soloMixdownReport.instrumentId}:${analysis.soloMixdownReport.events.length}`
       );
@@ -420,7 +424,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       project.playMode === "duet" ? clipDur : project.meta.durationMs
     );
     const hasSoloMixdown =
-      project.playMode === "solo" && Boolean(analysis.soloMixdownReport);
+      project.playMode === "solo" &&
+      project.tracks.length > 1 &&
+      Boolean(analysis.soloMixdownReport);
     const effectiveSoloId =
       soloTrackId && project.tracks.some((tr) => tr.id === soloTrackId)
         ? soloTrackId
@@ -493,7 +499,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   useEffect(() => {
     if (!project) return;
     const hasSoloMixdown =
-      project.playMode === "solo" && Boolean(analysis?.soloMixdownReport);
+      project.playMode === "solo" &&
+      project.tracks.length > 1 &&
+      Boolean(analysis?.soloMixdownReport);
     const effectiveSoloId =
       soloTrackId && project.tracks.some((tr) => tr.id === soloTrackId)
         ? soloTrackId
@@ -1141,12 +1149,31 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               </div>
             </div>
           ) : (
-            <div className="shrink-0 px-4 py-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] flex items-center justify-between text-xs">
+            <div
+              data-testid="studio-solo-banner"
+              className="shrink-0 px-4 py-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] flex items-center justify-between text-xs"
+            >
               <span>
                 <strong>{t("studio.soloBanner.title")}</strong>
-                {t("studio.soloBanner.desc", {
-                  notes: analysis.soloMixdownReport?.mappedNotes ?? 0,
-                })}
+                {project.tracks.length > 1 && analysis.soloMixdownReport
+                  ? t("studio.soloBanner.desc", {
+                      notes: analysis.soloMixdownReport.mappedNotes,
+                    })
+                  : t("studio.soloBanner.descSingle", {
+                      instrument: (() => {
+                        const firstTrack = project.tracks[0];
+                        if (!firstTrack) return "";
+                        const firstInst = resolveInstrument(
+                          instMap,
+                          firstTrack.mapping.targetInstrumentId
+                        );
+                        return instrumentName(
+                          firstInst,
+                          firstTrack.mapping.targetInstrumentId
+                        );
+                      })(),
+                      notes: analysis.mappedTracks[0]?.mappedNotes ?? 0,
+                    })}
               </span>
             </div>
           )}

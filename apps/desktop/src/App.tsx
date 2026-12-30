@@ -1586,9 +1586,15 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   }) => {
     if (!activeAnalysis) return;
     const isSolo = activeAnalysis.project.playMode === "solo";
+    const hasSoloMixdown =
+      isSolo &&
+      activeAnalysis.project.tracks.length > 1 &&
+      Boolean(activeAnalysis.soloMixdownReport);
     const report =
       isSolo && params.trackId === SOLO_MIXDOWN_TRACK_ID
-        ? activeAnalysis.soloMixdownReport
+        ? hasSoloMixdown
+          ? activeAnalysis.soloMixdownReport
+          : activeAnalysis.mappedTracks[0]
         : activeAnalysis.mappedTracks.find((r) => r.trackId === params.trackId);
     if (!report) return;
 
