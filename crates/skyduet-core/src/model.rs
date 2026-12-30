@@ -135,6 +135,8 @@ pub struct TrackMapping {
     pub target_instrument_id: String,
     #[serde(default)]
     pub octave_shift: i8,
+    #[serde(default)]
+    pub lock_octave_shift: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drum_simplify_level: Option<DrumSimplifyLevel>,
     #[serde(skip_serializing_if = "Option::is_none")]

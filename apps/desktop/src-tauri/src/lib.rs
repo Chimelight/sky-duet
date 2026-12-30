@@ -4530,6 +4530,7 @@ mod tests {
                 mode: MappingMode::Melody15Key,
                 target_instrument_id: "violin_triumph".to_string(),
                 octave_shift: 0,
+                lock_octave_shift: false,
                 drum_simplify_level: None,
                 drum_map: None,
                 melody_to_drum_strategy: None,
