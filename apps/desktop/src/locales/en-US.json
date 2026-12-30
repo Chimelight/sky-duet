@@ -36,7 +36,7 @@
   "nav.atlas": "Atlas",
   "nav.settings": "Settings",
   "nav.overlay": "Overlay",
-  "nav.overlayTooltip": "Open in-game 3-state overlay",
+  "nav.overlayTooltip": "Toggle in-game 3-state overlay",
   "nav.recoverOverlay": "Unlock",
   "nav.recoverOverlayTooltip": "Disable overlay click-through and restore interactive console",
   "nav.devBadge": "DEV",

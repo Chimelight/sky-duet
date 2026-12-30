@@ -262,6 +262,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   const [overlayVisible, setOverlayVisible] = useState<boolean>(isOverlayWindow);
   const [showPreviewOverlay, setShowPreviewOverlay] = useState(false);
   const [standaloneOverlayOpen, setStandaloneOverlayOpen] = useState(false);
+  const overlayVisibilityInFlightRef = useRef(false);
   const [loading, setLoading] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [githubTokenStatus, setGithubTokenStatus] = useState<GithubTokenStatus>(
@@ -1612,17 +1613,38 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     });
   };
 
+  const applyStandaloneOverlayVisibility = async (nextVisible: boolean) => {
+    if (overlayVisibilityInFlightRef.current) return;
+    overlayVisibilityInFlightRef.current = true;
+    try {
+      setShowPreviewOverlay(false);
+      await setOverlayVisibility(nextVisible);
+      setStandaloneOverlayOpen(nextVisible);
+    } catch (e) {
+      showToast(
+        t(nextVisible ? "toast.overlayOpenFailed" : "toast.overlayCloseFailed", {
+          error: formatError(e),
+        })
+      );
+    } finally {
+      overlayVisibilityInFlightRef.current = false;
+    }
+  };
+
   const handleOpenOverlay = () => {
     if (isTauriRuntime()) {
-      setShowPreviewOverlay(false);
-      setStandaloneOverlayOpen(true);
-      void setOverlayVisibility(true).catch((e) => {
-        setStandaloneOverlayOpen(false);
-        showToast(t("toast.overlayOpenFailed", { error: formatError(e) }));
-      });
+      void applyStandaloneOverlayVisibility(true);
       return;
     }
     setShowPreviewOverlay(true);
+  };
+
+  const handleToggleOverlay = () => {
+    if (isTauriRuntime()) {
+      void applyStandaloneOverlayVisibility(!standaloneOverlayOpen);
+      return;
+    }
+    setShowPreviewOverlay((v) => !v);
   };
 
   if (isOverlayWindow) {
@@ -1733,8 +1755,9 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
 
         <button
           type="button"
-          onClick={handleOpenOverlay}
+          onClick={handleToggleOverlay}
           data-testid="nav-overlay-btn"
+          aria-pressed={standaloneOverlayOpen || showPreviewOverlay}
           title={t("nav.overlayTooltip")}
           className={`w-14 py-2 rounded-md flex flex-col items-center gap-1 text-[11px] transition cursor-pointer ${
             standaloneOverlayOpen || showPreviewOverlay
