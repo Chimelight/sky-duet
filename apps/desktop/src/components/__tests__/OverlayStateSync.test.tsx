@@ -412,6 +412,87 @@ describe("Overlay cross-window state sync & error handling (GitHub Issue #49)", 
     expect(navOverlayBtn).toHaveClass("font-medium");
   });
 
+  it("toggles overlay open and closed via sidebar nav-overlay-btn, guards re-entry, and rolls back with error toast on failure (#94)", async () => {
+    const tracker = trackUnhandledRejections();
+
+    try {
+      const openDeferred = createDeferred<void>();
+      bridgeMocks.setOverlayVisibility
+        .mockReturnValueOnce(openDeferred.promise)
+        .mockRejectedValueOnce(new Error("close handle busy"))
+        .mockResolvedValueOnce(undefined);
+
+      render(<App />);
+
+      const navOverlayBtn = await screen.findByTestId("nav-overlay-btn");
+      expect(navOverlayBtn).toHaveAttribute("aria-pressed", "false");
+      expect(navOverlayBtn).not.toHaveClass("font-medium");
+
+      // 1. Click to open while IPC is pending; rapid second click must be ignored by re-entry guard
+      fireEvent.click(navOverlayBtn);
+      fireEvent.click(navOverlayBtn);
+      expect(bridgeMocks.setOverlayVisibility).toHaveBeenCalledTimes(1);
+      expect(bridgeMocks.setOverlayVisibility).toHaveBeenLastCalledWith(true);
+      // Only switches highlighted state AFTER real IPC success (not optimistically)
+      expect(navOverlayBtn).toHaveAttribute("aria-pressed", "false");
+
+      await act(async () => {
+        openDeferred.resolve(undefined);
+        await Promise.resolve();
+      });
+
+      await waitFor(() => {
+        expect(navOverlayBtn).toHaveAttribute("aria-pressed", "true");
+        expect(navOverlayBtn).toHaveClass("font-medium");
+      });
+
+      // 2. Click again to close, but setOverlayVisibility(false) rejects -> stays open & shows error toast
+      fireEvent.click(navOverlayBtn);
+      expect(bridgeMocks.setOverlayVisibility).toHaveBeenCalledTimes(2);
+      expect(bridgeMocks.setOverlayVisibility).toHaveBeenLastCalledWith(false);
+
+      const closeErrToast = await screen.findByTestId("app-toast");
+      expect(closeErrToast).toHaveTextContent("关闭悬浮窗失败");
+      expect(closeErrToast).toHaveTextContent("close handle busy");
+      expect(navOverlayBtn).toHaveAttribute("aria-pressed", "true");
+      expect(navOverlayBtn).toHaveClass("font-medium");
+
+      // 3. Retry close succeeds -> state updates cleanly to closed
+      fireEvent.click(navOverlayBtn);
+      expect(bridgeMocks.setOverlayVisibility).toHaveBeenCalledTimes(3);
+      expect(bridgeMocks.setOverlayVisibility).toHaveBeenLastCalledWith(false);
+
+      await waitFor(() => {
+        expect(navOverlayBtn).toHaveAttribute("aria-pressed", "false");
+        expect(navOverlayBtn).not.toHaveClass("font-medium");
+      });
+
+      // 4. If backend emits overlay-visibility(true) while an open IPC later rejects,
+      // catch must NOT clobber the newer event state back to false
+      const staleRejectDeferred = createDeferred<void>();
+      bridgeMocks.setOverlayVisibility.mockReturnValueOnce(
+        staleRejectDeferred.promise
+      );
+      fireEvent.click(navOverlayBtn);
+      act(() => {
+        emitOverlayVisibility(true);
+      });
+      expect(navOverlayBtn).toHaveAttribute("aria-pressed", "true");
+
+      await act(async () => {
+        staleRejectDeferred.reject(new Error("late timeout"));
+        await Promise.resolve();
+      });
+      expect(navOverlayBtn).toHaveAttribute("aria-pressed", "true");
+      expect(screen.getByTestId("app-toast")).toHaveTextContent("打开悬浮窗失败");
+
+      await new Promise((r) => setTimeout(r, 10));
+      expect(tracker.unhandled).toEqual([]);
+    } finally {
+      tracker.dispose();
+    }
+  });
+
   it("does not optimistically show success banner or leak unhandled rejections when emergency stop rejects (expanded & mini bar)", async () => {
     const tracker = trackUnhandledRejections();
 

@@ -36,7 +36,7 @@
   "nav.atlas": "导航",
   "nav.settings": "设置",
   "nav.overlay": "悬浮窗",
-  "nav.overlayTooltip": "打开游戏内三态悬浮窗",
+  "nav.overlayTooltip": "打开或关闭游戏内三态悬浮窗",
   "nav.recoverOverlay": "解除穿透",
   "nav.recoverOverlayTooltip": "解除悬浮窗点击穿透并恢复为可交互展开态",
   "nav.devBadge": "DEV",

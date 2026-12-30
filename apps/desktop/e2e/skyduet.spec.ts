@@ -801,8 +801,9 @@ test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-13)", () => {
 
     await page.goto("/");
 
-    // Click sidebar "悬浮窗" button
-    await page.locator("nav").getByRole("button", { name: "悬浮窗" }).click();
+    // Click sidebar "悬浮窗" button to open
+    const navOverlayBtn = page.getByTestId("nav-overlay-btn");
+    await navOverlayBtn.click();
 
     await expect
       .poll(async () => {
@@ -819,8 +820,25 @@ test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-13)", () => {
 
     // Must NOT render the browser-preview fallback overlay inside the main window
     await expect(page.getByTestId("in-page-overlay-preview")).toHaveCount(0);
+    await expect(navOverlayBtn).toHaveAttribute("aria-pressed", "true");
 
-    // Also load demo and click Library card "悬浮窗开弹"
+    // Clicking sidebar "悬浮窗" again toggles the overlay closed (#94)
+    await navOverlayBtn.click();
+    await expect
+      .poll(async () => {
+        return page.evaluate(() => {
+          const st = (
+            window as unknown as {
+              __MOCK_OVERLAY_STATE__: { visibilityCalls: boolean[] };
+            }
+          ).__MOCK_OVERLAY_STATE__;
+          return st.visibilityCalls;
+        });
+      })
+      .toEqual([true, false]);
+    await expect(navOverlayBtn).toHaveAttribute("aria-pressed", "false");
+
+    // Also load demo and click Library card "悬浮窗开弹" (always opens overlay)
     await page.getByRole("button", { name: "加载 F 大调三轨演示曲" }).click();
     await page.locator("nav").getByRole("button", { name: "曲库" }).click();
     await page.getByRole("button", { name: "悬浮窗开弹" }).click();
@@ -836,7 +854,7 @@ test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-13)", () => {
           return st.visibilityCalls;
         });
       })
-      .toEqual([true, true]);
+      .toEqual([true, false, true]);
 
     await expect(page.getByTestId("in-page-overlay-preview")).toHaveCount(0);
 
