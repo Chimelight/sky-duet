@@ -2,18 +2,15 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpCircle,
-  AudioLines,
   Bug,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  CircleDashed,
   ClipboardCopy,
   Code2,
   Download,
   ExternalLink,
   FolderOpen,
-  HardDrive,
   KeyRound,
   Keyboard,
   Loader2,
@@ -34,10 +31,6 @@ import {
 import {
   formatBytes,
   KEY_NAMES,
-  type AiInstallOptions,
-  type AiProgressEvent,
-  type AiTranscribeOptions,
-  type AiTranscriberStatus,
   type AppSettings,
   type AudioDeviceInfo,
   type CalibrationResponse,
@@ -67,19 +60,6 @@ import { ReleaseNotesView } from "./ReleaseNotesView";
 interface SettingsPageProps {
   settings: AppSettings;
   audioDevices: AudioDeviceInfo[];
-  aiStatus: AiTranscriberStatus | null;
-  aiProgress: AiProgressEvent | null;
-  aiLastError: string | null;
-  aiInstallOptions: AiInstallOptions;
-  aiTranscribeOptions: AiTranscribeOptions;
-  onChangeAiInstallOptions: (next: AiInstallOptions) => void;
-  onChangeAiTranscribeOptions: (next: AiTranscribeOptions) => void;
-  onInstallAi: () => Promise<void>;
-  onCancelAiTask: () => Promise<void>;
-  onRefreshAiStatus: () => Promise<void>;
-  onOpenAiRuntimeDir: () => Promise<void>;
-  onUninstallAi: () => Promise<void>;
-  onDismissAiError: () => void;
   onSaveSettings: (next: AppSettings) => Promise<void>;
   onCalibrateKey: () => Promise<CalibrationResponse>;
   githubTokenStatus: GithubTokenStatus;
@@ -159,19 +139,6 @@ const STEAM_DEFAULT_KEYS_8 = ["Y", "U", "I", "O", "P", "H", "J", "K"];
 export const SettingsPage: React.FC<SettingsPageProps> = ({
   settings,
   audioDevices,
-  aiStatus,
-  aiProgress,
-  aiLastError,
-  aiInstallOptions,
-  aiTranscribeOptions,
-  onChangeAiInstallOptions,
-  onChangeAiTranscribeOptions,
-  onInstallAi,
-  onCancelAiTask,
-  onRefreshAiStatus,
-  onOpenAiRuntimeDir,
-  onUninstallAi,
-  onDismissAiError,
   onSaveSettings,
   onCalibrateKey,
   githubTokenStatus,
@@ -199,12 +166,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [calibrating, setCalibrating] = useState(false);
   const [calibMsg, setCalibMsg] = useState<string | null>(null);
 
-  // AI Transcriber local UI state
-  const [refreshingAi, setRefreshingAi] = useState(false);
-  const [cancellingAi, setCancellingAi] = useState(false);
-  const [confirmUninstallAi, setConfirmUninstallAi] = useState(false);
-  const [uninstallingAi, setUninstallingAi] = useState(false);
-
   // Key sequence self-test state
   const [testingGrid, setTestingGrid] = useState<"15" | "8" | null>(null);
   const [keyTestMsg, setKeyTestMsg] = useState<string | null>(null);
@@ -228,39 +189,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [savingGithubToken, setSavingGithubToken] = useState(false);
 
   const developerMode = Boolean(settings.developerMode);
-
-  const aiInstalling = Boolean(
-    aiStatus?.installing ||
-      (aiProgress && !aiProgress.done && aiProgress.task === "install")
-  );
-  const aiBusy = Boolean(
-    aiStatus?.busy ||
-      (aiProgress && !aiProgress.done && aiProgress.task === "transcribe")
-  );
-  const aiRunning = aiInstalling || aiBusy;
-  const aiDiskUsageBytes = aiStatus?.diskUsageBytes ?? 0;
-  const aiRuntimeDirDisplay =
-    aiStatus?.runtimeDir || aiStatus?.scriptDir || "";
-  const canUninstallAi = Boolean(
-    aiStatus && (aiStatus.installed || aiDiskUsageBytes > 0)
-  );
-  const aiProgressPercent = aiProgress
-    ? Math.max(0, Math.min(100, Math.round(aiProgress.progress || 0)))
-    : 0;
-
-  useEffect(() => {
-    if (aiRunning || !canUninstallAi) {
-      setConfirmUninstallAi(false);
-    }
-  }, [aiRunning, canUninstallAi]);
-
-  const aiHealthItems = [
-    { label: "ONNX Runtime", ok: Boolean(aiStatus?.hasOnnx) },
-    { label: "Basic Pitch", ok: Boolean(aiStatus?.hasBasicPitch) },
-    { label: "Demucs", ok: Boolean(aiStatus?.hasDemucs) },
-    { label: "FFmpeg", ok: Boolean(aiStatus?.hasFfmpeg) },
-    { label: "NVIDIA GPU", ok: Boolean(aiStatus?.gpuAvailable) },
-  ];
 
   const refreshHotkeyDiagnostics = async () => {
     setRefreshingHotkeys(true);
@@ -513,403 +441,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         </div>
       </section>
 
-      {/* Section 2: Offline AI Audio Transcriber Extension */}
-      <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-sm font-medium">
-            <AudioLines className="w-4 h-4 text-[var(--accent-primary)]" />
-            {t("settings.ai.title")}
-          </div>
-
-          {aiRunning ? (
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent-primary)]/12 text-[var(--accent-primary)] border border-[var(--accent-primary)]/30 px-2.5 py-0.5 text-xs font-medium">
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              {aiInstalling
-                ? t("settings.ai.badgeInstalling")
-                : t("settings.ai.badgeTranscribing")}
-            </span>
-          ) : aiStatus?.installed ? (
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 px-2.5 py-0.5 text-xs font-medium">
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              {t("settings.ai.badgeReady")}
-            </span>
-          ) : (
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/12 text-amber-600 dark:text-amber-400 border border-amber-500/35 px-2.5 py-0.5 text-xs font-medium">
-              <AlertTriangle className="w-3.5 h-3.5" />
-              {t("settings.ai.badgeNotInstalled")}
-            </span>
-          )}
-        </div>
-
-        {/* Component Health Capsules */}
-        <div className="space-y-2">
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            {aiHealthItems.map((item) => (
-              <span
-                key={item.label}
-                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 border font-medium ${
-                  item.ok
-                    ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30"
-                    : "bg-[var(--bg-surface)] text-[var(--text-muted)] border-[var(--border-subtle)]"
-                }`}
-              >
-                {item.ok ? (
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                ) : (
-                  <CircleDashed className="w-3.5 h-3.5 opacity-60" />
-                )}
-                <span>{item.label}</span>
-              </span>
-            ))}
-          </div>
-
-          <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-xs space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
-                <HardDrive className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
-                <span>{t("settings.ai.storageTitle")}</span>
-              </div>
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-0.5 text-[11px] font-mono-num text-[var(--text-primary)]">
-                <span className="text-[var(--text-muted)]">
-                  {t("settings.ai.diskUsageLabel")}
-                </span>
-                <span className="font-semibold">
-                  {formatBytes(aiDiskUsageBytes)}
-                </span>
-              </span>
-            </div>
-
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[var(--text-muted)] shrink-0">
-                {t("settings.ai.dirLabel")}
-              </span>
-              <span
-                className="font-mono-num truncate text-[var(--text-primary)]"
-                title={aiRuntimeDirDisplay || undefined}
-              >
-                {aiRuntimeDirDisplay || t("settings.ai.dirDesktopOnly")}
-              </span>
-            </div>
-
-            {aiStatus?.message && (
-              <div className="text-[11px] text-[var(--text-muted)]">
-                {t("settings.ai.statusNote", { message: aiStatus.message })}
-              </div>
-            )}
-
-            <p className="text-[11px] text-[var(--text-muted)]">
-              {t("settings.ai.persistenceHint")}
-            </p>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)]">
-              <button
-                type="button"
-                onClick={() => void onOpenAiRuntimeDir()}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1 font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] transition cursor-pointer"
-              >
-                <FolderOpen className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
-                {t("settings.ai.openDirBtn")}
-              </button>
-
-              {canUninstallAi && (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {confirmUninstallAi ? (
-                    <>
-                      <button
-                        type="button"
-                        disabled={aiRunning || uninstallingAi}
-                        onClick={async () => {
-                          setUninstallingAi(true);
-                          try {
-                            await onUninstallAi();
-                            setConfirmUninstallAi(false);
-                          } finally {
-                            setUninstallingAi(false);
-                          }
-                        }}
-                        className="inline-flex items-center gap-1.5 rounded-md bg-red-600 text-white px-2.5 py-1 font-medium hover:bg-red-700 transition cursor-pointer disabled:opacity-50"
-                      >
-                        {uninstallingAi ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <Trash2 className="w-3.5 h-3.5" />
-                        )}
-                        {uninstallingAi
-                          ? t("settings.ai.uninstallingBtn")
-                          : t("settings.ai.confirmUninstallBtn", {
-                              size: formatBytes(aiDiskUsageBytes),
-                            })}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={uninstallingAi}
-                        onClick={() => setConfirmUninstallAi(false)}
-                        className="inline-flex items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1 font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
-                      >
-                        {t("common.cancel")}
-                      </button>
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={aiRunning || uninstallingAi}
-                      onClick={() => setConfirmUninstallAi(true)}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-red-500/40 bg-[var(--bg-card)] px-2.5 py-1 font-medium text-red-600 dark:text-red-400 hover:bg-red-500/10 transition cursor-pointer disabled:opacity-50"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      {t("settings.ai.uninstallBtn")}
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* Install Switches & Default Sky Note Filter Parameters */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs pt-2 border-t border-[var(--border-subtle)]">
-          <div className="space-y-2.5">
-            <div className="font-medium text-[var(--text-primary)]">
-              {t("settings.ai.installOptionsTitle")}
-            </div>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                disabled={aiRunning}
-                checked={aiInstallOptions.useChinaMirror}
-                onChange={(e) =>
-                  onChangeAiInstallOptions({
-                    ...aiInstallOptions,
-                    useChinaMirror: e.target.checked,
-                  })
-                }
-              />
-              <span>{t("settings.ai.chinaMirror")}</span>
-            </label>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                disabled={aiRunning}
-                checked={aiInstallOptions.enableCuda}
-                onChange={(e) =>
-                  onChangeAiInstallOptions({
-                    ...aiInstallOptions,
-                    enableCuda: e.target.checked,
-                  })
-                }
-              />
-              <span>
-                {t("settings.ai.enableCuda")}
-                {aiStatus?.gpuAvailable && (
-                  <span className="ml-1.5 text-emerald-600 dark:text-emerald-400">
-                    {t("settings.ai.gpuDetected")}
-                  </span>
-                )}
-              </span>
-            </label>
-            <p className="text-[11px] text-[var(--text-muted)]">
-              {t("settings.ai.installHint")}
-            </p>
-          </div>
-
-          <div className="space-y-3">
-            <div className="font-medium text-[var(--text-primary)]">
-              {t("settings.ai.filterTitle")}
-            </div>
-
-            <div className="space-y-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[var(--text-muted)]">
-                  {t("settings.ai.minNoteMs")}
-                </span>
-                <div className="flex items-center gap-1">
-                  <input
-                    type="number"
-                    min={30}
-                    max={150}
-                    step={5}
-                    value={aiTranscribeOptions.minNoteMs}
-                    onChange={(e) => {
-                      const raw = Number(e.target.value);
-                      const clamped = Math.max(
-                        30,
-                        Math.min(150, Number.isFinite(raw) ? raw : 65)
-                      );
-                      onChangeAiTranscribeOptions({
-                        ...aiTranscribeOptions,
-                        minNoteMs: clamped,
-                      });
-                    }}
-                    className="w-16 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-right font-mono-num"
-                  />
-                  <span className="text-[var(--text-muted)] font-mono-num">
-                    ms
-                  </span>
-                </div>
-              </div>
-              <input
-                type="range"
-                min={30}
-                max={150}
-                step={5}
-                value={aiTranscribeOptions.minNoteMs}
-                onChange={(e) =>
-                  onChangeAiTranscribeOptions({
-                    ...aiTranscribeOptions,
-                    minNoteMs: Number(e.target.value),
-                  })
-                }
-                className="w-full accent-[var(--accent-primary)]"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[var(--text-muted)]">
-                  {t("settings.ai.minVel")}
-                </span>
-                <input
-                  type="number"
-                  min={10}
-                  max={80}
-                  step={1}
-                  value={aiTranscribeOptions.minVel}
-                  onChange={(e) => {
-                    const raw = Number(e.target.value);
-                    const clamped = Math.max(
-                      10,
-                      Math.min(80, Number.isFinite(raw) ? raw : 32)
-                    );
-                    onChangeAiTranscribeOptions({
-                      ...aiTranscribeOptions,
-                      minVel: clamped,
-                    });
-                  }}
-                  className="w-16 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-right font-mono-num"
-                />
-              </div>
-              <input
-                type="range"
-                min={10}
-                max={80}
-                step={1}
-                value={aiTranscribeOptions.minVel}
-                onChange={(e) =>
-                  onChangeAiTranscribeOptions({
-                    ...aiTranscribeOptions,
-                    minVel: Number(e.target.value),
-                  })
-                }
-                className="w-full accent-[var(--accent-primary)]"
-              />
-            </div>
-          </div>
-        </div>
-
-        {/* Action Buttons */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)] text-xs">
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              disabled={aiRunning || uninstallingAi}
-              onClick={() => void onInstallAi()}
-              className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3.5 py-1.5 font-medium hover:opacity-90 transition cursor-pointer disabled:opacity-50"
-            >
-              {aiInstalling ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Download className="w-3.5 h-3.5" />
-              )}
-              {aiStatus?.installed
-                ? t("settings.ai.reinstallBtn")
-                : t("settings.ai.installBtn")}
-            </button>
-
-            {aiRunning && (
-              <button
-                disabled={cancellingAi}
-                onClick={async () => {
-                  setCancellingAi(true);
-                  try {
-                    await onCancelAiTask();
-                  } finally {
-                    setCancellingAi(false);
-                  }
-                }}
-                className="inline-flex items-center gap-1 rounded-md border border-red-500/40 bg-[var(--bg-surface)] px-3 py-1.5 font-medium text-red-500 hover:bg-red-500/10 transition cursor-pointer disabled:opacity-50"
-              >
-                <X className="w-3.5 h-3.5" />
-                {cancellingAi
-                  ? t("common.cancelling")
-                  : t("settings.ai.cancelBtn")}
-              </button>
-            )}
-          </div>
-
-          <button
-            disabled={refreshingAi || uninstallingAi}
-            onClick={async () => {
-              setRefreshingAi(true);
-              try {
-                await onRefreshAiStatus();
-              } finally {
-                setRefreshingAi(false);
-              }
-            }}
-            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
-          >
-            <RefreshCw
-              className={`w-3.5 h-3.5 ${refreshingAi ? "animate-spin" : ""}`}
-            />
-            {t("settings.ai.refreshBtn")}
-          </button>
-        </div>
-
-        {/* Real-time AI Progress Bar */}
-        {aiProgress && !aiProgress.done && (
-          <div className="rounded-md border border-[var(--accent-primary)]/35 bg-[var(--accent-primary)]/5 p-3 space-y-2 text-xs">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-medium text-[var(--text-primary)]">
-                {aiProgress.task === "install"
-                  ? t("settings.ai.progressInstall")
-                  : t("settings.ai.progressTranscribe")}
-              </span>
-              <span className="font-mono-num font-semibold text-[var(--accent-primary)]">
-                {aiProgressPercent}%
-              </span>
-            </div>
-            <div className="h-2 w-full rounded-full bg-[var(--bg-muted)] overflow-hidden">
-              <div
-                className="h-full rounded-full bg-[var(--accent-primary)] transition-all duration-300"
-                style={{ width: `${aiProgressPercent}%` }}
-              />
-            </div>
-            <div className="text-[11px] text-[var(--text-muted)]">
-              {aiProgress.message}
-            </div>
-          </div>
-        )}
-
-        {/* Recent AI Error Alert */}
-        {aiLastError && !aiRunning && (
-          <div className="rounded-md border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs flex items-start justify-between gap-2">
-            <div className="flex items-start gap-2 min-w-0">
-              <AlertTriangle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
-              <span className="text-red-600 dark:text-red-400 break-words">
-                {t("settings.ai.lastError", { error: aiLastError })}
-              </span>
-            </div>
-            <button
-              onClick={onDismissAiError}
-              className="p-0.5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
-              title={t("settings.ai.dismissErrorTooltip")}
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
-      </section>
-
-      {/* Section 3: Steam PC 15-Key & 8-Key Binding Matrix + Self-Test */}
+      {/* Section 2: Steam PC 15-Key & 8-Key Binding Matrix + Self-Test */}
       <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-medium">

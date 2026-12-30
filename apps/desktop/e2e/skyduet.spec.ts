@@ -355,23 +355,6 @@ async function installMockTauriRuntime(
             return { configured: false, maskedPreview: null };
           case "get_app_version":
             return "0.1.0-e2e";
-          case "get_ai_transcriber_status":
-            return {
-              installed: false,
-              installing: false,
-              busy: false,
-              pythonPath: null,
-              uvPath: null,
-              scriptDir: "",
-              runtimeDir: "",
-              diskUsageBytes: 0,
-              hasDemucs: false,
-              hasBasicPitch: false,
-              hasOnnx: false,
-              hasFfmpeg: false,
-              gpuAvailable: false,
-              message: "Not installed",
-            };
           case "get_playback_snapshot":
             return {
               state: "idle",

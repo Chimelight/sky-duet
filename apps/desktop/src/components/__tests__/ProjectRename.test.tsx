@@ -166,17 +166,6 @@ function renderLibrary(
       <LibraryPage
         projects={SAMPLE_PROJECTS}
         loading={false}
-        aiStatus={null}
-        aiProgress={null}
-        aiLastError={null}
-        aiInstallPrompt={null}
-        aiTranscribeOptions={{ mode: "multitrack", minNoteMs: 65, minVel: 32 }}
-        onChangeAiTranscribeOptions={vi.fn()}
-        onInstallAiQuick={vi.fn().mockResolvedValue(undefined)}
-        onCancelAiTask={vi.fn().mockResolvedValue(undefined)}
-        onDismissAiPrompt={vi.fn()}
-        onDismissAiError={vi.fn()}
-        onOpenAiSettings={vi.fn()}
         onImportFile={vi.fn().mockResolvedValue(undefined)}
         onLoadDemo={vi.fn().mockResolvedValue(undefined)}
         onOpenStudio={vi.fn().mockResolvedValue(undefined)}

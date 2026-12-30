@@ -11,7 +11,7 @@
  * Verifies four proactive categories:
  *   1. Cross-window sync & concurrency races (main <-> overlay)
  *   2. Real Rust backend E2E & restart persistence (with Run 2 error guards)
- *   3. Windows native boundaries (real WASAPI IPC, AI refresh, update check, privacy, i18n, Atlas)
+ *   3. Windows native boundaries (real WASAPI IPC, update check, privacy, i18n, Atlas)
  *   4. 8-cycle mixed resource stress (same-page DOM, CDP heap/nodes/listeners, WebView2 memory,
  *      real overlay open/close round-trips), multi-state close (0 zombies) & isolated log health
  *
@@ -374,28 +374,6 @@ export function evaluateWasapiAudit({
     reasons,
     deviceCount: Array.isArray(devices) ? devices.length : -1,
     selectDynamicOptionCount,
-  };
-}
-
-export function evaluateAiRefreshResult({
-  completed,
-  elapsedMs,
-  hasTimeoutError = false,
-  aiErrorText = null,
-  maxMs = 25000,
-} = {}) {
-  const reasons = [];
-  if (!completed) reasons.push('refresh_did_not_settle');
-  if (hasTimeoutError) reasons.push('ipc_timeout');
-  if (aiErrorText && String(aiErrorText).trim()) {
-    reasons.push(`ai_error:${String(aiErrorText).trim().slice(0, 120)}`);
-  }
-  if (typeof elapsedMs !== 'number' || !Number.isFinite(elapsedMs) || elapsedMs < 0 || elapsedMs >= maxMs) {
-    reasons.push(`elapsed_exceeded:${elapsedMs}ms>=${maxMs}ms`);
-  }
-  return {
-    pass: reasons.length === 0,
-    reasons,
   };
 }
 
@@ -890,7 +868,7 @@ function runSelfTest(cliOptions) {
     record('SelfTest', 'Isolated launch env construction', false, String(err));
   }
 
-  // 6. Anti-false-green evaluators (WASAPI, AI refresh, Update check)
+  // 6. Anti-false-green evaluators (WASAPI, Update check)
   try {
     const wasapiHung = evaluateWasapiAudit({
       ipcCompleted: false,
@@ -925,15 +903,6 @@ function runSelfTest(cliOptions) {
       selectDynamicOptionCount: 2,
     });
 
-    const aiSpinningFail = evaluateAiRefreshResult({ completed: false, elapsedMs: 600 });
-    const aiTimeoutFail = evaluateAiRefreshResult({
-      completed: true,
-      elapsedMs: 25010,
-      hasTimeoutError: true,
-      aiErrorText: 'IPC_TIMEOUT: command "get_ai_transcriber_status" timed out',
-    });
-    const aiOk = evaluateAiRefreshResult({ completed: true, elapsedMs: 420 });
-
     const updUpToDate = evaluateUpdateCheckResult({
       completed: true,
       elapsedMs: 850,
@@ -964,9 +933,6 @@ function runSelfTest(cliOptions) {
       wasapiHeadlessOk.pass &&
       !wasapiMissingUiOptions.pass &&
       wasapiRealOk.pass &&
-      !aiSpinningFail.pass &&
-      !aiTimeoutFail.pass &&
-      aiOk.pass &&
       updUpToDate.pass &&
       updUpToDate.outcome === 'up_to_date' &&
       updAvailable.pass &&
@@ -980,9 +946,9 @@ function runSelfTest(cliOptions) {
 
     record(
       'SelfTest',
-      'Anti-false-green evaluators reject WASAPI hang/missing-UI, AI timeout, and Update IPC_TIMEOUT',
+      'Anti-false-green evaluators reject WASAPI hang/missing-UI and Update IPC_TIMEOUT',
       ok,
-      `wasapiHung=${wasapiHung.pass}, wasapiReal=${wasapiRealOk.pass}, aiTimeout=${aiTimeoutFail.pass}, updOk=${updUpToDate.outcome}/${updAvailable.outcome}, updTimeout=${updIpcTimeout.outcome}, updErr=${updGenericErr.outcome}, updUnknown=${updUnknown.outcome}`
+      `wasapiHung=${wasapiHung.pass}, wasapiReal=${wasapiRealOk.pass}, updOk=${updUpToDate.outcome}/${updAvailable.outcome}, updTimeout=${updIpcTimeout.outcome}, updErr=${updGenericErr.outcome}, updUnknown=${updUnknown.outcome}`
     );
   } catch (err) {
     record('SelfTest', 'Anti-false-green evaluators', false, String(err));
@@ -1972,53 +1938,7 @@ async function runLiveAudit(cliOptions) {
       `cells=${JSON.stringify(settingsAudit.drumCells)}`
     );
 
-    // 3.2a AI status refresh: wait for button busy state (disabled / animate-spin) to genuinely settle
-    const aiRefreshBtn = mainPage.getByRole('button', { name: '刷新检测状态', exact: true });
-    await aiRefreshBtn.waitFor({ state: 'visible', timeout: 5000 });
-    const aiT0 = Date.now();
-    await aiRefreshBtn.click();
-    await waitTwoAnimationFrames(mainPage);
-    const aiObservedBusy = await aiRefreshBtn.evaluate(
-      (btn) => Boolean(btn.disabled) || Boolean(btn.querySelector('.animate-spin'))
-    );
-    const aiSettled = await mainPage
-      .waitForFunction(
-        () => {
-          const btn = Array.from(document.querySelectorAll('button')).find(
-            (b) => (b.textContent || '').trim() === '刷新检测状态'
-          );
-          if (!btn) return false;
-          return !btn.disabled && !btn.querySelector('.animate-spin');
-        },
-        undefined,
-        { timeout: 28000 }
-      )
-      .then(() => true)
-      .catch(() => false);
-    const aiElapsed = Date.now() - aiT0;
-    const aiStateSnapshot = await mainPage.evaluate(() => {
-      const bodyText = document.body.innerText || '';
-      const errMatch = bodyText.match(/最近错误：([^\n]+)/);
-      const hasTimeoutError = /IPC_TIMEOUT.*get_ai_transcriber_status/i.test(bodyText);
-      return {
-        aiErrorText: errMatch ? errMatch[1].trim() : null,
-        hasTimeoutError,
-      };
-    });
-    const aiEval = evaluateAiRefreshResult({
-      completed: aiSettled,
-      elapsedMs: aiElapsed,
-      hasTimeoutError: aiStateSnapshot.hasTimeoutError,
-      aiErrorText: aiStateSnapshot.aiErrorText,
-    });
-    record(
-      'WinNative',
-      'AI status refresh settles cleanly without timeout',
-      aiEval.pass,
-      `settled=${aiSettled}, observedBusy=${aiObservedBusy}, elapsedMs=${aiElapsed}, reasons=${JSON.stringify(aiEval.reasons)}`
-    );
-
-    // 3.2b Update check: wait for completion and verify normal outcome vs IPC_TIMEOUT / error
+    // 3.2 Update check: wait for completion and verify normal outcome vs IPC_TIMEOUT / error
     const updT0 = Date.now();
     const checkUpdBtn = mainPage.getByRole('button', { name: '检查更新', exact: true });
     await checkUpdBtn.waitFor({ state: 'visible', timeout: 5000 });

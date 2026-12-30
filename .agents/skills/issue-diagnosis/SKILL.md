@@ -36,7 +36,7 @@ description: Standardized GitHub Issue workflow for SkyDuet covering complexity 
 1. **标题平实直述，不再强制加前缀**：不再要求标题强加 `[Bug]: ` / `[Feat]: ` 等方括号前缀；类型标签（`bug` / `enhancement`）由 GitHub Issue 表单自动贴上，模块标签（`area:*`）由表单下拉框精准驱动。
 2. **正文仅限事实与现象**：按表单或以下结构如实记录：
    - **背景与现象**：客观描述触发场景、异常表现与复现步骤；
-   - **环境版本**（Bug 类必写）：SkyDuet 版本、操作系统、Steam 客户端、管理员权限、偏移值或 AI 运行状态；
+   - **环境版本**（Bug 类必写）：SkyDuet 版本、操作系统、Steam 客户端、管理员权限与偏移值；
    - **期望行为**：清晰描述预期的结果或交互；
    - **脱敏日志（如有）**：仅粘贴脱敏后的 `skyduet.log` 片段或诊断摘要，严禁包含真实本机用户路径或 Token。
 3. **提单正文红线**：严禁在提单正文里提前写入「根因定位」「源码分析」或「代码改法」（Bug 提单正文代码块外不得出现仓库源码路径+行号引用）。
@@ -111,7 +111,7 @@ description: Standardized GitHub Issue workflow for SkyDuet covering complexity 
 
 ### 验收标准
 
-- 自动化测试与机器门禁：...（Rust / Python / Vitest / Playwright / 治理脚本自测 / 新增契约单测）
+- 自动化测试与机器门禁：...（Rust / Vitest / Playwright / 治理脚本自测 / 新增契约单测）
 - 实机或人工核验（如有）：...
 ```
 
@@ -145,10 +145,9 @@ description: Standardized GitHub Issue workflow for SkyDuet covering complexity 
    - **Scope 白名单（8 个纯模块，仅单个，可省略）**：`core|tauri|ui|ai|audio|i18n|deps|release`（`docs:` / `test:` / `ci:` 直接省略 scope）。
    - **Author 署名与 Hook**：统一使用 GitHub noreply 邮箱（`<id>+<username>@users.noreply.github.com`），不另造 AI 专用假邮箱；AI 协助参与统一附标准 trailer：`Co-authored-by: <模型名>[-<档位>]@<工具名> <noreply@<提供方域名>>`（如 `Co-authored-by: Gemini-Neon-High@Antigravity <noreply@google.com>`，据实填写不编造）；严禁泄露本机绝对用户路径。`cd apps/desktop && pnpm install` 会通过 `prepare` 运行 `scripts/setup-githooks.mjs` 自动配置 `core.hooksPath .githooks`；日常优先走「分支 + PR Squash Merge」，云端 CI 在 PR 校验 `--title`、合入 `main` 校验最终提交。
 3. **干净上下文独立审校（Gemini Helium）**：凡涉及面向用户的双语文案（`zh-CN.json` / `en-US.json`）、仓库文档（含 `README*`、`CONTRIBUTING*`、`AGENTS.md`、`CHANGELOG.md` 与 Skill）或关键 UX / 回归测试变更，提交前必须启动干净上下文的只读 **Gemini Helium** Reviewer，仅喂入「原 Issue + PR Diff + 测试结果」，整改复验通过后再提交。
-4. **4 层自动化测试与云端 CI**：按改动范围执行对应校验（全量交付全跑）：
+4. **多层自动化测试与云端 CI**：按改动范围执行对应校验（全量交付全跑）：
    - `node scripts/check-commit-msg.mjs --self-test && node scripts/check-pr-governance.mjs --self-test && node scripts/check-issue-governance.mjs --self-test`
    - `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
-   - `python3 -m unittest discover -s plugins/audio-transcriber/tests -v`
    - `cd apps/desktop && pnpm build && pnpm test:coverage && pnpm test:e2e`
    - 涉及桌面窗口/持久化边界时加跑 `pnpm test:desktop:win:self-test` 与必要 Windows 实机巡检；推送后等待云端 CI（含 `governance-check`）全绿。
 

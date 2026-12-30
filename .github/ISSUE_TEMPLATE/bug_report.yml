@@ -1,5 +1,5 @@
 name: Bug Report（问题反馈）
-description: 反馈演奏、音频对拍、听音校 Key、采音、AI 扒谱或界面异常
+description: 反馈演奏、音频对拍、听音校 Key、采音、外置 AI 编曲或界面异常
 title: ""
 labels: ["bug"]
 body:
@@ -33,7 +33,7 @@ body:
       options:
         - "桌面界面 / 悬浮窗 / 多语言 (area: ui-i18n)"
         - "Windows 驱动 / 热键 / 采音 / 音频 (area: platform-win)"
-        - "离线 AI 音频扒谱 (area: ai-audio)"
+        - "外置 AI 编曲与 Skill (area: ai-audio)"
         - "曲谱映射 / 移调 / 编配引擎 (area: core-music)"
         - "工程治理 / CI / 上报反馈 (area: feedback-ops)"
     validations:

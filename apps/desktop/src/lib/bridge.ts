@@ -2,11 +2,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
-  AiInstallOptions,
-  AiProgressEvent,
-  AiTranscribeOptions,
-  AiTranscriberStatus,
-  AiUninstallResult,
   AppSettings,
   AudioDeviceInfo,
   AutoSampleResult,
@@ -40,7 +35,6 @@ export const EXTENDED_IPC_TIMEOUT_MS = 25_000;
 const EXTENDED_TIMEOUT_COMMANDS = new Set<string>([
   "prepare_diagnostic_issue_draft",
   "submit_diagnostic_issue",
-  "get_ai_transcriber_status",
   "check_for_updates",
 ]);
 
@@ -48,11 +42,6 @@ const LONG_RUNNING_NO_TIMEOUT_COMMANDS = new Set<string>([
   "run_auto_sampler_cmd",
   "calibrate_scene_key",
   "download_and_install_update",
-  "uninstall_ai_transcriber",
-  "install_ai_transcriber",
-  "import_audio_base64",
-  "import_audio_path",
-  "start_audio_transcription",
   "test_key_sequence",
 ]);
 
@@ -670,95 +659,6 @@ export async function onOverlayVisibility(
         cb(Boolean(event.payload));
       }
     );
-  } catch {
-    return () => {};
-  }
-}
-
-export async function getAiTranscriberStatus(): Promise<AiTranscriberStatus> {
-  if (!isTauriRuntime()) {
-    return {
-      installed: false,
-      installing: false,
-      busy: false,
-      pythonPath: null,
-      uvPath: null,
-      scriptDir: "",
-      runtimeDir: "",
-      diskUsageBytes: 0,
-      hasDemucs: false,
-      hasBasicPitch: false,
-      hasOnnx: false,
-      hasFfmpeg: false,
-      gpuAvailable: false,
-      message: "Browser preview",
-    };
-  }
-  return invokeWithTimeout("get_ai_transcriber_status");
-}
-
-export async function refreshAiTranscriberStatus(
-  forceRefresh?: boolean
-): Promise<AiTranscriberStatus> {
-  if (!isTauriRuntime()) {
-    return getAiTranscriberStatus();
-  }
-  return invokeWithTimeout("get_ai_transcriber_status", {
-    forceRefresh: Boolean(forceRefresh),
-  });
-}
-
-export async function installAiTranscriber(
-  options: AiInstallOptions
-): Promise<string> {
-  return invokeWithTimeout("install_ai_transcriber", { options });
-}
-
-export async function importAudioBase64(
-  filename: string,
-  contentBase64: string,
-  options: AiTranscribeOptions
-): Promise<string> {
-  return invokeWithTimeout("import_audio_base64", {
-    filename,
-    contentBase64,
-    options,
-  });
-}
-
-export async function importAudioPath(
-  filePath: string,
-  options: AiTranscribeOptions
-): Promise<string> {
-  return invokeWithTimeout("import_audio_path", { filePath, options });
-}
-
-export async function cancelAiTask(): Promise<void> {
-  return invokeWithTimeout("cancel_ai_task");
-}
-
-export async function uninstallAiTranscriber(): Promise<AiUninstallResult> {
-  if (!isTauriRuntime()) {
-    throw new DesktopRuntimeRequiredError();
-  }
-  return invokeWithTimeout("uninstall_ai_transcriber");
-}
-
-export async function openAiRuntimeDir(): Promise<void> {
-  if (!isTauriRuntime()) {
-    throw new DesktopRuntimeRequiredError();
-  }
-  return invokeWithTimeout("open_ai_runtime_dir");
-}
-
-export async function onAiProgress(
-  handler: (event: AiProgressEvent) => void
-): Promise<() => void> {
-  if (!isTauriRuntime()) return () => {};
-  try {
-    return await listen<AiProgressEvent>("skyduet://ai-progress", (event) => {
-      handler(event.payload);
-    });
   } catch {
     return () => {};
   }

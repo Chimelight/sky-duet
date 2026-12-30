@@ -3,8 +3,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
-  AiInstallOptions,
-  AiTranscribeOptions,
   AppSettings,
   CustomRealmSpot,
   DrumInstrumentProfile,
@@ -19,7 +17,6 @@ import {
   IpcTimeoutError,
   analyzeProject,
   calibrateSceneKey,
-  cancelAiTask,
   cancelUpdateDownload,
   checkForUpdates,
   deleteCustomInstrumentIcon,
@@ -31,7 +28,6 @@ import {
   formatIpcError,
   getActiveAnalysis,
   getActiveProjectPath,
-  getAiTranscriberStatus,
   getAppVersion,
   getCustomRealmSpots,
   getDataDirPath,
@@ -41,10 +37,7 @@ import {
   getPlatformInfo,
   getPlaybackSnapshot,
   getSettings,
-  importAudioBase64,
-  importAudioPath,
   importScoreBase64,
-  installAiTranscriber,
   invokeWithTimeout,
   isDesktopRuntimeRequiredError,
   isIpcTimeoutError,
@@ -59,7 +52,6 @@ import {
   loadInstrumentSamplePack,
   loadSavedProject,
   mergeTracks,
-  onAiProgress,
   onHotkey,
   onInstrumentIconsUpdated,
   onInstrumentsUpdated,
@@ -71,14 +63,12 @@ import {
   onSamplerProgress,
   onSettingsUpdated,
   onUpdateProgress,
-  openAiRuntimeDir,
   openDataDir,
   openExternalUrl,
   prepareDiagnosticIssueDraft,
   readRecentLogs,
   readSampleWavBase64,
   recoverOverlayWindow,
-  refreshAiTranscriberStatus,
   registerCustomInstrument,
   reloadActiveProjectFromDisk,
   renameSavedProject,
@@ -99,7 +89,6 @@ import {
   testKeySequence,
   togglePause,
   toggleProjectFavorite,
-  uninstallAiTranscriber,
   updateInstrumentSustain,
 } from "../bridge";
 
@@ -291,12 +280,6 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
   it("throws typed DesktopRuntimeRequiredError outside Tauri runtime for desktop-only actions", async () => {
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
 
-    await expect(uninstallAiTranscriber()).rejects.toBeInstanceOf(
-      DesktopRuntimeRequiredError
-    );
-    await expect(openAiRuntimeDir()).rejects.toBeInstanceOf(
-      DesktopRuntimeRequiredError
-    );
     await expect(
       downloadAndInstallUpdate({
         assetName: "SkyDuet.exe",
@@ -377,13 +360,6 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
     expect(await updateInstrumentSustain("piano_standard", true)).toEqual([]);
     expect(await loadInstrumentSamplePack("piano_standard")).toBeNull();
 
-    const aiStatus = await getAiTranscriberStatus();
-    expect(aiStatus.installed).toBe(false);
-    expect(aiStatus.message).toBe("Browser preview");
-    expect((await refreshAiTranscriberStatus(true)).message).toBe(
-      "Browser preview"
-    );
-
     expect(await getAppVersion()).toBe("0.1.0-preview");
     const updatePreview = await checkForUpdates();
     expect(updatePreview.hasUpdate).toBe(false);
@@ -401,7 +377,6 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
       onInstrumentIconsUpdated(vi.fn()),
       onPlaybackSnapshot(vi.fn()),
       onOverlayVisibility(vi.fn()),
-      onAiProgress(vi.fn()),
       onUpdateProgress(vi.fn()),
     ]);
     for (const unsub of unsubscribers) {
@@ -431,7 +406,6 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
     const iconsCb = vi.fn();
     const snapshotCb = vi.fn();
     const visibilityCb = vi.fn();
-    const aiCb = vi.fn();
     const updateCb = vi.fn();
 
     const unsubs = await Promise.all([
@@ -445,7 +419,6 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
       onInstrumentIconsUpdated(iconsCb),
       onPlaybackSnapshot(snapshotCb),
       onOverlayVisibility(visibilityCb),
-      onAiProgress(aiCb),
       onUpdateProgress(updateCb),
     ]);
 
@@ -459,7 +432,6 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
     channelHandlers.get("skyduet://instrument-icons-updated")?.({ payload: null });
     channelHandlers.get("skyduet://playback-snapshot")?.({ payload: { state: "idle" } });
     channelHandlers.get("skyduet://overlay-visibility")?.({ payload: 1 });
-    channelHandlers.get("skyduet://ai-progress")?.({ payload: { progress: 50 } });
     channelHandlers.get("skyduet://update-progress")?.({ payload: { stage: "done" } });
 
     expect(samplerCb).toHaveBeenCalledWith({ key: 1 });
@@ -472,7 +444,6 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
     expect(iconsCb).toHaveBeenCalledTimes(1);
     expect(snapshotCb).toHaveBeenCalledWith({ state: "idle" });
     expect(visibilityCb).toHaveBeenCalledWith(true);
-    expect(aiCb).toHaveBeenCalledWith({ progress: 50 });
     expect(updateCb).toHaveBeenCalledWith({ stage: "done" });
 
     unsubs.forEach((u) => u());
@@ -493,7 +464,6 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
       onInstrumentIconsUpdated(vi.fn()),
       onPlaybackSnapshot(vi.fn()),
       onOverlayVisibility(vi.fn()),
-      onAiProgress(vi.fn()),
       onUpdateProgress(vi.fn()),
     ]);
     for (const unsub of fallbackUnsubs) {
@@ -510,10 +480,6 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
     const dummyReport = { trackId: "t1" } as TrackMappingReport;
     const dummyDrum = { instrumentId: "drum_1" } as DrumInstrumentProfile;
     const dummySpots = [{ id: "spot_1" }] as CustomRealmSpot[];
-    const dummyInstallOpts = { useMirror: true } as unknown as AiInstallOptions;
-    const dummyTranscribeOpts = {
-      separateStems: true,
-    } as unknown as AiTranscribeOptions;
 
     await listInstruments();
     await listCustomInstrumentIcons();
@@ -584,15 +550,6 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
     await updateInstrumentSustain("piano_standard", true);
     await loadInstrumentSamplePack("piano_standard");
     await getPlatformInfo();
-    await getAiTranscriberStatus();
-    await refreshAiTranscriberStatus();
-    await refreshAiTranscriberStatus(true);
-    await installAiTranscriber(dummyInstallOpts);
-    await importAudioBase64("song.mp3", "DATA", dummyTranscribeOpts);
-    await importAudioPath("song.mp3", dummyTranscribeOpts);
-    await cancelAiTask();
-    await uninstallAiTranscriber();
-    await openAiRuntimeDir();
     await getAppVersion();
     await checkForUpdates();
     await checkForUpdates(false);
@@ -655,15 +612,6 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
       "update_instrument_sustain",
       "load_instrument_sample_pack",
       "get_platform_info",
-      "get_ai_transcriber_status",
-      "get_ai_transcriber_status",
-      "get_ai_transcriber_status",
-      "install_ai_transcriber",
-      "import_audio_base64",
-      "import_audio_path",
-      "cancel_ai_task",
-      "uninstall_ai_transcriber",
-      "open_ai_runtime_dir",
       "get_app_version",
       "check_for_updates",
       "check_for_updates",
@@ -683,12 +631,6 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
       armedAudioSync: true,
       anchorFirstKey: 4,
       anchorTimeMs: 1200,
-    });
-    expect(mockedInvoke).toHaveBeenCalledWith("get_ai_transcriber_status", {
-      forceRefresh: false,
-    });
-    expect(mockedInvoke).toHaveBeenCalledWith("get_ai_transcriber_status", {
-      forceRefresh: true,
     });
     expect(mockedInvoke).toHaveBeenCalledWith("check_for_updates", {
       includePrereleases: true,

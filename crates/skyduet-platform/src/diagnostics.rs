@@ -1,6 +1,5 @@
 use crate::config::AppSettings;
 use crate::driver::PlatformError;
-use crate::transcriber::AiTranscriberStatus;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,7 +51,6 @@ pub struct DiagnosticContext<'a> {
     pub data_dir: &'a Path,
     pub app_version: &'a str,
     pub settings: &'a AppSettings,
-    pub ai_status: &'a AiTranscriberStatus,
     pub recent_logs: &'a [String],
 }
 
@@ -562,9 +560,7 @@ pub fn build_diagnostic_markdown(
          - **OS / Arch**: `{} / {}`\n\
          - **SkyDuet Version**: `v{}`\n\
          - **Keybind Preset (15-key / 8-key)**: `{}` (`15-key: {}`, `8-key: {}`)\n\
-         - **Sync Offset / Sustain Gap**: `{} ms` / `{} ms`\n\
-         - **AI Offline Transcriber**: installed=`{}`, demucs=`{}`, basicPitch=`{}`, onnx=`{}`, ffmpeg=`{}`, gpu=`{}`\n\
-         - **AI Status Note**: {}\n",
+         - **Sync Offset / Sustain Gap**: `{} ms` / `{} ms`\n",
         category_display,
         module_label,
         description_text,
@@ -576,13 +572,6 @@ pub fn build_diagnostic_markdown(
         ctx.settings.keys_8.join(" "),
         ctx.settings.sync.user_offset_ms,
         ctx.settings.sync.sustain_release_gap_ms,
-        ctx.ai_status.installed,
-        ctx.ai_status.has_demucs,
-        ctx.ai_status.has_basic_pitch,
-        ctx.ai_status.has_onnx,
-        ctx.ai_status.has_ffmpeg,
-        ctx.ai_status.gpu_available,
-        ctx.ai_status.message,
     );
 
     let log_block = if redacted_logs.is_empty() {
@@ -773,28 +762,6 @@ mod tests {
         dir
     }
 
-    fn sample_ai_status() -> AiTranscriberStatus {
-        AiTranscriberStatus {
-            installed: true,
-            installing: false,
-            busy: false,
-            python_path: Some(
-                "/Users/alice/Library/Application Support/SkyDuet/python".to_string(),
-            ),
-            uv_path: None,
-            script_dir: "/Users/alice/Library/Application Support/SkyDuet/ai_transcriber"
-                .to_string(),
-            runtime_dir: "/Users/alice/Library/Application Support/SkyDuet-AI".to_string(),
-            disk_usage_bytes: 0,
-            has_demucs: true,
-            has_basic_pitch: true,
-            has_onnx: true,
-            has_ffmpeg: false,
-            gpu_available: false,
-            message: "Ready at /Users/alice/ai_transcriber".to_string(),
-        }
-    }
-
     #[test]
     fn test_redact_windows_paths_all_variants() {
         let input = r#"open C:\Users\Alice\AppData\Roaming\SkyDuet and c:\users\Bob\Desktop and D:/Users/Carol/Music and "C:\\Users\\Dave\\skyduet.log""#;
@@ -896,7 +863,6 @@ mod tests {
     fn test_build_diagnostic_markdown_redacts_saves_and_guards_url_length() {
         let dir = unique_tmp_dir("draft");
         let settings = AppSettings::default();
-        let ai_status = sample_ai_status();
 
         // Create 180 long log lines with sensitive paths and tokens to test both 150-line cap & 6000-char URL guard
         let logs: Vec<String> = (0..180)
@@ -922,7 +888,6 @@ mod tests {
             data_dir: &dir,
             app_version: "0.1.0",
             settings: &settings,
-            ai_status: &ai_status,
             recent_logs: &logs,
         };
 

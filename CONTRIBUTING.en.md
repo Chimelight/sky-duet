@@ -8,7 +8,6 @@ Thank you for your interest in **SkyDuet**. This project is built for *Sky: Chil
 
 - Rust stable (recommended via `rustup`, following the root `rust-toolchain.toml`)
 - Node.js 22+ and `pnpm` 9+
-- Python 3.11+ (optional, for running offline AI audio-transcriber plugin unit tests)
 - Windows 10/11 (64-bit) if you need live integration testing for Win32 `SendInput` and WASAPI audio loopback
 
 After cloning the repository, running `pnpm install` under `apps/desktop` automatically invokes the `prepare` script in `apps/desktop/package.json` to set `git config core.hooksPath .githooks`—no manual hook command to remember (if you only touch Rust or docs without installing frontend dependencies, you can run `git config core.hooksPath .githooks` manually).
@@ -25,23 +24,22 @@ git config user.email "<id>+<username>@users.noreply.github.com"
 ## 2. Local Development & Checks
 
 ```bash
-# 1. Run the commit governance and privacy checker self-test
+# 1. Run governance and privacy checker self-tests
 node scripts/check-commit-msg.mjs --self-test
+node scripts/check-pr-governance.mjs --self-test
+node scripts/check-issue-governance.mjs --self-test
 
 # 2. Run all Rust workspace unit tests
 cargo test --workspace
 
-# 3. Run offline AI audio-transcriber plugin unit tests
-python3 -m unittest discover -s plugins/audio-transcriber/tests -v
-
-# 4. Run formatting and lint checks
+# 3. Run formatting and lint checks
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 5. Install frontend deps (also auto-enables .githooks), build, test coverage, and Playwright E2E
+# 4. Install frontend deps (also auto-enables .githooks), build, test coverage, and Playwright E2E
 cd apps/desktop && pnpm install && pnpm build && pnpm test:coverage && pnpm test:e2e
 
-# 6. Launch the local Tauri 2 development window
+# 5. Launch the local Tauri 2 development window
 cd apps/desktop && pnpm tauri dev
 ```
 

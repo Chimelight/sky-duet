@@ -116,7 +116,6 @@ jobs:
 
             const fixtureFiles = new Set([
               "crates/skyduet-platform/src/diagnostics.rs",
-              "crates/skyduet-platform/src/transcriber.rs",
               "apps/desktop/src-tauri/src/lib.rs",
               "apps/desktop/scripts/win-desktop-audit.mjs",
             ]);
@@ -308,26 +307,6 @@ jobs:
       - name: Run Windows desktop audit script self-test
         working-directory: apps/desktop
         run: pnpm test:desktop:win:self-test
-
-  python-plugin-test:
-    name: AI Audio Plugin Unit Tests (${{ matrix.os }})
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Run Python plugin unit tests
-        run: python -m unittest discover -s plugins/audio-transcriber/tests -v
 
   rust-check:
     name: Rust Check & Test (${{ matrix.os }})

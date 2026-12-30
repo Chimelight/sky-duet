@@ -578,61 +578,6 @@ export function formatBytes(bytes: number): string {
   return `${Math.round(bytes)} B`;
 }
 
-export const SUPPORTED_AUDIO_EXTENSIONS = [
-  ".mp3",
-  ".wav",
-  ".flac",
-  ".m4a",
-  ".ogg",
-] as const;
-
-export function isSupportedAudioFile(filename: string): boolean {
-  const lower = filename.trim().toLowerCase();
-  return SUPPORTED_AUDIO_EXTENSIONS.some((ext) => lower.endsWith(ext));
-}
-
-export interface AiTranscriberStatus {
-  installed: boolean;
-  installing: boolean;
-  busy: boolean;
-  pythonPath?: string | null;
-  uvPath?: string | null;
-  scriptDir: string;
-  runtimeDir?: string;
-  diskUsageBytes?: number;
-  hasDemucs: boolean;
-  hasBasicPitch: boolean;
-  hasOnnx: boolean;
-  hasFfmpeg: boolean;
-  gpuAvailable: boolean;
-  message: string;
-}
-
-export interface AiUninstallResult {
-  freedBytes: number;
-  status: AiTranscriberStatus;
-}
-
-export interface AiInstallOptions {
-  useChinaMirror: boolean;
-  enableCuda: boolean;
-}
-
-export interface AiTranscribeOptions {
-  mode: "multitrack" | "fast";
-  minNoteMs: number;
-  minVel: number;
-}
-
-export interface AiProgressEvent {
-  task: "install" | "transcribe" | string;
-  stage: string;
-  progress: number;
-  message: string;
-  done: boolean;
-  error?: string | null;
-}
-
 export interface GithubTokenStatus {
   configured: boolean;
   maskedPreview: string | null;

@@ -5,7 +5,6 @@ pub mod hotkeys;
 pub mod sampler;
 pub mod scheduler;
 pub mod storage;
-pub mod transcriber;
 pub mod updater;
 
 pub use sampler::{
@@ -13,7 +12,6 @@ pub use sampler::{
     AutoSampleResult, AutoSamplerOptions, SamplerProgressEvent,
 };
 pub use storage::write_file_atomic;
-pub use transcriber::probe_status_fast_for_diagnostics;
 
 #[cfg(test)]
 mod tests {

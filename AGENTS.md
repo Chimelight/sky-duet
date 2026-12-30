@@ -13,7 +13,6 @@ sky-duet/
 ├── .githooks/ & scripts/     # 本地 commit-msg Hook 与工程治理脚本（check-commit-msg.mjs、check-pr-governance.mjs、check-issue-governance.mjs）
 ├── docs/ & data/             # 产品/架构/验收文档；data/instruments.json（37 款乐器基线）
 ├── crates/                   # skyduet-core（平台无关核心）/ skyduet-platform（Win32/WASAPI/调度）
-├── plugins/audio-transcriber/# 离线 AI 音频分轨与扒谱 Sidecar 插件及单测
 └── apps/desktop/             # Tauri 2 + React 18 + TypeScript + Tailwind CSS v4（主工作台 + 悬浮窗）
 ```
 
@@ -86,7 +85,7 @@ sky-duet/
 
 ## 5. 验证命令清单与发布门禁
 
-提交或发起 PR 前按改动范围执行以下校验（全量交付须 4 层测试与治理自测全绿）：
+提交或发起 PR 前按改动范围执行以下校验（全量交付须 3 层自动化测试与治理自测全绿）：
 
 ```bash
 # 1. 工程治理校验脚本自测
@@ -99,17 +98,14 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# 3. 离线 AI 音频扒谱插件单元测试
-python3 -m unittest discover -s plugins/audio-transcriber/tests -v
-
-# 4. 前端类型检查、构建、单测覆盖率（>= 75%）与 Playwright E2E
+# 3. 前端类型检查、构建、单测覆盖率（>= 75%）与 Playwright E2E
 cd apps/desktop && pnpm build && pnpm test:coverage && pnpm test:e2e
 
-# 5. Windows 桌面端真机主动巡检（先无头自检，再实机执行）
+# 4. Windows 桌面端真机主动巡检（先无头自检，再实机执行）
 cd apps/desktop && pnpm test:desktop:win:self-test
 cd apps/desktop && pnpm tauri build --no-bundle && pnpm test:desktop:win
 ```
 
-- **日常 CI 门禁**：`.github/workflows/ci.yml` 覆盖 `governance-check`（校验 PR 标题、本仓分支命名非阻塞提醒、PR 标题/正文/commits 关单一致性与公开文本内部代号分级检查、Issue 治理脚本自测、合入 `main` 提交范围、全仓本机绝对路径扫描及公开文档私人邮箱/具体数字 noreply ID 隐私扫描）、前端构建/覆盖率/E2E、`ubuntu-latest` + `windows-latest` Python 插件测试及 `windows-latest`（全 workspace）+ `ubuntu-latest`（平台无关 crate `skyduet-core` / `skyduet-platform`）Rust 检查测试；`.github/workflows/issue-triage.yml` 负责新建单分诊标签防漏与 Issue/评论公开文本卫生分层巡检。
+- **日常 CI 门禁**：`.github/workflows/ci.yml` 覆盖 `governance-check`（校验 PR 标题、本仓分支命名非阻塞提醒、PR 标题/正文/commits 关单一致性与公开文本内部代号分级检查、Issue 治理脚本自测、合入 `main` 提交范围、全仓本机绝对路径扫描及公开文档私人邮箱/具体数字 noreply ID 隐私扫描）、前端构建/覆盖率/E2E，以及 `windows-latest`（全 workspace）+ `ubuntu-latest`（平台无关 crate `skyduet-core` / `skyduet-platform`）Rust 检查测试；`.github/workflows/issue-triage.yml` 负责新建单分诊标签防漏与 Issue/评论公开文本卫生分层巡检。
 - **Windows 真机主动巡检**：改动窗口生命周期、跨窗同步、本地持久化、诊断脱敏或双语界面后，在本机执行 `pnpm test:desktop:win` 或手动触发 `.github/workflows/windows-desktop-audit.yml`；游戏内 WASAPI 回环采音与 `SendInput` 联调仍需在 Windows 本机开启《光·遇》完成实机冒烟。
 - **版本发布**：推送语义化 Tag（如 `v0.2.0-alpha.1`）或手动触发 `.github/workflows/release.yml`，自动产出 Windows NSIS 安装包（`.exe`）、便携压缩包（`.zip`）与 `SHA256SUMS.txt`，并由 `git-cliff`（[`cliff.toml`](cliff.toml)）生成更新日志。

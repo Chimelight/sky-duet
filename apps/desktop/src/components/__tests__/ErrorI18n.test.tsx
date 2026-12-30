@@ -60,8 +60,6 @@ vi.mock("../../lib/bridge", async (importOriginal) => {
       statusMessage: "待机中",
       statusCode: "idle",
     }),
-    getAiTranscriberStatus: vi.fn().mockResolvedValue(null),
-    refreshAiTranscriberStatus: vi.fn().mockResolvedValue(null),
     getHotkeyStatuses: vi.fn().mockResolvedValue([]),
     isRunningAsAdmin: vi.fn().mockResolvedValue(false),
     getDataDirPath: vi.fn().mockResolvedValue("/tmp/skyduet"),
@@ -78,7 +76,6 @@ vi.mock("../../lib/bridge", async (importOriginal) => {
     onOverlayVisibility: vi.fn().mockResolvedValue(() => {}),
     onHotkey: vi.fn().mockResolvedValue(() => {}),
     onUpdateProgress: vi.fn().mockResolvedValue(() => {}),
-    onAiProgress: vi.fn().mockResolvedValue(() => {}),
     onKeyTestDone: vi.fn().mockResolvedValue(() => {}),
     onOverlayBanner: vi
       .fn()
@@ -371,23 +368,6 @@ describe("Issue #57: i18n error unification and en-US overlay zero-Chinese regre
           <SettingsPage
             settings={makeSettings(locale)}
             audioDevices={[]}
-            aiStatus={null}
-            aiProgress={null}
-            aiLastError={null}
-            aiInstallOptions={{ useChinaMirror: true, enableCuda: false }}
-            aiTranscribeOptions={{
-              mode: "multitrack",
-              minNoteMs: 65,
-              minVel: 32,
-            }}
-            onChangeAiInstallOptions={vi.fn()}
-            onChangeAiTranscribeOptions={vi.fn()}
-            onInstallAi={vi.fn().mockResolvedValue(undefined)}
-            onCancelAiTask={vi.fn().mockResolvedValue(undefined)}
-            onRefreshAiStatus={vi.fn().mockResolvedValue(undefined)}
-            onOpenAiRuntimeDir={vi.fn().mockResolvedValue(undefined)}
-            onUninstallAi={vi.fn().mockResolvedValue(undefined)}
-            onDismissAiError={vi.fn()}
             onSaveSettings={vi.fn().mockResolvedValue(undefined)}
             onCalibrateKey={onCalibrateKey}
             githubTokenStatus={{ configured: false, maskedPreview: null }}
@@ -429,23 +409,6 @@ describe("Issue #57: i18n error unification and en-US overlay zero-Chinese regre
         <SettingsPage
           settings={makeSettings("zh-CN")}
           audioDevices={[]}
-          aiStatus={null}
-          aiProgress={null}
-          aiLastError={null}
-          aiInstallOptions={{ useChinaMirror: true, enableCuda: false }}
-          aiTranscribeOptions={{
-            mode: "multitrack",
-            minNoteMs: 65,
-            minVel: 32,
-          }}
-          onChangeAiInstallOptions={vi.fn()}
-          onChangeAiTranscribeOptions={vi.fn()}
-          onInstallAi={vi.fn().mockResolvedValue(undefined)}
-          onCancelAiTask={vi.fn().mockResolvedValue(undefined)}
-          onRefreshAiStatus={vi.fn().mockResolvedValue(undefined)}
-          onOpenAiRuntimeDir={vi.fn().mockResolvedValue(undefined)}
-          onUninstallAi={vi.fn().mockResolvedValue(undefined)}
-          onDismissAiError={vi.fn()}
           onSaveSettings={vi.fn().mockResolvedValue(undefined)}
           onCalibrateKey={onCalibrateZh}
           githubTokenStatus={{ configured: false, maskedPreview: null }}
