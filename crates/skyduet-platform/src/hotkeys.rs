@@ -34,7 +34,7 @@ impl HotkeyModifiers {
     }
 }
 
-/// Parses a hotkey binding spec (e.g. `"F10"`, `"Alt+["`, `"Alt+V"`) or standard action name
+/// Parses a hotkey binding spec (e.g. `"F10"`, `"Alt+["`, `"Alt+]"`) or standard action name
 /// (`"emergency_stop"`, `"toggle_overlay"`, etc.) into `(expected_modifiers, normalized_key)`.
 pub fn parse_hotkey_spec(spec: &str) -> Option<(HotkeyModifiers, String)> {
     let trimmed = spec.trim();
@@ -50,7 +50,6 @@ pub fn parse_hotkey_spec(spec: &str) -> Option<(HotkeyModifiers, String)> {
         "emergency_stop" => "F10",
         "prev_track" => "Alt+[",
         "next_track" => "Alt+]",
-        "toggle_guide" => "Alt+V",
         other => other,
     };
 
@@ -167,8 +166,8 @@ impl HotkeyGuardState {
     }
 }
 
-/// Lightweight Windows `GetAsyncKeyState` query restricted exclusively to the 7 supported
-/// global hotkey bindings (`F7`–`F10`, `Alt+[`, `Alt+]`, `Alt+V`) and modifier states.
+/// Lightweight Windows `GetAsyncKeyState` query restricted exclusively to the 6 supported
+/// global hotkey bindings (`F7`–`F10`, `Alt+[`, `Alt+]`) and modifier states.
 /// Returns `true` only when the target key is down and modifiers match strictly.
 /// Always returns `false` on non-Windows platforms.
 pub fn poll_hotkey_pressed_windows(action_key: &str) -> bool {
@@ -222,7 +221,6 @@ mod windows_hotkeys {
             "F10" => Some(0x79),
             "[" => Some(0xDB), // VK_OEM_4
             "]" => Some(0xDD), // VK_OEM_6
-            "V" => Some(0x56),
             _ => None,
         }
     }

@@ -1698,23 +1698,16 @@ async function runLiveAudit(cliOptions) {
       `lockHintBefore=${lockHintVisible}, lockHintAfter=${lockHintAfterRecover}, expandedAfter=${expandedAfterRecover}, recoverToast=${recoverToast}`
     );
 
-    // 1.4 Overlay guide toggle + close/reopen lifecycle
-    const guideBtn = ovPage.getByRole('button', { name: '跟练', exact: true });
-    await guideBtn.click();
-    await sleep(250);
-    const guideShown = await ovPage.locator('text=实时落键提示').isVisible();
-    await guideBtn.click();
-    await sleep(250);
-    const guideHidden = !(await ovPage.locator('text=实时落键提示').isVisible());
+    // 1.4 Overlay close/reopen lifecycle
     await ovPage.click('button[title="关闭悬浮窗"]');
     const hiddenAfterClose = await waitForOverlayVisibility(run1.proc.pid, false, 4000);
     await mainPage.click('[data-testid="nav-overlay-btn"]');
     const visibleAfterReopen = await waitForOverlayVisibility(run1.proc.pid, true, 4000);
     record(
       'CrossWindow',
-      'Overlay guide toggle & close/reopen lifecycle',
-      guideShown && guideHidden && hiddenAfterClose && visibleAfterReopen,
-      `guideShown=${guideShown}, guideHidden=${guideHidden}, hiddenAfterClose=${hiddenAfterClose}, visibleAfterReopen=${visibleAfterReopen}`
+      'Overlay close/reopen lifecycle',
+      hiddenAfterClose && visibleAfterReopen,
+      `hiddenAfterClose=${hiddenAfterClose}, visibleAfterReopen=${visibleAfterReopen}`
     );
 
     // =========================================================================
@@ -2054,7 +2047,6 @@ async function runLiveAudit(cliOptions) {
     const ovTextEn = await ovPage.evaluate(() => document.body.innerText);
     const ovSwitchedEn =
       ovTextEn.includes('Idle') ||
-      ovTextEn.includes('Guide') ||
       ovTextEn.includes('Stop') ||
       ovTextEn.includes('Play');
     const enIssues = [];

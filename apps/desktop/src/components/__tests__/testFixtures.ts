@@ -162,7 +162,6 @@ export function makeMockSettings(
       emergencyStop: "F10",
       prevTrack: "Alt+[",
       nextTrack: "Alt+]",
-      toggleGuide: "Alt+V",
       ...(hotkeys ?? {}),
     },
   };

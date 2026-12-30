@@ -479,7 +479,6 @@ export async function getHotkeyStatuses(): Promise<HotkeyRegistrationStatus[]> {
       { action: "emergency_stop", shortcut: "F10", nativeRegistered: true, fallbackActive: false },
       { action: "prev_track", shortcut: "Alt+[", nativeRegistered: true, fallbackActive: false },
       { action: "next_track", shortcut: "Alt+]", nativeRegistered: true, fallbackActive: false },
-      { action: "toggle_guide", shortcut: "Alt+V", nativeRegistered: true, fallbackActive: false },
     ];
   }
   return invokeWithTimeout("get_hotkey_statuses");

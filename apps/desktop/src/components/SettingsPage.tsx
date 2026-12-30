@@ -819,11 +819,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               label: t("settings.hotkeys.nextTrack"),
               key: settings.hotkeys.nextTrack,
             },
-            {
-              action: "toggle_guide",
-              label: t("settings.hotkeys.toggleGuide"),
-              key: settings.hotkeys.toggleGuide,
-            },
           ].map((h) => {
             const st = hotkeyStatuses.find((s) => s.action === h.action);
             const isNative = st?.nativeRegistered ?? true;

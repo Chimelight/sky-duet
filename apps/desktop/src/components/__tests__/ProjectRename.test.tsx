@@ -753,7 +753,6 @@ describe("Project Rename UI (GitHub Issue #28)", () => {
         emergencyStop: "F10",
         prevTrack: "Alt+[",
         nextTrack: "Alt+]",
-        toggleGuide: "Alt+V",
       },
       targetProcessName: "Sky.exe",
       enforceFocusGuard: true,

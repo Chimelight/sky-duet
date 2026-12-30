@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   ChevronDown,
   ChevronUp,
-  Grid,
   GripVertical,
   Lock,
   Mic,
@@ -137,7 +136,6 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   const { lang, t, instrumentName } = useI18n();
   const [expanded, setExpanded] = useState(true);
   const [clickThroughLocked, setClickThroughLocked] = useState(false);
-  const [showGuide, setShowGuide] = useState(false);
   const [selectedTrackId, setSelectedTrackId] = useState<string>("");
   const [recordedIds, setRecordedIds] = useState<Set<string>>(new Set());
   const [useAudioSync, setUseAudioSync] = useState(true);
@@ -409,12 +407,6 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     void setOverlayClickThrough(clickThroughLocked).catch(() => {});
   }, [clickThroughLocked, isStandaloneWindow]);
 
-  const is8Key = isSoloMixdownSelected
-    ? false
-    : activeTrack?.mapping.mode === "gm_drum_8key" ||
-      activeTrack?.mapping.mode === "melody_to_drum_8key" ||
-      activeTrack?.mapping.mode === "pitched_8key";
-
   // Dynamically resize native overlay window to match visible content tightly
   useEffect(() => {
     if (!isStandaloneWindow) return;
@@ -425,9 +417,6 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     let height = expanded ? 336 : 68;
     if (hasBanner) height += 34;
     if (hasLockHint) height += 24;
-    if (showGuide) {
-      height += is8Key ? 132 : 172;
-    }
 
     const prev = lastWindowSizeRef.current;
     if (prev && prev.width === width && prev.height === height) {
@@ -438,11 +427,9 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   }, [
     isStandaloneWindow,
     expanded,
-    showGuide,
     clickThroughLocked,
     bannerNotice,
     samplerProgress,
-    is8Key,
   ]);
 
   const statusColor =
@@ -686,9 +673,6 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
           }
           break;
         }
-        case "toggle_guide":
-          setShowGuide((v) => !v);
-          break;
       }
     }).then((fn) => {
       if (cancelled) {
@@ -1180,20 +1164,6 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                     </option>
                   ))}
                 </select>
-
-                <button
-                  type="button"
-                  onClick={() => setShowGuide((v) => !v)}
-                  className={`inline-flex items-center gap-1 rounded px-2 py-1 border cursor-pointer ${
-                    showGuide
-                      ? "border-blue-400 bg-blue-500/20 text-blue-300"
-                      : "border-white/15 bg-white/5 text-slate-300"
-                  }`}
-                  title={t("overlay.guideTooltip")}
-                >
-                  <Grid className="w-3 h-3" />
-                  {t("overlay.guideBtn")}
-                </button>
               </div>
             </div>
 
@@ -1208,41 +1178,6 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                 {formatTimeMs(snapshot.totalMs)}
               </span>
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* State 3: Optional Semi-Transparent Follow-Along Key Grid */}
-      {showGuide && (
-        <div
-          style={bgStyle}
-          className="mt-1.5 rounded-lg border border-white/15 backdrop-blur-md p-2.5 shadow-lg"
-        >
-          <div className="text-[10px] text-slate-400 mb-1.5">
-            {t("overlay.guideHeader", {
-              layout: is8Key
-                ? t("overlay.guideLayout8")
-                : t("overlay.guideLayout15"),
-            })}
-          </div>
-          <div
-            className={`grid gap-1 ${is8Key ? "grid-cols-4" : "grid-cols-5"}`}
-          >
-            {(is8Key ? settings.keys8 : settings.keys15).map((label, idx) => {
-              const lit = snapshot.activeKeys.includes(idx);
-              return (
-                <div
-                  key={idx}
-                  className={`h-9 rounded border flex items-center justify-center font-mono-num text-xs font-semibold transition ${
-                    lit
-                      ? "bg-blue-500 text-white border-blue-300 scale-95"
-                      : "bg-white/5 text-slate-300 border-white/10"
-                  }`}
-                >
-                  {label}
-                </div>
-              );
-            })}
           </div>
         </div>
       )}
