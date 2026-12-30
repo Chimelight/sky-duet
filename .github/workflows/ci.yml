@@ -41,6 +41,9 @@ jobs:
       - name: Run PR governance validator self-test
         run: node scripts/check-pr-governance.mjs --self-test
 
+      - name: Run Issue governance validator self-test
+        run: node scripts/check-issue-governance.mjs --self-test
+
       - name: Check commit messages and PR title policy
         shell: bash
         env:
