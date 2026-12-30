@@ -3920,17 +3920,16 @@ fn build_demo_midi_bytes() -> Vec<u8> {
     out
 }
 
-const DEFAULT_HOTKEY_ACTIONS: [&str; 7] = [
+const DEFAULT_HOTKEY_ACTIONS: [&str; 6] = [
     "calibrate_key",
     "toggle_overlay",
     "play_or_arm",
     "emergency_stop",
     "prev_track",
     "next_track",
-    "toggle_guide",
 ];
 
-fn default_global_shortcuts() -> [(&'static str, Shortcut, &'static str); 7] {
+fn default_global_shortcuts() -> [(&'static str, Shortcut, &'static str); 6] {
     [
         (
             "F7",
@@ -3961,11 +3960,6 @@ fn default_global_shortcuts() -> [(&'static str, Shortcut, &'static str); 7] {
             "Alt+]",
             Shortcut::new(Some(Modifiers::ALT), Code::BracketRight),
             DEFAULT_HOTKEY_ACTIONS[5],
-        ),
-        (
-            "Alt+V",
-            Shortcut::new(Some(Modifiers::ALT), Code::KeyV),
-            DEFAULT_HOTKEY_ACTIONS[6],
         ),
     ]
 }
@@ -4273,16 +4267,16 @@ mod tests {
     #[test]
     fn test_default_global_shortcuts_unique_and_complete() {
         let list = default_global_shortcuts();
-        assert_eq!(list.len(), 7);
+        assert_eq!(list.len(), 6);
         let actions: BTreeSet<&str> = list.iter().map(|(_, _, a)| *a).collect();
-        assert_eq!(actions.len(), 7);
+        assert_eq!(actions.len(), 6);
         assert!(actions.contains("calibrate_key"));
         assert!(actions.contains("toggle_overlay"));
         assert!(actions.contains("play_or_arm"));
         assert!(actions.contains("emergency_stop"));
         assert!(actions.contains("prev_track"));
         assert!(actions.contains("next_track"));
-        assert!(actions.contains("toggle_guide"));
+        assert!(!actions.contains("toggle_guide"));
     }
 
     #[test]
@@ -4705,7 +4699,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let state = SharedAppState::new(dir.clone());
         let statuses = state.hotkey_statuses.lock().unwrap().clone();
-        assert_eq!(statuses.len(), 7);
+        assert_eq!(statuses.len(), 6);
         let json = serde_json::to_string(&statuses[0]).unwrap();
         assert!(json.contains("\"nativeRegistered\""));
         assert!(json.contains("\"fallbackActive\""));

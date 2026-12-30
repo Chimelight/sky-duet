@@ -122,7 +122,6 @@ async function installMockTauriRuntime(
         emergencyStop: "F10",
         prevTrack: "Alt+[",
         nextTrack: "Alt+]",
-        toggleGuide: "Alt+V",
       },
       targetProcessName: "Sky.exe",
       enforceFocusGuard: true,
@@ -374,7 +373,6 @@ async function installMockTauriRuntime(
               { action: "emergency_stop", shortcut: "F10", nativeRegistered: true, fallbackActive: false },
               { action: "prev_track", shortcut: "Alt+[", nativeRegistered: true, fallbackActive: false },
               { action: "next_track", shortcut: "Alt+]", nativeRegistered: true, fallbackActive: false },
-              { action: "toggle_guide", shortcut: "Alt+V", nativeRegistered: true, fallbackActive: false },
             ];
           case "is_running_as_admin":
             return false;

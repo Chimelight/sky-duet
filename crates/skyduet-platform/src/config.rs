@@ -98,7 +98,6 @@ pub struct HotkeyConfig {
     pub emergency_stop: String,
     pub prev_track: String,
     pub next_track: String,
-    pub toggle_guide: String,
 }
 
 impl Default for AppSettings {
@@ -131,7 +130,6 @@ impl Default for AppSettings {
                 emergency_stop: "F10".to_string(),
                 prev_track: "Alt+[".to_string(),
                 next_track: "Alt+]".to_string(),
-                toggle_guide: "Alt+V".to_string(),
             },
             target_process_name: "Sky.exe".to_string(),
             enforce_focus_guard: true,
@@ -339,5 +337,29 @@ mod tests {
         assert!(dev_json.contains("\"developerMode\":true"));
         let parsed_dev: AppSettings = serde_json::from_str(&dev_json).unwrap();
         assert!(parsed_dev.developer_mode);
+    }
+
+    #[test]
+    fn test_legacy_settings_with_toggle_guide_deserializes_cleanly() {
+        let defaults = AppSettings::default();
+        let mut legacy_val = serde_json::to_value(&defaults).expect("serialize defaults");
+        legacy_val
+            .get_mut("hotkeys")
+            .and_then(|v| v.as_object_mut())
+            .expect("hotkeys object")
+            .insert("toggleGuide".to_string(), serde_json::json!("Alt+V"));
+
+        let legacy_json = serde_json::to_string(&legacy_val).expect("stringify legacy json");
+        assert!(legacy_json.contains("\"toggleGuide\":\"Alt+V\""));
+
+        let parsed: AppSettings = serde_json::from_str(&legacy_json)
+            .expect("legacy settings.json with removed toggleGuide field must deserialize cleanly");
+        assert_eq!(parsed.hotkeys, defaults.hotkeys);
+
+        let reserialized = serde_json::to_string(&parsed).expect("reserialize settings");
+        assert!(
+            !reserialized.contains("toggleGuide"),
+            "reserialized settings should not emit removed toggleGuide field"
+        );
     }
 }

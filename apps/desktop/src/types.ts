@@ -22,8 +22,7 @@ export type HotkeyAction =
   | "play_or_arm"
   | "emergency_stop"
   | "prev_track"
-  | "next_track"
-  | "toggle_guide";
+  | "next_track";
 
 export interface SavedProjectMeta {
   id: string;
@@ -350,7 +349,6 @@ export interface AppSettings {
     emergencyStop: string;
     prevTrack: string;
     nextTrack: string;
-    toggleGuide: string;
   };
   targetProcessName: string;
   enforceFocusGuard: boolean;
