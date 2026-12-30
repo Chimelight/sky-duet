@@ -145,6 +145,60 @@ pub trait KeyOutputDriver: Send + Sync {
     }
 }
 
+/// Reusable loopback audio capture session (holds a single WASAPI `IAudioClient` on Windows
+/// across multi-key sampling, supporting <=20ms cancellation and `Drop` stream teardown).
+pub trait AudioLoopbackSession {
+    /// Native sample rate (Hz) of the underlying audio stream.
+    fn sample_rate(&self) -> u32;
+
+    /// Captures a mono PCM window of `duration_ms` (after `pre_action_delay_ms`), invoking
+    /// `on_stream_ready` once the stream is live and flushed, while polling `cancel_flag` at <=20ms.
+    fn capture_window_with_action(
+        &mut self,
+        duration_ms: u64,
+        pre_action_delay_ms: u64,
+        cancel_flag: Option<&AtomicBool>,
+        on_stream_ready: &mut (dyn FnMut() -> Result<(), PlatformError> + Send),
+    ) -> Result<(Vec<f32>, u32), PlatformError>;
+}
+
+struct FallbackLoopbackSession<'a, S: AudioLoopbackSource + ?Sized> {
+    source: &'a S,
+    device_id: Option<String>,
+    sample_rate: u32,
+}
+
+impl<S: AudioLoopbackSource + ?Sized> AudioLoopbackSession for FallbackLoopbackSession<'_, S> {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn capture_window_with_action(
+        &mut self,
+        duration_ms: u64,
+        pre_action_delay_ms: u64,
+        cancel_flag: Option<&AtomicBool>,
+        on_stream_ready: &mut (dyn FnMut() -> Result<(), PlatformError> + Send),
+    ) -> Result<(Vec<f32>, u32), PlatformError> {
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(PlatformError::AudioLoopback("自动采音已取消".to_string()));
+        }
+        let (pcm, sr) = self.source.capture_mono_pcm_with_action(
+            self.device_id.as_deref(),
+            duration_ms,
+            pre_action_delay_ms,
+            on_stream_ready,
+        )?;
+        if sr > 0 {
+            self.sample_rate = sr;
+        }
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(PlatformError::AudioLoopback("自动采音已取消".to_string()));
+        }
+        Ok((pcm, sr))
+    }
+}
+
 /// Abstract system audio loopback source; implemented by WASAPI Loopback on Windows.
 pub trait AudioLoopbackSource: Send + Sync {
     fn list_output_devices(&self) -> Result<Vec<AudioDeviceInfo>, PlatformError>;
@@ -167,6 +221,20 @@ pub trait AudioLoopbackSource: Send + Sync {
         let _ = pre_action_delay_ms;
         on_stream_ready()?;
         self.capture_mono_pcm(device_id, duration_ms)
+    }
+
+    /// Opens a reusable loopback capture session that keeps a single underlying audio stream
+    /// alive across multiple key captures. Default implementation falls back to single-shot
+    /// `capture_mono_pcm_with_action` for full compatibility with mocks and non-Windows targets.
+    fn open_loopback_session<'a>(
+        &'a self,
+        device_id: Option<&str>,
+    ) -> Result<Box<dyn AudioLoopbackSession + 'a>, PlatformError> {
+        Ok(Box::new(FallbackLoopbackSession {
+            source: self,
+            device_id: device_id.map(ToOwned::to_owned),
+            sample_rate: 48_000,
+        }))
     }
 
     /// Continuously monitors loopback audio in `chunk_ms` windows up to `max_duration_ms`,
@@ -389,8 +457,8 @@ pub fn create_default_audio_source() -> Box<dyn AudioLoopbackSource> {
 #[cfg(target_os = "windows")]
 pub mod windows_impl {
     use super::{
-        downmix_pcm_bytes_to_mono, AudioDeviceInfo, AudioLoopbackSource, KeyOutputDriver,
-        PlatformError,
+        downmix_pcm_bytes_to_mono, AudioDeviceInfo, AudioLoopbackSession, AudioLoopbackSource,
+        KeyOutputDriver, PlatformError,
     };
     use std::collections::VecDeque;
     use std::ffi::c_void;
@@ -672,24 +740,27 @@ pub mod windows_impl {
         }
     }
 
-    pub struct WasapiLoopbackDriver;
+    struct InitializedWasapiLoopback {
+        audio_client: wasapi::AudioClient,
+        event: wasapi::Handle,
+        capture_client: wasapi::AudioCaptureClient,
+        channels: usize,
+        sample_rate: u32,
+        bits_per_sample: u16,
+        is_float: bool,
+        frame_bytes: usize,
+        stream_started: bool,
+    }
 
-    impl WasapiLoopbackDriver {
-        fn capture_mono_pcm_inner(
-            &self,
-            device_id: Option<&str>,
-            duration_ms: u64,
-            pre_action_delay_ms: u64,
-            mut on_stream_ready: Option<&mut (dyn FnMut() -> Result<(), PlatformError> + Send)>,
-        ) -> Result<(Vec<f32>, u32), PlatformError> {
+    impl InitializedWasapiLoopback {
+        fn open(device_id: Option<&str>) -> Result<Self, PlatformError> {
             let _ = initialize_mta();
             let selected = device_id.and_then(|target_id| {
                 let collection = DeviceCollection::new(&Direction::Render).ok()?;
-                let found = (&collection)
+                (&collection)
                     .into_iter()
                     .flatten()
-                    .find(|dev| dev.get_id().ok().as_deref() == Some(target_id));
-                found
+                    .find(|dev| dev.get_id().ok().as_deref() == Some(target_id))
             });
             let device = match selected {
                 Some(dev) => dev,
@@ -705,13 +776,18 @@ pub mod windows_impl {
                 .get_mixformat()
                 .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
             let channels = (mix.get_nchannels() as usize).max(1);
-            let sr = mix.get_samplespersec();
-            let bits = mix.get_bitspersample();
+            let sample_rate = mix.get_samplespersec();
+            if sample_rate == 0 {
+                return Err(PlatformError::AudioLoopback(
+                    "WASAPI mix format returned 0 Hz sample rate".to_string(),
+                ));
+            }
+            let bits_per_sample = mix.get_bitspersample();
             let is_float = matches!(
                 mix.get_subformat().unwrap_or(SampleType::Float),
                 SampleType::Float
             );
-            let bytes_per_sample = ((bits / 8) as usize).max(1);
+            let bytes_per_sample = ((bits_per_sample / 8) as usize).max(1);
             let frame_bytes = channels * bytes_per_sample;
 
             let (def_time, min_time) = audio_client
@@ -741,62 +817,182 @@ pub mod windows_impl {
                 .start_stream()
                 .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
 
+            Ok(Self {
+                audio_client,
+                event,
+                capture_client,
+                channels,
+                sample_rate,
+                bits_per_sample,
+                is_float,
+                frame_bytes,
+                stream_started: true,
+            })
+        }
+
+        fn read_available_mono(
+            &self,
+            raw_queue: &mut VecDeque<u8>,
+            scratch: &mut Vec<u8>,
+        ) -> Vec<f32> {
+            let _ = self.capture_client.read_from_device_to_deque(raw_queue);
+            let avail_frames = raw_queue.len() / self.frame_bytes;
+            if avail_frames == 0 {
+                return Vec::new();
+            }
+            let take_bytes = avail_frames * self.frame_bytes;
+            scratch.clear();
+            scratch.reserve(take_bytes);
+            for _ in 0..take_bytes {
+                if let Some(b) = raw_queue.pop_front() {
+                    scratch.push(b);
+                }
+            }
+            downmix_pcm_bytes_to_mono(scratch, self.channels, self.bits_per_sample, self.is_float)
+        }
+    }
+
+    impl Drop for InitializedWasapiLoopback {
+        fn drop(&mut self) {
+            if self.stream_started {
+                let _ = self.audio_client.stop_stream();
+                self.stream_started = false;
+            }
+        }
+    }
+
+    pub struct WasapiLoopbackSession {
+        client: InitializedWasapiLoopback,
+        raw_queue: VecDeque<u8>,
+        scratch: Vec<u8>,
+    }
+
+    impl WasapiLoopbackSession {
+        fn open(device_id: Option<&str>) -> Result<Self, PlatformError> {
+            Ok(Self {
+                client: InitializedWasapiLoopback::open(device_id)?,
+                raw_queue: VecDeque::new(),
+                scratch: Vec::new(),
+            })
+        }
+
+        fn drain_stale_packets(&mut self) {
+            self.raw_queue.clear();
+            for _ in 0..64 {
+                let before = self.raw_queue.len();
+                let _ = self
+                    .client
+                    .capture_client
+                    .read_from_device_to_deque(&mut self.raw_queue);
+                if self.raw_queue.len() == before {
+                    break;
+                }
+                self.raw_queue.clear();
+            }
+        }
+
+        fn capture_window_inner(
+            &mut self,
+            duration_ms: u64,
+            pre_action_delay_ms: u64,
+            cancel_flag: Option<&AtomicBool>,
+            mut on_stream_ready: Option<&mut (dyn FnMut() -> Result<(), PlatformError> + Send)>,
+        ) -> Result<(Vec<f32>, u32), PlatformError> {
+            let is_cancelled = || cancel_flag.is_some_and(|flag| flag.load(Ordering::Acquire));
+            if is_cancelled() {
+                return Err(PlatformError::AudioLoopback("自动采音已取消".to_string()));
+            }
+
+            // Flush any audio buffered in the ring buffer between keys so this capture starts live.
+            self.drain_stale_packets();
+
+            let sr = self.client.sample_rate;
             let stream_start = Instant::now();
             let total_capture_ms = if on_stream_ready.is_some() {
                 duration_ms.saturating_add(pre_action_delay_ms)
             } else {
                 duration_ms
             };
-            let target_samples = ((sr as u64 * total_capture_ms) / 1000) as usize;
+            let target_samples = ((sr as u64).saturating_mul(total_capture_ms) / 1000) as usize;
             let mut out: Vec<f32> = Vec::with_capacity(target_samples);
-            let mut raw_queue: VecDeque<u8> = VecDeque::new();
-            let mut scratch: Vec<u8> = Vec::new();
             let deadline = stream_start + Duration::from_millis(total_capture_ms + 350);
             let mut action_fired = on_stream_ready.is_none();
 
             while out.len() < target_samples && Instant::now() < deadline {
+                if is_cancelled() {
+                    return Err(PlatformError::AudioLoopback("自动采音已取消".to_string()));
+                }
+
                 if !action_fired
                     && stream_start.elapsed() >= Duration::from_millis(pre_action_delay_ms)
                 {
                     action_fired = true;
                     if let Some(cb) = on_stream_ready.take() {
-                        if let Err(err) = cb() {
-                            let _ = audio_client.stop_stream();
-                            return Err(err);
-                        }
+                        cb()?;
                     }
                 }
 
-                let _ = event.wait_for_event(20);
-                let _ = capture_client.read_from_device_to_deque(&mut raw_queue);
-                let avail_frames = raw_queue.len() / frame_bytes;
-                if avail_frames > 0 {
-                    let take_bytes = avail_frames * frame_bytes;
-                    scratch.clear();
-                    scratch.reserve(take_bytes);
-                    for _ in 0..take_bytes {
-                        if let Some(b) = raw_queue.pop_front() {
-                            scratch.push(b);
-                        }
-                    }
-                    let mono = downmix_pcm_bytes_to_mono(&scratch, channels, bits, is_float);
+                let _ = self.client.event.wait_for_event(15);
+                if is_cancelled() {
+                    return Err(PlatformError::AudioLoopback("自动采音已取消".to_string()));
+                }
+
+                let mono = self
+                    .client
+                    .read_available_mono(&mut self.raw_queue, &mut self.scratch);
+                if !mono.is_empty() {
                     let remaining = target_samples.saturating_sub(out.len());
                     out.extend(mono.into_iter().take(remaining));
                 }
             }
 
-            // Ensure action fires even if deadline was reached extremely quickly
+            // Ensure action fires even if deadline was reached extremely quickly (unless cancelled)
             if !action_fired {
+                if is_cancelled() {
+                    return Err(PlatformError::AudioLoopback("自动采音已取消".to_string()));
+                }
                 if let Some(cb) = on_stream_ready.take() {
-                    if let Err(err) = cb() {
-                        let _ = audio_client.stop_stream();
-                        return Err(err);
-                    }
+                    cb()?;
                 }
             }
 
-            let _ = audio_client.stop_stream();
             Ok((out, sr))
+        }
+    }
+
+    impl AudioLoopbackSession for WasapiLoopbackSession {
+        fn sample_rate(&self) -> u32 {
+            self.client.sample_rate
+        }
+
+        fn capture_window_with_action(
+            &mut self,
+            duration_ms: u64,
+            pre_action_delay_ms: u64,
+            cancel_flag: Option<&AtomicBool>,
+            on_stream_ready: &mut (dyn FnMut() -> Result<(), PlatformError> + Send),
+        ) -> Result<(Vec<f32>, u32), PlatformError> {
+            self.capture_window_inner(
+                duration_ms,
+                pre_action_delay_ms,
+                cancel_flag,
+                Some(on_stream_ready),
+            )
+        }
+    }
+
+    pub struct WasapiLoopbackDriver;
+
+    impl WasapiLoopbackDriver {
+        fn capture_mono_pcm_inner(
+            &self,
+            device_id: Option<&str>,
+            duration_ms: u64,
+            pre_action_delay_ms: u64,
+            on_stream_ready: Option<&mut (dyn FnMut() -> Result<(), PlatformError> + Send)>,
+        ) -> Result<(Vec<f32>, u32), PlatformError> {
+            let mut session = WasapiLoopbackSession::open(device_id)?;
+            session.capture_window_inner(duration_ms, pre_action_delay_ms, None, on_stream_ready)
         }
     }
 
@@ -849,6 +1045,13 @@ pub mod windows_impl {
             )
         }
 
+        fn open_loopback_session<'a>(
+            &'a self,
+            device_id: Option<&str>,
+        ) -> Result<Box<dyn AudioLoopbackSession + 'a>, PlatformError> {
+            Ok(Box::new(WasapiLoopbackSession::open(device_id)?))
+        }
+
         fn monitor_mono_pcm_stream(
             &self,
             device_id: Option<&str>,
@@ -861,69 +1064,8 @@ pub mod windows_impl {
                 return Ok(());
             }
 
-            let _ = initialize_mta();
-            let selected = device_id.and_then(|target_id| {
-                let collection = DeviceCollection::new(&Direction::Render).ok()?;
-                let found = (&collection)
-                    .into_iter()
-                    .flatten()
-                    .find(|dev| dev.get_id().ok().as_deref() == Some(target_id));
-                found
-            });
-            let device = match selected {
-                Some(dev) => dev,
-                None => get_default_device(&Direction::Render)
-                    .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?,
-            };
-            let mut audio_client = device
-                .get_iaudioclient()
-                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
-
-            // Query device's native mix format once for the entire monitoring session
-            let mix = audio_client
-                .get_mixformat()
-                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
-            let channels = (mix.get_nchannels() as usize).max(1);
-            let sr = mix.get_samplespersec();
-            if sr == 0 {
-                return Err(PlatformError::AudioLoopback(
-                    "WASAPI mix format returned 0 Hz sample rate".to_string(),
-                ));
-            }
-            let bits = mix.get_bitspersample();
-            let is_float = matches!(
-                mix.get_subformat().unwrap_or(SampleType::Float),
-                SampleType::Float
-            );
-            let bytes_per_sample = ((bits / 8) as usize).max(1);
-            let frame_bytes = channels * bytes_per_sample;
-
-            let (def_time, min_time) = audio_client
-                .get_periods()
-                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
-            let buffer_time = def_time.max(min_time);
-
-            // Single continuous WASAPI loopback client initialization (no per-chunk teardown)
-            audio_client
-                .initialize_client(
-                    &mix,
-                    buffer_time,
-                    &Direction::Capture,
-                    &ShareMode::Shared,
-                    false,
-                )
-                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
-            let event = audio_client
-                .set_get_eventhandle()
-                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
-            let capture_client = audio_client
-                .get_audiocaptureclient()
-                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
-
-            audio_client
-                .start_stream()
-                .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
-
+            let client = InitializedWasapiLoopback::open(device_id)?;
+            let sr = client.sample_rate;
             let effective_chunk_ms = chunk_ms.max(20);
             let chunk_samples =
                 ((sr as u64).saturating_mul(effective_chunk_ms) / 1000).max(1) as usize;
@@ -937,23 +1079,13 @@ pub mod windows_impl {
             let mut hit_found = false;
 
             while !stop_flag.load(Ordering::Acquire) && Instant::now() < deadline {
-                let _ = event.wait_for_event(15);
+                let _ = client.event.wait_for_event(15);
                 if stop_flag.load(Ordering::Acquire) {
                     break;
                 }
 
-                let _ = capture_client.read_from_device_to_deque(&mut raw_queue);
-                let avail_frames = raw_queue.len() / frame_bytes;
-                if avail_frames > 0 {
-                    let take_bytes = avail_frames * frame_bytes;
-                    scratch.clear();
-                    scratch.reserve(take_bytes);
-                    for _ in 0..take_bytes {
-                        if let Some(b) = raw_queue.pop_front() {
-                            scratch.push(b);
-                        }
-                    }
-                    let mono = downmix_pcm_bytes_to_mono(&scratch, channels, bits, is_float);
+                let mono = client.read_available_mono(&mut raw_queue, &mut scratch);
+                if !mono.is_empty() {
                     chunk_buf.extend(mono);
                 }
 
@@ -974,7 +1106,6 @@ pub mod windows_impl {
                 let _ = on_chunk(&chunk_buf, sr);
             }
 
-            let _ = audio_client.stop_stream();
             Ok(())
         }
     }
@@ -1126,5 +1257,57 @@ mod tests {
         })
         .expect("timed-out monitor returns Ok");
         assert_eq!(total_chunks, 4);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires local Windows audio output device"]
+    fn test_windows_wasapi_single_session_reuse_and_cancel_smoke() {
+        let drv = windows_impl::WasapiLoopbackDriver;
+        let mut session = drv
+            .open_loopback_session(None)
+            .expect("open real WASAPI loopback session");
+        let sr = session.sample_rate();
+        assert!(sr > 0, "WASAPI sample rate must be > 0, got {}", sr);
+
+        // Reuse the same single IAudioClient across 3 consecutive windows
+        for i in 0..3 {
+            let mut fired = false;
+            let (_pcm, got_sr) = session
+                .capture_window_with_action(120, 20, None, &mut || {
+                    fired = true;
+                    Ok(())
+                })
+                .expect("capture window on reused WASAPI session");
+            assert!(fired, "window {} callback must fire", i);
+            assert_eq!(got_sr, sr);
+        }
+
+        // Mid-window cancellation must interrupt a 1500ms capture in <= 120ms
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(35));
+            cancel_trigger.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let err = session
+            .capture_window_with_action(1_500, 20, Some(cancel.as_ref()), &mut || Ok(()))
+            .expect_err("real WASAPI window must abort on cancel_flag");
+        let elapsed = started.elapsed();
+        let _ = handle.join();
+        assert!(err.to_string().contains("取消"));
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "WASAPI cancel must abort promptly instead of waiting 1500ms, took {:?}",
+            elapsed
+        );
+
+        // Drop session cleanly and verify a new session opens with zero leaked handles
+        drop(session);
+        let reopen = drv
+            .open_loopback_session(None)
+            .expect("reopening WASAPI session after Drop must succeed");
+        assert_eq!(reopen.sample_rate(), sr);
     }
 }

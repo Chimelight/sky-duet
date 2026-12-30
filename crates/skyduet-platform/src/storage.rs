@@ -190,18 +190,80 @@ fn format_utc_timestamp(epoch_ms: u64) -> String {
     )
 }
 
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let base = name
+        .trim_end_matches([' ', '.'])
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    matches!(
+        base.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn validate_project_id(raw: &str) -> Result<&str, PlatformError> {
     if raw.is_empty()
+        || is_windows_reserved_device_name(raw)
         || !raw
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     {
         return Err(PlatformError::Storage(format!(
-            "invalid project_id '{}': only ASCII alphanumeric, '_' and '-' are allowed",
+            "invalid project_id '{}': only non-reserved ASCII alphanumeric, '_' and '-' are allowed",
             raw
         )));
     }
     Ok(raw)
+}
+
+/// Validates whether a non-ASCII / non-standard `.skyduet` filename stem found on disk is safe
+/// to read and migrate to a canonical ASCII project ID. Rejects path traversal, path separators,
+/// control characters, leading/trailing spaces or dots, and Windows reserved device names.
+fn is_safe_migratable_project_stem(stem: &str) -> bool {
+    if stem.is_empty() {
+        return false;
+    }
+    if stem.starts_with([' ', '\t', '.']) || stem.ends_with([' ', '\t', '.']) {
+        return false;
+    }
+    if stem.contains("..")
+        || stem
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '\0'))
+    {
+        return false;
+    }
+    if is_windows_reserved_device_name(stem) {
+        return false;
+    }
+    let mut components = Path::new(stem).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
 }
 
 fn normalize_project_title(raw: &str) -> Result<String, PlatformError> {
@@ -336,17 +398,34 @@ struct ProjectIndexFile {
 
 /// Thread-safe local library store persisting `.skyduet` projects and index metadata.
 pub struct ProjectStore {
+    data_dir: PathBuf,
     projects_dir: PathBuf,
     lock: Mutex<()>,
 }
 
 impl ProjectStore {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
-        let projects_dir = data_dir.into().join("projects");
+        let data_dir = data_dir.into();
+        let projects_dir = data_dir.join("projects");
         let _ = fs::create_dir_all(&projects_dir);
         Self {
+            data_dir,
             projects_dir,
             lock: Mutex::new(()),
+        }
+    }
+
+    fn allocate_unique_project_id_unlocked(
+        &self,
+        indexed_ids: &std::collections::HashSet<String>,
+    ) -> String {
+        loop {
+            let seq = PROJECT_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = format!("proj_{}_{}", now_epoch_ms(), seq);
+            if !indexed_ids.contains(&candidate) && !self.raw_project_file_path(&candidate).exists()
+            {
+                return candidate;
+            }
         }
     }
 
@@ -454,77 +533,209 @@ impl ProjectStore {
     }
 
     pub fn list_projects(&self) -> Result<Vec<SavedProjectMeta>, PlatformError> {
-        let _guard = self
-            .lock
-            .lock()
-            .map_err(|e| PlatformError::Storage(e.to_string()))?;
-        let mut index = self.read_index_unlocked();
-        let before_len = index.projects.len();
-        index.projects.retain(|m| {
-            validate_project_id(&m.id).is_ok() && self.raw_project_file_path(&m.id).is_file()
-        });
-        let mut dirty = index.projects.len() != before_len;
+        let mut pending_warnings: Vec<String> = Vec::new();
+        let projects = {
+            let _guard = self
+                .lock
+                .lock()
+                .map_err(|e| PlatformError::Storage(e.to_string()))?;
+            let mut index = self.read_index_unlocked();
+            let before_len = index.projects.len();
+            let mut stale_favorites: std::collections::HashMap<String, bool> =
+                std::collections::HashMap::new();
+            index.projects.retain(|m| {
+                if validate_project_id(&m.id).is_err() {
+                    stale_favorites.insert(m.id.clone(), m.favorite);
+                    pending_warnings.push(format!(
+                        "ProjectStore: index.json 含非规范项目 ID '{}'，已从索引移除并尝试按磁盘文件重新规范化入库",
+                        m.id
+                    ));
+                    return false;
+                }
+                self.raw_project_file_path(&m.id).is_file()
+            });
+            let mut dirty = index.projects.len() != before_len;
 
-        // Reconcile orphaned `<id>.skyduet` files (e.g. if a previous index write failed or
-        // index.json was missing) so saved projects on disk are never silently invisible.
-        let indexed_ids: std::collections::HashSet<String> =
-            index.projects.iter().map(|m| m.id.clone()).collect();
-        if let Ok(entries) = fs::read_dir(&self.projects_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
+            // Reconcile orphaned `<id>.skyduet` files (and safely migrate valid non-ASCII
+            // `.skyduet` filenames to canonical ASCII IDs while preserving original titles).
+            let mut indexed_ids: std::collections::HashSet<String> =
+                index.projects.iter().map(|m| m.id.clone()).collect();
+            if let Ok(entries) = fs::read_dir(&self.projects_dir) {
+                let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+                paths.sort();
+
+                for path in paths {
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let is_skyduet = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("skyduet"));
+                    if !is_skyduet {
+                        continue;
+                    }
+                    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                        pending_warnings.push(format!(
+                            "ProjectStore: 跳过无法解析 UTF-8 文件名的工程文件 '{}'，原文件已保留",
+                            path.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("<non-utf8>")
+                        ));
+                        continue;
+                    };
+
+                    if validate_project_id(stem).is_ok() {
+                        if indexed_ids.contains(stem) {
+                            continue;
+                        }
+                        let Ok(raw) = fs::read_to_string(&path) else {
+                            continue;
+                        };
+                        let Ok(project) = serde_json::from_str::<SkyDuetProject>(&raw) else {
+                            continue;
+                        };
+                        let updated_at_ms = fs::metadata(&path)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or_else(now_epoch_ms);
+                        let key_name = KEY_NAMES
+                            .get((project.tuning.target_key as usize) % KEY_NAMES.len())
+                            .copied()
+                            .unwrap_or("C")
+                            .to_string();
+                        index.projects.push(SavedProjectMeta {
+                            id: stem.to_string(),
+                            title: project.meta.title,
+                            source_type: project.meta.source_type,
+                            duration_ms: project.meta.duration_ms,
+                            track_count: project.tracks.len(),
+                            play_mode: project.play_mode,
+                            best_key_name: key_name,
+                            favorite: false,
+                            updated_at_ms,
+                        });
+                        indexed_ids.insert(stem.to_string());
+                        dirty = true;
+                        continue;
+                    }
+
+                    // Non-ASCII or non-canonical filename: enforce strict safety guard first.
+                    if !is_safe_migratable_project_stem(stem) {
+                        pending_warnings.push(format!(
+                            "ProjectStore: 跳过不安全的非规范工程文件名 '{}.skyduet'（含非法路径/控制字符/保留设备名），原文件已保留未删除",
+                            stem
+                        ));
+                        continue;
+                    }
+
+                    let raw = match fs::read_to_string(&path) {
+                        Ok(content) => content,
+                        Err(err) => {
+                            pending_warnings.push(format!(
+                                "ProjectStore: 读取非 ASCII 工程文件 '{}.skyduet' 失败（{}），原文件已保留未删除",
+                                stem, err
+                            ));
+                            continue;
+                        }
+                    };
+                    let mut project = match serde_json::from_str::<SkyDuetProject>(&raw) {
+                        Ok(proj) => proj,
+                        Err(err) => {
+                            pending_warnings.push(format!(
+                                "ProjectStore: 解析非 ASCII 工程文件 '{}.skyduet' 失败（{}），原文件已保留未删除",
+                                stem, err
+                            ));
+                            continue;
+                        }
+                    };
+
+                    if project.meta.title.trim().is_empty() {
+                        project.meta.title = normalize_project_title(stem)
+                            .unwrap_or_else(|_| "Untitled".to_string());
+                    }
+
+                    let new_id = self.allocate_unique_project_id_unlocked(&indexed_ids);
+                    let new_path = self.raw_project_file_path(&new_id);
+                    let serialized = match serde_json::to_string_pretty(&project) {
+                        Ok(json) => json,
+                        Err(err) => {
+                            pending_warnings.push(format!(
+                                "ProjectStore: 序列化非 ASCII 工程 '{}.skyduet' 失败（{}），原文件已保留未删除",
+                                stem, err
+                            ));
+                            continue;
+                        }
+                    };
+
+                    if let Err(err) = write_file_atomic(&new_path, serialized.as_bytes()) {
+                        pending_warnings.push(format!(
+                            "ProjectStore: 规范化写入 '{}.skyduet' -> '{}.skyduet' 失败（{}），原文件已保留未删除",
+                            stem, new_id, err
+                        ));
+                        continue;
+                    }
+
+                    let updated_at_ms = fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or_else(now_epoch_ms);
+
+                    if let Err(err) = fs::remove_file(&path) {
+                        // Roll back new file to avoid duplicate library entries when source cannot be moved.
+                        let _ = fs::remove_file(&new_path);
+                        pending_warnings.push(format!(
+                            "ProjectStore: 迁移移除原非 ASCII 文件 '{}.skyduet' 失败（{}），已回滚并保留原文件",
+                            stem, err
+                        ));
+                        continue;
+                    }
+
+                    let key_name = KEY_NAMES
+                        .get((project.tuning.target_key as usize) % KEY_NAMES.len())
+                        .copied()
+                        .unwrap_or("C")
+                        .to_string();
+                    let restored_favorite = stale_favorites.get(stem).copied().unwrap_or(false);
+                    pending_warnings.push(format!(
+                        "ProjectStore: 已将非 ASCII 工程文件 '{}.skyduet' 安全规范化迁移为 '{}.skyduet'（保留原始标题 '{}'）",
+                        stem, new_id, project.meta.title
+                    ));
+                    index.projects.push(SavedProjectMeta {
+                        id: new_id.clone(),
+                        title: project.meta.title,
+                        source_type: project.meta.source_type,
+                        duration_ms: project.meta.duration_ms,
+                        track_count: project.tracks.len(),
+                        play_mode: project.play_mode,
+                        best_key_name: key_name,
+                        favorite: restored_favorite,
+                        updated_at_ms,
+                    });
+                    indexed_ids.insert(new_id);
+                    dirty = true;
                 }
-                let is_skyduet = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("skyduet"));
-                if !is_skyduet {
-                    continue;
-                }
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if validate_project_id(stem).is_err() || indexed_ids.contains(stem) {
-                    continue;
-                }
-                let Ok(raw) = fs::read_to_string(&path) else {
-                    continue;
-                };
-                let Ok(project) = serde_json::from_str::<SkyDuetProject>(&raw) else {
-                    continue;
-                };
-                let updated_at_ms = fs::metadata(&path)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or_else(now_epoch_ms);
-                let key_name = KEY_NAMES
-                    .get((project.tuning.target_key as usize) % KEY_NAMES.len())
-                    .copied()
-                    .unwrap_or("C")
-                    .to_string();
-                index.projects.push(SavedProjectMeta {
-                    id: stem.to_string(),
-                    title: project.meta.title,
-                    source_type: project.meta.source_type,
-                    duration_ms: project.meta.duration_ms,
-                    track_count: project.tracks.len(),
-                    play_mode: project.play_mode,
-                    best_key_name: key_name,
-                    favorite: false,
-                    updated_at_ms,
-                });
-                dirty = true;
+            }
+
+            Self::sort_metas(&mut index.projects);
+            if dirty {
+                let _ = self.write_index_unlocked(&index);
+            }
+            index.projects
+        };
+
+        if !pending_warnings.is_empty() {
+            let logger = AppLogger::new(&self.data_dir);
+            for msg in pending_warnings {
+                logger.warn(&msg);
             }
         }
 
-        Self::sort_metas(&mut index.projects);
-        if dirty {
-            let _ = self.write_index_unlocked(&index);
-        }
-        Ok(index.projects)
+        Ok(projects)
     }
 
     pub fn load_project(&self, project_id: &str) -> Result<SkyDuetProject, PlatformError> {
@@ -1743,6 +1954,209 @@ mod tests {
         assert_eq!(after_prune[0].id, "proj_beta");
         let persisted_index = fs::read_to_string(store.index_path()).unwrap();
         assert!(!persisted_index.contains("proj_alpha"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_validate_project_id_and_migratable_stem_reject_reserved_and_unsafe_names() {
+        for reserved in [
+            "CON", "PRN", "AUX", "NUL", "con", "nul", "COM1", "COM9", "com4", "LPT1", "LPT9",
+            "lpt3",
+        ] {
+            assert!(
+                validate_project_id(reserved).is_err(),
+                "validate_project_id must reject Windows reserved device name {:?}",
+                reserved
+            );
+            assert!(
+                !is_safe_migratable_project_stem(reserved),
+                "is_safe_migratable_project_stem must reject Windows reserved device name {:?}",
+                reserved
+            );
+        }
+
+        for unsafe_stem in [
+            "",
+            " ",
+            ".",
+            "..",
+            "../escape",
+            "..\\escape",
+            "a/b",
+            "a\\b",
+            "a:b",
+            ".hidden",
+            "trailing.",
+            "trailing ",
+            " leading",
+            "bad..name",
+            "ctrl\x07char",
+            "line\nbreak",
+            "null\0byte",
+            "CON.backup",
+            "NUL ",
+        ] {
+            assert!(
+                !is_safe_migratable_project_stem(unsafe_stem),
+                "expected unsafe stem {:?} to be rejected",
+                unsafe_stem
+            );
+        }
+
+        for valid_non_ascii in [
+            "徐佳莹 - 软糖",
+            "光遇_星光合奏",
+            "My Song (V2)",
+            "夜に駆ける",
+        ] {
+            assert!(
+                is_safe_migratable_project_stem(valid_non_ascii),
+                "expected legitimate non-ASCII stem {:?} to be allowed for safe migration",
+                valid_non_ascii
+            );
+        }
+    }
+
+    #[test]
+    fn test_project_store_list_migrates_chinese_filename_preserves_title_and_logs_warn() {
+        let dir = unique_tmp_dir("projects_non_ascii_migrate");
+        let store = ProjectStore::new(&dir);
+
+        let chinese_project = make_sample_project("徐佳莹 - 软糖（一唱一和版）");
+        let legacy_stem = "徐佳莹 - 软糖";
+        let legacy_path = dir
+            .join("projects")
+            .join(format!("{}.skyduet", legacy_stem));
+        fs::write(
+            &legacy_path,
+            serde_json::to_string_pretty(&chinese_project).unwrap(),
+        )
+        .unwrap();
+
+        // Also seed a stale index.json entry with the Chinese ID and favorite=true
+        let stale_index = ProjectIndexFile {
+            projects: vec![SavedProjectMeta {
+                id: legacy_stem.to_string(),
+                title: chinese_project.meta.title.clone(),
+                source_type: "midi".to_string(),
+                duration_ms: 42_000,
+                track_count: 0,
+                play_mode: PlayMode::Duet,
+                best_key_name: "F".to_string(),
+                favorite: true,
+                updated_at_ms: 1_700_000_000_000,
+            }],
+        };
+        fs::write(
+            store.index_path(),
+            serde_json::to_string_pretty(&stale_index).unwrap(),
+        )
+        .unwrap();
+
+        let listed = store.list_projects().expect("list_projects succeeds");
+        assert_eq!(listed.len(), 1, "Chinese .skyduet must not silently vanish");
+        let migrated = &listed[0];
+        assert!(
+            validate_project_id(&migrated.id).is_ok(),
+            "migrated project ID '{}' must be strict safe ASCII",
+            migrated.id
+        );
+        assert_eq!(
+            migrated.title, "徐佳莹 - 软糖（一唱一和版）",
+            "original Chinese meta.title must be preserved verbatim"
+        );
+        assert!(
+            migrated.favorite,
+            "favorite flag from stale non-ASCII index entry should be preserved"
+        );
+        assert!(
+            !legacy_path.exists(),
+            "original non-ASCII file should be cleanly migrated away to prevent duplicates"
+        );
+        assert!(
+            store.raw_project_file_path(&migrated.id).is_file(),
+            "canonical ASCII .skyduet file must exist on disk"
+        );
+
+        let loaded = store
+            .load_project(&migrated.id)
+            .expect("migrated project must load cleanly");
+        assert_eq!(loaded.meta.title, "徐佳莹 - 软糖（一唱一和版）");
+
+        // Second list_projects call must be idempotent (no duplicate entries)
+        let listed_again = store.list_projects().unwrap();
+        assert_eq!(listed_again.len(), 1);
+        assert_eq!(listed_again[0].id, migrated.id);
+
+        // Structured WARN log must be written to skyduet.log
+        let logger = AppLogger::new(&dir);
+        let log_lines = logger.read_recent_lines(20);
+        assert!(
+            log_lines
+                .iter()
+                .any(|l| l.contains("[WARN]") && l.contains(legacy_stem)),
+            "expected WARN log for non-ASCII project migration, got {:?}",
+            log_lines
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_project_store_list_preserves_corrupt_non_ascii_and_unsafe_files_with_warn() {
+        let dir = unique_tmp_dir("projects_non_ascii_corrupt_preserve");
+        let store = ProjectStore::new(&dir);
+
+        let corrupt_path = dir.join("projects").join("损坏的中文谱.skyduet");
+        let unsafe_path = dir.join("projects").join(".hidden_unsafe.skyduet");
+        let dotdot_path = dir.join("projects").join("bad..name.skyduet");
+        fs::write(&corrupt_path, "{ not valid json").unwrap();
+        fs::write(
+            &unsafe_path,
+            serde_json::to_string_pretty(&make_sample_project("Hidden")).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &dotdot_path,
+            serde_json::to_string_pretty(&make_sample_project("DotDot")).unwrap(),
+        )
+        .unwrap();
+
+        let listed = store.list_projects().expect("list_projects succeeds");
+        assert!(
+            listed.is_empty(),
+            "corrupt and unsafe filenames must not be imported"
+        );
+        assert!(
+            corrupt_path.is_file(),
+            "corrupt non-ASCII file must be preserved untouched on disk, never silently deleted"
+        );
+        assert!(
+            unsafe_path.is_file(),
+            "unsafe hidden file must be preserved untouched on disk"
+        );
+        assert!(
+            dotdot_path.is_file(),
+            "unsafe double-dot file must be preserved untouched on disk"
+        );
+
+        let logger = AppLogger::new(&dir);
+        let log_lines = logger.read_recent_lines(20);
+        assert!(
+            log_lines
+                .iter()
+                .any(|l| l.contains("[WARN]") && l.contains("损坏的中文谱")),
+            "expected WARN log for corrupt non-ASCII file, got {:?}",
+            log_lines
+        );
+        assert!(
+            log_lines
+                .iter()
+                .any(|l| l.contains("[WARN]") && l.contains("bad..name")),
+            "expected WARN log for unsafe filename, got {:?}",
+            log_lines
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
