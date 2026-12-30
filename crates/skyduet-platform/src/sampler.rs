@@ -1,4 +1,6 @@
-use crate::driver::{AudioLoopbackSource, KeyOutputDriver, PlatformError, SafeKeyGuard};
+use crate::driver::{
+    AudioLoopbackSession, AudioLoopbackSource, KeyOutputDriver, PlatformError, SafeKeyGuard,
+};
 use serde::{Deserialize, Serialize};
 use skyduet_core::dsp::{
     detect_pitch_yin_robust, detect_sustain_capability, detect_sustain_capability_ab,
@@ -210,12 +212,16 @@ where
         .ok_or_else(|| PlatformError::KeyOutput("empty key list".to_string()))?;
 
     let pre_delay_ms = if fast_test_mode { 0 } else { 60 };
+    // Open a single reusable loopback audio session for the entire multi-key sampling run.
+    // On Windows this reuses one WASAPI `IAudioClient` across all keys with <=20ms cancel response
+    // and automatic `Drop` teardown; mocks and non-Windows targets fall back transparently.
+    let mut session = audio.open_loopback_session(device_id)?;
 
     // Step 1: Probe base octave (and sustain capability via A/B when unknown for 15-key custom instruments).
     // When `known_supports_sustain` is already known, skip Step 1 completely so Key 0 is only pressed once;
     // base pitch/octave is computed from Key 0's raw PCM during Step 2 (if `options.detect_pitch` is true).
     let (mut pitch, supports_sustain, probe_sr) = match options.known_supports_sustain {
-        Some(known) => (None, known, 0),
+        Some(known) => (None, known, session.sample_rate()),
         None if key_count == 15 => {
             check_sampler_cancelled(cancel_ref)?;
             on_progress(SamplerProgressEvent {
@@ -231,8 +237,7 @@ where
                 1_200,
                 60,
                 driver,
-                audio,
-                device_id,
+                session.as_mut(),
                 pre_delay_ms,
                 fast_test_mode,
                 cancel_ref,
@@ -259,8 +264,7 @@ where
                 1_450,
                 1_100,
                 driver,
-                audio,
-                device_id,
+                session.as_mut(),
                 pre_delay_ms,
                 fast_test_mode,
                 cancel_ref,
@@ -302,7 +306,7 @@ where
             });
 
             let probe_res =
-                audio.capture_mono_pcm_with_action(device_id, 1_500, pre_delay_ms, &mut || {
+                session.capture_window_with_action(1_500, pre_delay_ms, cancel_ref, &mut || {
                     check_sampler_cancelled(cancel_ref)?;
                     driver.press(first_key)
                 });
@@ -357,8 +361,7 @@ where
             label,
             supports_sustain,
             driver,
-            audio,
-            device_id,
+            session.as_mut(),
             pre_delay_ms,
             fast_test_mode,
             cancel_ref,
@@ -423,12 +426,11 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn capture_single_key<D: KeyOutputDriver, A: AudioLoopbackSource + ?Sized>(
+fn capture_single_key<D: KeyOutputDriver>(
     label: &str,
     supports_sustain: bool,
     driver: &SafeKeyGuard<D>,
-    audio: &A,
-    device_id: Option<&str>,
+    session: &mut dyn AudioLoopbackSession,
     pre_delay_ms: u64,
     fast_test_mode: bool,
     cancel_flag: Option<&AtomicBool>,
@@ -441,8 +443,7 @@ fn capture_single_key<D: KeyOutputDriver, A: AudioLoopbackSource + ?Sized>(
         capture_ms,
         hold_ms,
         driver,
-        audio,
-        device_id,
+        session,
         pre_delay_ms,
         fast_test_mode,
         cancel_flag,
@@ -450,13 +451,12 @@ fn capture_single_key<D: KeyOutputDriver, A: AudioLoopbackSource + ?Sized>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn capture_key_with_hold<D: KeyOutputDriver, A: AudioLoopbackSource + ?Sized>(
+fn capture_key_with_hold<D: KeyOutputDriver>(
     label: &str,
     capture_ms: u64,
     hold_ms: u64,
     driver: &SafeKeyGuard<D>,
-    audio: &A,
-    device_id: Option<&str>,
+    session: &mut dyn AudioLoopbackSession,
     pre_delay_ms: u64,
     fast_test_mode: bool,
     cancel_flag: Option<&AtomicBool>,
@@ -464,7 +464,7 @@ fn capture_key_with_hold<D: KeyOutputDriver, A: AudioLoopbackSource + ?Sized>(
     check_sampler_cancelled(cancel_flag)?;
     if fast_test_mode {
         let cap_res =
-            audio.capture_mono_pcm_with_action(device_id, capture_ms, pre_delay_ms, &mut || {
+            session.capture_window_with_action(capture_ms, pre_delay_ms, cancel_flag, &mut || {
                 check_sampler_cancelled(cancel_flag)?;
                 driver.press(label)
             });
@@ -487,7 +487,7 @@ fn capture_key_with_hold<D: KeyOutputDriver, A: AudioLoopbackSource + ?Sized>(
         });
 
         let cap_res =
-            audio.capture_mono_pcm_with_action(device_id, capture_ms, pre_delay_ms, &mut || {
+            session.capture_window_with_action(capture_ms, pre_delay_ms, cancel_flag, &mut || {
                 check_sampler_cancelled(cancel_flag)?;
                 driver.press(label)?;
                 let _ = tx.send(());
@@ -1410,6 +1410,256 @@ mod tests {
             events.iter().all(|e| e.phase != "done"),
             "cancelled run must not emit done progress"
         );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    struct SessionCountingMockAudio {
+        open_count: Arc<std::sync::atomic::AtomicUsize>,
+        window_count: Arc<std::sync::atomic::AtomicUsize>,
+        drop_count: Arc<std::sync::atomic::AtomicUsize>,
+        simulate_blocking_window: bool,
+    }
+
+    struct CountingSession {
+        window_count: Arc<std::sync::atomic::AtomicUsize>,
+        drop_count: Arc<std::sync::atomic::AtomicUsize>,
+        simulate_blocking_window: bool,
+    }
+
+    impl Drop for CountingSession {
+        fn drop(&mut self) {
+            self.drop_count.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl AudioLoopbackSession for CountingSession {
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+
+        fn capture_window_with_action(
+            &mut self,
+            duration_ms: u64,
+            _pre_action_delay_ms: u64,
+            cancel_flag: Option<&AtomicBool>,
+            on_stream_ready: &mut (dyn FnMut() -> Result<(), PlatformError> + Send),
+        ) -> Result<(Vec<f32>, u32), PlatformError> {
+            if cancel_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(PlatformError::AudioLoopback("自动采音已取消".to_string()));
+            }
+            self.window_count.fetch_add(1, Ordering::SeqCst);
+            on_stream_ready()?;
+
+            if self.simulate_blocking_window {
+                let deadline = Instant::now() + Duration::from_millis(duration_ms);
+                while Instant::now() < deadline {
+                    if cancel_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                        return Err(PlatformError::AudioLoopback("自动采音已取消".to_string()));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+
+            let sr = 48_000u32;
+            let len = ((sr as u64 * duration_ms) / 1000) as usize;
+            Ok((vec![0.0f32; len], sr))
+        }
+    }
+
+    impl AudioLoopbackSource for SessionCountingMockAudio {
+        fn list_output_devices(
+            &self,
+        ) -> Result<Vec<crate::driver::AudioDeviceInfo>, PlatformError> {
+            Ok(Vec::new())
+        }
+
+        fn capture_mono_pcm(
+            &self,
+            _device_id: Option<&str>,
+            _duration_ms: u64,
+        ) -> Result<(Vec<f32>, u32), PlatformError> {
+            panic!(
+                "sampler must reuse open_loopback_session instead of single-shot capture_mono_pcm"
+            );
+        }
+
+        fn open_loopback_session<'a>(
+            &'a self,
+            _device_id: Option<&str>,
+        ) -> Result<Box<dyn AudioLoopbackSession + 'a>, PlatformError> {
+            self.open_count.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(CountingSession {
+                window_count: Arc::clone(&self.window_count),
+                drop_count: Arc::clone(&self.drop_count),
+                simulate_blocking_window: self.simulate_blocking_window,
+            }))
+        }
+    }
+
+    #[test]
+    fn test_auto_sampler_reuses_single_loopback_session_for_15_keys() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "skyduet_single_session_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let keys_15 = crate::config::preset_standard_right_hand();
+
+        // 1. Known-sustain 15-key run: strictly 1 session opened, 15 capture windows, 1 Drop teardown
+        let open_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let window_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let drop_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let audio = SessionCountingMockAudio {
+            open_count: Arc::clone(&open_count),
+            window_count: Arc::clone(&window_count),
+            drop_count: Arc::clone(&drop_count),
+            simulate_blocking_window: false,
+        };
+        let driver = SafeKeyGuard::new(CountingKeyDriver::new());
+        let res = run_auto_sampler_with_options(
+            "piano_standard",
+            &keys_15,
+            &driver,
+            &audio,
+            None,
+            &tmp_dir,
+            true,
+            AutoSamplerOptions {
+                known_supports_sustain: Some(false),
+                detect_pitch: false,
+                cancel_flag: None,
+            },
+            |_| {},
+        )
+        .expect("15-key single-session sampling succeeds");
+        assert_eq!(res.key_count, 15);
+        assert_eq!(
+            open_count.load(Ordering::SeqCst),
+            1,
+            "15-key sampling must open strictly 1 loopback session"
+        );
+        assert_eq!(window_count.load(Ordering::SeqCst), 15);
+        assert_eq!(
+            drop_count.load(Ordering::SeqCst),
+            1,
+            "loopback session must be dropped cleanly on completion"
+        );
+
+        // 2. Unknown-sustain A/B probe 15-key run: still strictly 1 session across 2 probe + 15 key windows
+        let open_ab = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let win_ab = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let drop_ab = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let audio_ab = SessionCountingMockAudio {
+            open_count: Arc::clone(&open_ab),
+            window_count: Arc::clone(&win_ab),
+            drop_count: Arc::clone(&drop_ab),
+            simulate_blocking_window: false,
+        };
+        let _ = run_auto_sampler_with_options(
+            "custom_ab_15",
+            &keys_15,
+            &driver,
+            &audio_ab,
+            None,
+            &tmp_dir,
+            true,
+            AutoSamplerOptions {
+                known_supports_sustain: None,
+                detect_pitch: false,
+                cancel_flag: None,
+            },
+            |_| {},
+        )
+        .expect("15-key A/B probe single-session sampling succeeds");
+        assert_eq!(open_ab.load(Ordering::SeqCst), 1);
+        assert_eq!(win_ab.load(Ordering::SeqCst), 17);
+        assert_eq!(drop_ab.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_auto_sampler_cancels_inside_active_window_promptly_and_drops_session() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "skyduet_mid_window_cancel_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let keys_15 = crate::config::preset_standard_right_hand();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let open_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let window_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let drop_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let audio = SessionCountingMockAudio {
+            open_count: Arc::clone(&open_count),
+            window_count: Arc::clone(&window_count),
+            drop_count: Arc::clone(&drop_count),
+            simulate_blocking_window: true,
+        };
+        let counting_driver = CountingKeyDriver::new();
+        let guard = SafeKeyGuard::new(counting_driver.clone());
+
+        let cancel_trigger = Arc::clone(&cancel_flag);
+        let trigger_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            cancel_trigger.store(true, Ordering::SeqCst);
+        });
+
+        let started = Instant::now();
+        let err = run_auto_sampler_with_options(
+            "piano_standard",
+            &keys_15,
+            &guard,
+            &audio,
+            None,
+            &tmp_dir,
+            false,
+            AutoSamplerOptions {
+                known_supports_sustain: Some(false),
+                detect_pitch: false,
+                cancel_flag: Some(Arc::clone(&cancel_flag)),
+            },
+            |_| {},
+        )
+        .expect_err("mid-window cancel must abort sampling");
+        let elapsed = started.elapsed();
+        let _ = trigger_thread.join();
+
+        assert!(err.to_string().contains("取消"));
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "cancellation inside a 1500ms capture window must exit promptly, took {:?}",
+            elapsed
+        );
+        assert_eq!(open_count.load(Ordering::SeqCst), 1);
+        assert_eq!(window_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            drop_count.load(Ordering::SeqCst),
+            1,
+            "session must be dropped cleanly on cancellation"
+        );
+        assert_eq!(guard.pressed_count(), 0);
+        assert!(
+            counting_driver.total_releases() >= counting_driver.total_presses(),
+            "every pressed key must be released at least once on cancellation"
+        );
+        assert!(!tmp_dir
+            .join("piano_standard")
+            .join("manifest.json")
+            .exists());
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
