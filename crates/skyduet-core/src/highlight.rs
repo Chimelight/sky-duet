@@ -1,16 +1,33 @@
-use crate::model::{HighlightCandidate, SkyDuetProject, SourceKind, TrackRole};
+use crate::model::{
+    fit_clip_range_for_window, ClipRange, ClipSceneMode, HighlightCandidate, PlayMode,
+    SkyDuetProject, SourceKind, TrackRole, CUSTOM_SHORT_LIMIT_MS, HARMONY_HALL_LIMIT_MS,
+    MIN_EFFECTIVE_CLIP_WINDOW_MS, SHARED_MEMORY_LIMIT_MS,
+};
 
 /// Recommends up to `top_k` non-overlapping Highlight clip windows fitting within
-/// `project.duet_clip.effective_window_ms()` (default 55s for a 60s Shared Memory).
+/// `project.duet_clip.effective_window_ms()`.
+pub fn recommend_highlights(project: &SkyDuetProject, top_k: usize) -> Vec<HighlightCandidate> {
+    recommend_highlights_for_window(project, project.duet_clip.effective_window_ms(), top_k)
+}
+
+/// Recommends up to `top_k` non-overlapping Highlight clip windows fitting within `window_ms`
+/// (e.g. 115s for 120s Shared Memory, 55s for 60s Harmony Hall, 25s for 30s custom clip).
 ///
 /// Weights strictly follow ADR spec:
 /// - Density & melodic activity: 0.35
 /// - Chorus self-similarity:     0.30
 /// - Multi-track richness:       0.20
 /// - Phrase boundary alignment:  0.15
-pub fn recommend_highlights(project: &SkyDuetProject, top_k: usize) -> Vec<HighlightCandidate> {
+pub fn recommend_highlights_for_window(
+    project: &SkyDuetProject,
+    window_ms: u64,
+    top_k: usize,
+) -> Vec<HighlightCandidate> {
+    if top_k == 0 {
+        return Vec::new();
+    }
     let total_ms = project.meta.duration_ms;
-    let window_ms = project.duet_clip.effective_window_ms().max(10_000);
+    let window_ms = window_ms.max(MIN_EFFECTIVE_CLIP_WINDOW_MS);
 
     if total_ms <= window_ms {
         return vec![HighlightCandidate {
@@ -301,5 +318,147 @@ fn describe_reason(density: f64, chorus: f64, richness: f64, boundary: f64) -> S
         "节奏稳定、适合留影录制".to_string()
     } else {
         tags.join("，")
+    }
+}
+
+/// Switches `project` to `target_mode` while preserving each scene's remembered range:
+/// 1. Saves current `(start_ms, end_ms)` back into the previous scene slot (`SharedMemory` / `HarmonyHall`).
+/// 2. Restores target slot if present (fitting window bounds if the song/window changed), or on first
+///    entry into `SharedMemory` / `HarmonyHall` recommends the optimal highlight for that window.
+/// 3. When expanding the window near the song tail (e.g. `Custom`), shifts `start_ms` backward to keep
+///    the full effective window.
+pub fn apply_clip_scene_mode(
+    project: &mut SkyDuetProject,
+    target_mode: ClipSceneMode,
+    custom_limit_ms: Option<u64>,
+) {
+    let prev_mode = project.effective_scene_mode();
+    let duration_ms = project.meta.duration_ms;
+
+    // 1. Write current range back to previous scene slot before leaving it
+    if prev_mode != target_mode {
+        project.duet_clip.save_active_range_to_slot(prev_mode);
+    }
+
+    match target_mode {
+        ClipSceneMode::FullSong => {
+            project.play_mode = PlayMode::Solo;
+            project.duet_clip.scene_mode = Some(ClipSceneMode::FullSong);
+            project.duet_clip.start_ms = 0;
+            project.duet_clip.end_ms = duration_ms;
+        }
+        ClipSceneMode::SharedMemory => {
+            project.play_mode = PlayMode::Duet;
+            project.duet_clip.scene_mode = Some(ClipSceneMode::SharedMemory);
+            project.duet_clip.max_limit_ms = SHARED_MEMORY_LIMIT_MS;
+            let eff_win = project.duet_clip.effective_window_ms();
+            let chosen = if let Some(saved) = project.duet_clip.shared_memory_clip {
+                fit_clip_range_for_window(saved.start_ms, duration_ms, eff_win)
+            } else if let Some(top) = recommend_highlights_for_window(project, eff_win, 3).first() {
+                ClipRange {
+                    start_ms: top.start_ms,
+                    end_ms: top.end_ms,
+                }
+            } else {
+                fit_clip_range_for_window(0, duration_ms, eff_win)
+            };
+            project.duet_clip.start_ms = chosen.start_ms;
+            project.duet_clip.end_ms = chosen.end_ms;
+            project.duet_clip.shared_memory_clip = Some(chosen);
+        }
+        ClipSceneMode::HarmonyHall => {
+            project.play_mode = PlayMode::Duet;
+            project.duet_clip.scene_mode = Some(ClipSceneMode::HarmonyHall);
+            project.duet_clip.max_limit_ms = HARMONY_HALL_LIMIT_MS;
+            let eff_win = project.duet_clip.effective_window_ms();
+            let chosen = if let Some(saved) = project.duet_clip.harmony_hall_clip {
+                fit_clip_range_for_window(saved.start_ms, duration_ms, eff_win)
+            } else if let Some(top) = recommend_highlights_for_window(project, eff_win, 3).first() {
+                ClipRange {
+                    start_ms: top.start_ms,
+                    end_ms: top.end_ms,
+                }
+            } else {
+                fit_clip_range_for_window(0, duration_ms, eff_win)
+            };
+            project.duet_clip.start_ms = chosen.start_ms;
+            project.duet_clip.end_ms = chosen.end_ms;
+            project.duet_clip.harmony_hall_clip = Some(chosen);
+        }
+        ClipSceneMode::Custom => {
+            project.play_mode = PlayMode::Duet;
+            project.duet_clip.scene_mode = Some(ClipSceneMode::Custom);
+            let next_limit = custom_limit_ms.unwrap_or(if project.duet_clip.max_limit_ms > 0 {
+                project.duet_clip.max_limit_ms
+            } else {
+                CUSTOM_SHORT_LIMIT_MS
+            });
+            project.duet_clip.max_limit_ms = next_limit;
+            let eff_win = project.duet_clip.effective_window_ms();
+            let chosen =
+                fit_clip_range_for_window(project.duet_clip.start_ms, duration_ms, eff_win);
+            project.duet_clip.start_ms = chosen.start_ms;
+            project.duet_clip.end_ms = chosen.end_ms;
+        }
+    }
+}
+
+/// Ensures active scene slot (`SharedMemory` / `HarmonyHall`) is initialized on first entry
+/// (using `recommend_highlights_for_window`) or synchronized with the current clip range on edits.
+pub fn sync_active_clip_slot(project: &mut SkyDuetProject) {
+    let mode = project.effective_scene_mode();
+    let duration_ms = project.meta.duration_ms;
+    match mode {
+        ClipSceneMode::SharedMemory => {
+            project.duet_clip.max_limit_ms = SHARED_MEMORY_LIMIT_MS;
+            let eff_win = project.duet_clip.effective_window_ms();
+            if project.duet_clip.shared_memory_clip.is_none() {
+                let chosen = if let Some(top) =
+                    recommend_highlights_for_window(project, eff_win, 3).first()
+                {
+                    ClipRange {
+                        start_ms: top.start_ms,
+                        end_ms: top.end_ms,
+                    }
+                } else {
+                    fit_clip_range_for_window(project.duet_clip.start_ms, duration_ms, eff_win)
+                };
+                project.duet_clip.start_ms = chosen.start_ms;
+                project.duet_clip.end_ms = chosen.end_ms;
+                project.duet_clip.shared_memory_clip = Some(chosen);
+            } else {
+                let fitted =
+                    fit_clip_range_for_window(project.duet_clip.start_ms, duration_ms, eff_win);
+                project.duet_clip.start_ms = fitted.start_ms;
+                project.duet_clip.end_ms = fitted.end_ms;
+                project.duet_clip.shared_memory_clip = Some(fitted);
+            }
+        }
+        ClipSceneMode::HarmonyHall => {
+            project.duet_clip.max_limit_ms = HARMONY_HALL_LIMIT_MS;
+            let eff_win = project.duet_clip.effective_window_ms();
+            if project.duet_clip.harmony_hall_clip.is_none() {
+                let chosen = if let Some(top) =
+                    recommend_highlights_for_window(project, eff_win, 3).first()
+                {
+                    ClipRange {
+                        start_ms: top.start_ms,
+                        end_ms: top.end_ms,
+                    }
+                } else {
+                    fit_clip_range_for_window(project.duet_clip.start_ms, duration_ms, eff_win)
+                };
+                project.duet_clip.start_ms = chosen.start_ms;
+                project.duet_clip.end_ms = chosen.end_ms;
+                project.duet_clip.harmony_hall_clip = Some(chosen);
+            } else {
+                let fitted =
+                    fit_clip_range_for_window(project.duet_clip.start_ms, duration_ms, eff_win);
+                project.duet_clip.start_ms = fitted.start_ms;
+                project.duet_clip.end_ms = fitted.end_ms;
+                project.duet_clip.harmony_hall_clip = Some(fitted);
+            }
+        }
+        ClipSceneMode::FullSong | ClipSceneMode::Custom => {}
     }
 }

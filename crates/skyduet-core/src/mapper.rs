@@ -143,16 +143,19 @@ pub fn slice_and_trim_tracks(tracks: &[Track], start_ms: u64, end_ms: u64) -> (V
     (sliced, shared_leading_silence)
 }
 
-/// Recomputes anchor track & recommended recording order within the active duet clip.
+/// Recomputes anchor track & recommended recording order within the active clip window
+/// (or across the full song when `effective_scene_mode() == FullSong`).
 /// Unpitched percussion tracks (`GmDrum8Key` / `MelodyToDrum8Key` / unpitched `GmPercussion`)
 /// are deprioritized behind pitched tracks so they never steal the default audio-sync anchor
 /// from melody, harmony, or bass tracks (Issue #75).
 pub fn refresh_clip_anchor_order(project: &mut SkyDuetProject) -> Option<(String, u64)> {
-    let (sliced, _) = slice_and_trim_tracks(
-        &project.tracks,
-        project.duet_clip.start_ms,
-        project.duet_clip.end_ms,
-    );
+    let (win_start, win_end) =
+        if project.effective_scene_mode() == crate::model::ClipSceneMode::FullSong {
+            (0, project.meta.duration_ms)
+        } else {
+            (project.duet_clip.start_ms, project.duet_clip.end_ms)
+        };
+    let (sliced, _) = slice_and_trim_tracks(&project.tracks, win_start, win_end);
     let mut order: Vec<(usize, bool, u64, u8)> = sliced
         .iter()
         .enumerate()
@@ -1123,6 +1126,10 @@ mod tests {
                 source_type: "midi".to_string(),
                 bpm: 120.0,
                 duration_ms: 10_000,
+                song_id: None,
+                song_title: None,
+                artist: None,
+                arrangement_label: None,
             },
             play_mode: PlayMode::Duet,
             tuning: TuningConfig {
@@ -1218,5 +1225,14 @@ mod tests {
         assert_eq!(project.tracks[1].record_order, 2);
         assert_eq!(project.tracks[0].record_order, 3);
         assert!(!project.tracks[0].is_anchor_track);
+
+        // In FullSong mode, refresh_clip_anchor_order must inspect 0..duration_ms even if duet_clip
+        // holds a stale narrow window (e.g., 40s..95s from a legacy v1.1 project)
+        project.duet_clip.scene_mode = Some(crate::model::ClipSceneMode::FullSong);
+        project.duet_clip.start_ms = 4_000;
+        project.duet_clip.end_ms = 9_500;
+        let full_song_anchor =
+            refresh_clip_anchor_order(&mut project).expect("FullSong must still find early anchor");
+        assert_eq!(full_song_anchor, ("melody".to_string(), 500));
     }
 }

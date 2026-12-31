@@ -1,7 +1,17 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const SCHEMA_VERSION: &str = "1.1";
+pub const SCHEMA_VERSION: &str = "1.2";
+
+pub const SUPPORTED_SCHEMA_VERSIONS: [&str; 3] = ["1.0", "1.1", "1.2"];
+
+pub const SHARED_MEMORY_LIMIT_MS: u64 = 120_000;
+pub const HARMONY_HALL_LIMIT_MS: u64 = 60_000;
+pub const CUSTOM_SHORT_LIMIT_MS: u64 = 30_000;
+pub const DEFAULT_LEAD_BUFFER_MS: u64 = 2_000;
+pub const DEFAULT_TAIL_BUFFER_MS: u64 = 3_000;
+pub const MIN_EFFECTIVE_CLIP_WINDOW_MS: u64 = 10_000;
+pub const SHARED_MEMORY_MAX_ACTIVE_TRACKS: usize = 3;
 
 pub const MAJOR_SCALE_OFFSETS_15: [u8; 15] = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23, 24];
 
@@ -22,6 +32,21 @@ pub struct SkyDuetProject {
     pub tracks: Vec<Track>,
 }
 
+impl SkyDuetProject {
+    /// Resolves the authoritative clip scene mode for this project, providing lossless
+    /// backward compatibility for legacy v1.0/v1.1 `.skyduet` files lacking `sceneMode`:
+    /// - Legacy `PlayMode::Solo` -> `ClipSceneMode::FullSong` (never silently truncates)
+    /// - Legacy `PlayMode::Duet` -> `ClipSceneMode::Custom` (preserves existing 60s window)
+    pub fn effective_scene_mode(&self) -> ClipSceneMode {
+        self.duet_clip.effective_scene_mode(self.play_mode)
+    }
+
+    /// Counts non-muted tracks that participate in playback/recording.
+    pub fn active_track_count(&self) -> usize {
+        self.tracks.iter().filter(|t| !t.muted).count()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectMeta {
@@ -29,6 +54,15 @@ pub struct ProjectMeta {
     pub source_type: String,
     pub bpm: f64,
     pub duration_ms: u64,
+    /// Reserved optional song-aggregation fields for Schema v1.2 (consumed by #77).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrangement_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -54,6 +88,44 @@ pub enum AccidentalPolicy {
     HighlightOnly,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipSceneMode {
+    FullSong,
+    SharedMemory,
+    HarmonyHall,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipRange {
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+/// Computes a clamped clip range that preserves a full `effective_window_ms` (at least
+/// `MIN_EFFECTIVE_CLIP_WINDOW_MS`) whenever the song is longer than the window; if
+/// `preferred_start_ms` is near the song tail, shifts `start_ms` backward automatically so the
+/// playable window stays full.
+pub fn fit_clip_range_for_window(
+    preferred_start_ms: u64,
+    duration_ms: u64,
+    effective_window_ms: u64,
+) -> ClipRange {
+    let safe_win = effective_window_ms.max(MIN_EFFECTIVE_CLIP_WINDOW_MS);
+    if duration_ms <= safe_win {
+        return ClipRange {
+            start_ms: 0,
+            end_ms: duration_ms,
+        };
+    }
+    let max_start = duration_ms.saturating_sub(safe_win);
+    let start_ms = preferred_start_ms.min(max_start);
+    let end_ms = start_ms.saturating_add(safe_win).min(duration_ms);
+    ClipRange { start_ms, end_ms }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DuetClip {
@@ -62,13 +134,20 @@ pub struct DuetClip {
     pub tail_buffer_ms: u64,
     pub start_ms: u64,
     pub end_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_mode: Option<ClipSceneMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_memory_clip: Option<ClipRange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harmony_hall_clip: Option<ClipRange>,
 }
 
 impl DuetClip {
+    /// Default clip for Shared Memory (120s total, 115s effective window).
     pub fn default_for_duration(duration_ms: u64) -> Self {
-        let max_limit_ms: u64 = 60_000;
-        let lead_buffer_ms: u64 = 2_000;
-        let tail_buffer_ms: u64 = 3_000;
+        let max_limit_ms: u64 = SHARED_MEMORY_LIMIT_MS;
+        let lead_buffer_ms: u64 = DEFAULT_LEAD_BUFFER_MS;
+        let tail_buffer_ms: u64 = DEFAULT_TAIL_BUFFER_MS;
         let active_window = max_limit_ms.saturating_sub(lead_buffer_ms + tail_buffer_ms);
         let end_ms = duration_ms.min(active_window);
         Self {
@@ -77,12 +156,66 @@ impl DuetClip {
             tail_buffer_ms,
             start_ms: 0,
             end_ms,
+            scene_mode: Some(ClipSceneMode::SharedMemory),
+            shared_memory_clip: None,
+            harmony_hall_clip: None,
+        }
+    }
+
+    /// Default clip for single-track / unclipped Full Song playback.
+    pub fn full_song_for_duration(duration_ms: u64) -> Self {
+        Self {
+            max_limit_ms: SHARED_MEMORY_LIMIT_MS,
+            lead_buffer_ms: DEFAULT_LEAD_BUFFER_MS,
+            tail_buffer_ms: DEFAULT_TAIL_BUFFER_MS,
+            start_ms: 0,
+            end_ms: duration_ms,
+            scene_mode: Some(ClipSceneMode::FullSong),
+            shared_memory_clip: None,
+            harmony_hall_clip: None,
+        }
+    }
+
+    /// Default clip by imported track count: multi-track defaults to `SharedMemory` (120s),
+    /// single-track defaults to `FullSong` (unclipped).
+    pub fn default_for_track_count(duration_ms: u64, track_count: usize) -> Self {
+        if track_count > 1 {
+            Self::default_for_duration(duration_ms)
+        } else {
+            Self::full_song_for_duration(duration_ms)
+        }
+    }
+
+    pub fn effective_scene_mode(&self, play_mode: PlayMode) -> ClipSceneMode {
+        if let Some(mode) = self.scene_mode {
+            return mode;
+        }
+        match play_mode {
+            PlayMode::Solo => ClipSceneMode::FullSong,
+            PlayMode::Duet => ClipSceneMode::Custom,
         }
     }
 
     pub fn effective_window_ms(&self) -> u64 {
         self.max_limit_ms
             .saturating_sub(self.lead_buffer_ms + self.tail_buffer_ms)
+    }
+
+    pub fn effective_window_for_limit(&self, limit_ms: u64) -> u64 {
+        limit_ms.saturating_sub(self.lead_buffer_ms + self.tail_buffer_ms)
+    }
+
+    /// Persists the active `(start_ms, end_ms)` into the corresponding scene slot (`SharedMemory` or `HarmonyHall`).
+    pub fn save_active_range_to_slot(&mut self, mode: ClipSceneMode) {
+        let range = ClipRange {
+            start_ms: self.start_ms,
+            end_ms: self.end_ms,
+        };
+        match mode {
+            ClipSceneMode::SharedMemory => self.shared_memory_clip = Some(range),
+            ClipSceneMode::HarmonyHall => self.harmony_hall_clip = Some(range),
+            ClipSceneMode::FullSong | ClipSceneMode::Custom => {}
+        }
     }
 }
 

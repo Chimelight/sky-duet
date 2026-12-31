@@ -1395,6 +1395,10 @@ mod tests {
                 source_type: "midi".to_string(),
                 bpm: 120.0,
                 duration_ms: 42_000,
+                song_id: None,
+                song_title: None,
+                artist: None,
+                arrangement_label: None,
             },
             play_mode: PlayMode::Duet,
             tuning: TuningConfig {

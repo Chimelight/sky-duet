@@ -6,15 +6,16 @@ use skyduet_core::dsp::{
     resolve_instrument_key_midi, AudioSyncTrigger, CalibrationError, OctaveMismatchHint,
     SyncTriggerHit,
 };
-use skyduet_core::highlight::recommend_highlights;
+use skyduet_core::highlight::{recommend_highlights, sync_active_clip_slot};
 use skyduet_core::importer::{MidiImporter, ScoreImporter, SkyJsonImporter};
 use skyduet_core::instruments::InstrumentRegistry;
 use skyduet_core::mapper::{
     find_optimal_major_key, map_track, refresh_clip_anchor_order, slice_and_trim_tracks,
 };
 use skyduet_core::model::{
-    HighlightCandidate, InstrumentArchetype, InstrumentProfile, MappingMode, PlayMode,
-    SkyDuetProject, Track, TrackMappingReport, KEY_NAMES,
+    ClipSceneMode, HighlightCandidate, InstrumentArchetype, InstrumentProfile, MappingMode,
+    SkyDuetProject, Track, TrackMappingReport, KEY_NAMES, SCHEMA_VERSION,
+    SUPPORTED_SCHEMA_VERSIONS,
 };
 use skyduet_core::splitter::{
     duplicate_track, merge_tracks, solo_mixdown, split_single_track_piano,
@@ -1519,8 +1520,9 @@ fn import_score_bytes_for_filename(filename: &str, bytes: &[u8]) -> Result<SkyDu
         .unwrap_or(filename);
 
     let mut project = if lower.ends_with(".skyduet") {
-        serde_json::from_slice::<SkyDuetProject>(bytes)
-            .map_err(|e| format!("invalid .skyduet file: {}", e))?
+        let raw = std::str::from_utf8(bytes)
+            .map_err(|e| format!("invalid .skyduet UTF-8 encoding: {}", e))?;
+        parse_and_validate_skyduet_json(raw)?
     } else if lower.ends_with(".json") || lower.ends_with(".txt") {
         SkyJsonImporter
             .import_bytes(title, bytes)
@@ -1534,11 +1536,6 @@ fn import_score_bytes_for_filename(filename: &str, bytes: &[u8]) -> Result<SkyDu
     if project.meta.source_type == "midi" {
         let key_info = find_optimal_major_key(&project.tracks);
         project.tuning.target_key = key_info.best_key;
-        let highlights = recommend_highlights(&project, 3);
-        if let Some(top) = highlights.first() {
-            project.duet_clip.start_ms = top.start_ms;
-            project.duet_clip.end_ms = top.end_ms;
-        }
     }
 
     Ok(project)
@@ -1822,11 +1819,6 @@ async fn load_demo_project(
             .map_err(|e| e.to_string())?;
         let analysis = find_optimal_major_key(&project.tracks);
         project.tuning.target_key = analysis.best_key;
-        let highlights = recommend_highlights(&project, 3);
-        if let Some(top) = highlights.first() {
-            project.duet_clip.start_ms = top.start_ms;
-            project.duet_clip.end_ms = top.end_ms;
-        }
         st.logger.info("Loaded built-in demo project");
         analyze_and_store(&app, project, Some("demo_f_major".to_string()), &st)
     })
@@ -2219,11 +2211,18 @@ fn parse_and_validate_skyduet_json(raw: &str) -> Result<SkyDuetProject, String> 
             e
         )
     })?;
-    if project.schema_version.trim().is_empty() {
+    let ver = project.schema_version.trim();
+    if ver.is_empty() {
         return Err(
             "外部编辑的 .skyduet 缺少有效的 schemaVersion 字段（当前内存工程已保留未受破坏）"
                 .to_string(),
         );
+    }
+    if !SUPPORTED_SCHEMA_VERSIONS.contains(&ver) {
+        return Err(format!(
+            "外部编辑的 .skyduet 使用了不受支持的 schemaVersion '{}'（当前支持 1.0 / 1.1 / 1.2，内存工程已保留未受破坏）",
+            ver
+        ));
     }
     if project.tracks.is_empty() {
         return Err(
@@ -2847,19 +2846,29 @@ fn build_project_analysis(
 
     let drum_profiles = state.drum_profile_store.load_profiles().unwrap_or_default();
 
+    // Stamp current Schema v1.2 and materialize effective scene_mode so upgraded files are self-describing
+    // while preserving legacy Solo -> FullSong and legacy Duet -> Custom (60s) semantics (NG-6).
+    let materialized_scene = project.effective_scene_mode();
+    project.schema_version = SCHEMA_VERSION.to_string();
+    if project.duet_clip.scene_mode.is_none() {
+        project.duet_clip.scene_mode = Some(materialized_scene);
+    }
+    sync_active_clip_slot(&mut project);
+
     let key_info = find_optimal_major_key(&project.tracks);
     let highlights = recommend_highlights(&project, 3);
     let anchor = refresh_clip_anchor_order(&mut project);
 
-    let (active_tracks, trimmed_silence) = if project.play_mode == PlayMode::Duet {
-        slice_and_trim_tracks(
-            &project.tracks,
-            project.duet_clip.start_ms,
-            project.duet_clip.end_ms,
-        )
-    } else {
-        (project.tracks.clone(), 0)
-    };
+    let (active_tracks, trimmed_silence) =
+        if project.effective_scene_mode() != ClipSceneMode::FullSong {
+            slice_and_trim_tracks(
+                &project.tracks,
+                project.duet_clip.start_ms,
+                project.duet_clip.end_ms,
+            )
+        } else {
+            (project.tracks.clone(), 0)
+        };
 
     let inst_by_track_id: BTreeMap<String, InstrumentProfile> =
         track_instruments.into_iter().collect();
@@ -5001,7 +5010,7 @@ mod tests {
             original.tracks.len()
         );
 
-        // 3. Valid JSON with empty schemaVersion -> must reject
+        // 3. Valid JSON with empty or unsupported schemaVersion -> must reject; 1.0/1.1/1.2 accepted
         let mut empty_schema = original.clone();
         empty_schema.schema_version = "   ".to_string();
         fs::write(
@@ -5011,6 +5020,25 @@ mod tests {
         .unwrap();
         let err = load_validated_active_project_from_disk(&state).unwrap_err();
         assert!(err.contains("schemaVersion"));
+
+        let mut unsupported_schema = original.clone();
+        unsupported_schema.schema_version = "2.0".to_string();
+        let unsupported_raw = serde_json::to_string_pretty(&unsupported_schema).unwrap();
+        let unsupported_err = parse_and_validate_skyduet_json(&unsupported_raw).unwrap_err();
+        assert!(unsupported_err.contains("2.0"));
+        assert!(
+            import_score_bytes_for_filename("bad.skyduet", unsupported_raw.as_bytes()).is_err()
+        );
+
+        for valid_ver in ["1.0", "1.1", "1.2"] {
+            let mut valid_proj = original.clone();
+            valid_proj.schema_version = valid_ver.to_string();
+            let valid_raw = serde_json::to_string_pretty(&valid_proj).unwrap();
+            let parsed = parse_and_validate_skyduet_json(&valid_raw).unwrap_or_else(|e| {
+                panic!("schemaVersion '{}' must be accepted: {}", valid_ver, e)
+            });
+            assert_eq!(parsed.schema_version, valid_ver);
+        }
 
         // 4. Valid externally edited JSON -> loads updated title cleanly
         let mut edited = original.clone();
@@ -5190,6 +5218,10 @@ mod tests {
                 source_type: "midi".to_string(),
                 bpm: 120.0,
                 duration_ms: 2500,
+                song_id: None,
+                song_title: None,
+                artist: None,
+                arrangement_label: None,
             },
             play_mode: PlayMode::Solo,
             tuning: TuningConfig {
@@ -8056,6 +8088,178 @@ mod tests {
         // Released cleanly on drop
         let _guard2 =
             try_acquire_file_dialog(&state, false).expect("guard must release cleanly after drop");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_build_project_analysis_drives_clipping_by_effective_scene_mode_issue_76() {
+        use skyduet_core::model::{
+            AccidentalPolicy, ClipRange, DuetClip, PlayMode, ProjectMeta, SourceKind, SourceNote,
+            TrackMapping, TrackRole, TuningConfig, HARMONY_HALL_LIMIT_MS, SHARED_MEMORY_LIMIT_MS,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_issue76_analysis_test_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+
+        // Long 140s track with notes at 0ms, 50s, and 130s
+        let make_track = |id: &str| Track {
+            id: id.to_string(),
+            name: id.to_string(),
+            source_kind: SourceKind::Pitched,
+            role: TrackRole::Melody,
+            record_order: 1,
+            is_anchor_track: true,
+            muted: false,
+            mapping: TrackMapping {
+                mode: MappingMode::Melody15Key,
+                target_instrument_id: "piano_standard".to_string(),
+                octave_shift: 0,
+                lock_octave_shift: false,
+                drum_simplify_level: None,
+                drum_map: None,
+                melody_to_drum_strategy: None,
+            },
+            source_notes: vec![
+                SourceNote {
+                    time_ms: 0,
+                    duration_ms: 500,
+                    midi: Some(60),
+                    gm_drum: None,
+                    velocity: 90,
+                },
+                SourceNote {
+                    time_ms: 50_000,
+                    duration_ms: 500,
+                    midi: Some(64),
+                    gm_drum: None,
+                    velocity: 90,
+                },
+                SourceNote {
+                    time_ms: 130_000,
+                    duration_ms: 500,
+                    midi: Some(67),
+                    gm_drum: None,
+                    velocity: 90,
+                },
+            ],
+        };
+
+        // 1. Legacy v1.1 Solo (scene_mode: None, stale 0..55s clip) -> FullSong, MUST NOT truncate 130s note!
+        let legacy_solo = SkyDuetProject {
+            schema_version: "1.1".to_string(),
+            meta: ProjectMeta {
+                title: "Legacy Solo Long".to_string(),
+                source_type: "midi".to_string(),
+                bpm: 120.0,
+                duration_ms: 140_000,
+                song_id: None,
+                song_title: None,
+                artist: None,
+                arrangement_label: None,
+            },
+            play_mode: PlayMode::Solo,
+            tuning: TuningConfig {
+                target_key: 0,
+                accidental_policy: AccidentalPolicy::NearestDiatonic,
+            },
+            duet_clip: DuetClip {
+                max_limit_ms: 60_000,
+                lead_buffer_ms: 2_000,
+                tail_buffer_ms: 3_000,
+                start_ms: 0,
+                end_ms: 55_000,
+                scene_mode: None,
+                shared_memory_clip: None,
+                harmony_hall_clip: None,
+            },
+            tracks: vec![make_track("t1")],
+        };
+        let solo_res = build_project_analysis(legacy_solo, &state).expect("analyze legacy solo");
+        assert_eq!(solo_res.project.schema_version, "1.2");
+        assert_eq!(solo_res.mapped_tracks[0].mapped_notes, 3);
+        assert_eq!(
+            solo_res.mapped_tracks[0].events.last().unwrap().time_ms,
+            130_000
+        );
+
+        // 2. Legacy v1.1 Duet (scene_mode: None, 40s..95s) -> Custom, preserves 60s range & excludes 0ms and 130s!
+        let legacy_duet = SkyDuetProject {
+            schema_version: "1.1".to_string(),
+            meta: ProjectMeta {
+                title: "Legacy Duet 60s".to_string(),
+                source_type: "midi".to_string(),
+                bpm: 120.0,
+                duration_ms: 140_000,
+                song_id: None,
+                song_title: None,
+                artist: None,
+                arrangement_label: None,
+            },
+            play_mode: PlayMode::Duet,
+            tuning: TuningConfig {
+                target_key: 0,
+                accidental_policy: AccidentalPolicy::NearestDiatonic,
+            },
+            duet_clip: DuetClip {
+                max_limit_ms: 60_000,
+                lead_buffer_ms: 2_000,
+                tail_buffer_ms: 3_000,
+                start_ms: 40_000,
+                end_ms: 95_000,
+                scene_mode: None,
+                shared_memory_clip: None,
+                harmony_hall_clip: None,
+            },
+            tracks: vec![make_track("t1"), make_track("t2")],
+        };
+        let duet_res = build_project_analysis(legacy_duet, &state).expect("analyze legacy duet");
+        assert_eq!(
+            duet_res.project.effective_scene_mode(),
+            ClipSceneMode::Custom
+        );
+        assert_eq!(duet_res.project.duet_clip.max_limit_ms, 60_000);
+        assert_eq!(duet_res.project.duet_clip.start_ms, 40_000);
+        assert_eq!(duet_res.project.duet_clip.end_ms, 95_000);
+        assert_eq!(duet_res.mapped_tracks[0].mapped_notes, 1);
+
+        // 3. First entry into HarmonyHall (harmony_hall_clip: None) auto-recommends 55s window & preserves shared_memory_clip
+        let mut switched = duet_res.project;
+        switched.duet_clip.shared_memory_clip = Some(ClipRange {
+            start_ms: 5_000,
+            end_ms: 120_000,
+        });
+        switched.duet_clip.scene_mode = Some(ClipSceneMode::HarmonyHall);
+        switched.duet_clip.max_limit_ms = HARMONY_HALL_LIMIT_MS;
+        let hh_res = build_project_analysis(switched, &state).expect("analyze harmony hall");
+        assert_eq!(hh_res.project.duet_clip.max_limit_ms, HARMONY_HALL_LIMIT_MS);
+        assert_eq!(
+            hh_res.project.duet_clip.end_ms - hh_res.project.duet_clip.start_ms,
+            55_000
+        );
+        assert!(hh_res.project.duet_clip.harmony_hall_clip.is_some());
+        assert_eq!(
+            hh_res.project.duet_clip.shared_memory_clip,
+            Some(ClipRange {
+                start_ms: 5_000,
+                end_ms: 120_000
+            })
+        );
+
+        // Switching back to SharedMemory restores saved 120s slot without overwriting HarmonyHall slot
+        let mut back_sm = hh_res.project;
+        back_sm.duet_clip.scene_mode = Some(ClipSceneMode::SharedMemory);
+        back_sm.duet_clip.max_limit_ms = SHARED_MEMORY_LIMIT_MS;
+        back_sm.duet_clip.start_ms = 5_000;
+        back_sm.duet_clip.end_ms = 120_000;
+        let sm_res = build_project_analysis(back_sm, &state).expect("analyze shared memory");
+        assert_eq!(sm_res.project.duet_clip.start_ms, 5_000);
+        assert_eq!(sm_res.project.duet_clip.end_ms, 120_000);
+        assert!(sm_res.project.duet_clip.harmony_hall_clip.is_some());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

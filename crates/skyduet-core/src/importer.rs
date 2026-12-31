@@ -211,6 +211,7 @@ impl ScoreImporter for MidiImporter {
             .max()
             .unwrap_or(0);
 
+        let track_count = parsed_tracks.len();
         let mut project = SkyDuetProject {
             schema_version: SCHEMA_VERSION.to_string(),
             meta: ProjectMeta {
@@ -218,8 +219,12 @@ impl ScoreImporter for MidiImporter {
                 source_type: "midi".to_string(),
                 bpm: (initial_bpm * 10.0).round() / 10.0,
                 duration_ms,
+                song_id: None,
+                song_title: None,
+                artist: None,
+                arrangement_label: None,
             },
-            play_mode: if parsed_tracks.len() > 1 {
+            play_mode: if track_count > 1 {
                 PlayMode::Duet
             } else {
                 PlayMode::Solo
@@ -228,7 +233,7 @@ impl ScoreImporter for MidiImporter {
                 target_key: 0,
                 accidental_policy: AccidentalPolicy::NearestDiatonic,
             },
-            duet_clip: DuetClip::default_for_duration(duration_ms),
+            duet_clip: DuetClip::default_for_track_count(duration_ms, track_count),
             tracks: parsed_tracks,
         };
 
@@ -439,13 +444,17 @@ impl ScoreImporter for SkyJsonImporter {
                 source_type: "sky_json".to_string(),
                 bpm: song.bpm.unwrap_or(120.0),
                 duration_ms,
+                song_id: None,
+                song_title: None,
+                artist: None,
+                arrangement_label: None,
             },
             play_mode: PlayMode::Solo,
             tuning: TuningConfig {
                 target_key,
                 accidental_policy: AccidentalPolicy::NearestDiatonic,
             },
-            duet_clip: DuetClip::default_for_duration(duration_ms),
+            duet_clip: DuetClip::full_song_for_duration(duration_ms),
             tracks: vec![Track {
                 id: "track_1".to_string(),
                 name: "Sky Sheet Track".to_string(),

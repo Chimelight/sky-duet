@@ -1,4 +1,20 @@
 export type PlayMode = "solo" | "duet";
+export type ClipSceneMode =
+  | "full_song"
+  | "shared_memory"
+  | "harmony_hall"
+  | "custom";
+
+export const SHARED_MEMORY_LIMIT_MS = 120_000;
+export const HARMONY_HALL_LIMIT_MS = 60_000;
+export const CUSTOM_SHORT_LIMIT_MS = 30_000;
+export const MIN_EFFECTIVE_CLIP_WINDOW_MS = 10_000;
+export const SHARED_MEMORY_MAX_ACTIVE_TRACKS = 3;
+
+export interface ClipRange {
+  startMs: number;
+  endMs: number;
+}
 export const SOLO_MIXDOWN_TRACK_ID = "__solo_mixdown__";
 export type SourceKind = "pitched" | "gm_percussion";
 export type TrackRole = "melody" | "harmony" | "bass" | "percussion";
@@ -306,6 +322,9 @@ export interface DuetClip {
   tailBufferMs: number;
   startMs: number;
   endMs: number;
+  sceneMode?: ClipSceneMode;
+  sharedMemoryClip?: ClipRange;
+  harmonyHallClip?: ClipRange;
 }
 
 export interface SkyDuetProject {
@@ -315,6 +334,10 @@ export interface SkyDuetProject {
     sourceType: string;
     bpm: number;
     durationMs: number;
+    songId?: string;
+    songTitle?: string;
+    artist?: string;
+    arrangementLabel?: string;
   };
   playMode: PlayMode;
   tuning: {
@@ -323,6 +346,37 @@ export interface SkyDuetProject {
   };
   duetClip: DuetClip;
   tracks: Track[];
+}
+
+/**
+ * Resolves the effective clip scene mode for v1.2 and legacy v1.0/v1.1 projects
+ * lacking `duetClip.sceneMode` (mirrors `SkyDuetProject::effective_scene_mode` in Rust).
+ */
+export function getEffectiveSceneMode(project: SkyDuetProject): ClipSceneMode {
+  if (project.duetClip.sceneMode) {
+    return project.duetClip.sceneMode;
+  }
+  return project.playMode === "solo" ? "full_song" : "custom";
+}
+
+/**
+ * Computes a clamped clip range preserving `effectiveWindowMs` whenever the song is
+ * longer than the window; shifts `startMs` backward automatically near the song tail.
+ */
+export function fitClipRangeForWindow(
+  preferredStartMs: number,
+  durationMs: number,
+  effectiveWindowMs: number
+): ClipRange {
+  const safeDur = Math.max(0, durationMs);
+  const safeWin = Math.max(MIN_EFFECTIVE_CLIP_WINDOW_MS, effectiveWindowMs);
+  if (safeDur <= safeWin) {
+    return { startMs: 0, endMs: safeDur };
+  }
+  const maxStart = Math.max(0, safeDur - safeWin);
+  const startMs = Math.max(0, Math.min(preferredStartMs, maxStart));
+  const endMs = Math.min(safeDur, startMs + safeWin);
+  return { startMs, endMs };
 }
 
 export interface MappedEvent {
