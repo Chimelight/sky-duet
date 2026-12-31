@@ -3920,16 +3920,17 @@ fn build_demo_midi_bytes() -> Vec<u8> {
     out
 }
 
-const DEFAULT_HOTKEY_ACTIONS: [&str; 6] = [
+const DEFAULT_HOTKEY_ACTIONS: [&str; 7] = [
     "calibrate_key",
     "toggle_overlay",
+    "toggle_click_through",
     "play_or_arm",
     "emergency_stop",
     "prev_track",
     "next_track",
 ];
 
-fn default_global_shortcuts() -> [(&'static str, Shortcut, &'static str); 6] {
+fn default_global_shortcuts() -> [(&'static str, Shortcut, &'static str); 7] {
     [
         (
             "F7",
@@ -3942,24 +3943,29 @@ fn default_global_shortcuts() -> [(&'static str, Shortcut, &'static str); 6] {
             DEFAULT_HOTKEY_ACTIONS[1],
         ),
         (
+            "Alt+L",
+            Shortcut::new(Some(Modifiers::ALT), Code::KeyL),
+            DEFAULT_HOTKEY_ACTIONS[2],
+        ),
+        (
             "F9",
             Shortcut::new(None, Code::F9),
-            DEFAULT_HOTKEY_ACTIONS[2],
+            DEFAULT_HOTKEY_ACTIONS[3],
         ),
         (
             "F10",
             Shortcut::new(None, Code::F10),
-            DEFAULT_HOTKEY_ACTIONS[3],
+            DEFAULT_HOTKEY_ACTIONS[4],
         ),
         (
             "Alt+[",
             Shortcut::new(Some(Modifiers::ALT), Code::BracketLeft),
-            DEFAULT_HOTKEY_ACTIONS[4],
+            DEFAULT_HOTKEY_ACTIONS[5],
         ),
         (
             "Alt+]",
             Shortcut::new(Some(Modifiers::ALT), Code::BracketRight),
-            DEFAULT_HOTKEY_ACTIONS[5],
+            DEFAULT_HOTKEY_ACTIONS[6],
         ),
     ]
 }
@@ -3975,10 +3981,11 @@ fn dispatch_hotkey_action(app: &AppHandle, action: &str) {
             let _ = app.emit("skyduet://hotkey", "emergency_stop");
         }
         "toggle_overlay" => {
-            // Issue #14, #26 & #29: lazily create overlay off the main UI thread via
+            // Issue #14, #26, #29 & #96: lazily create overlay off the main UI thread via
             // spawn_blocking (guarded by overlay_window_lock) to avoid Windows WebView2
-            // STA deadlock; never hide() here; always ensure visible and interactive,
-            // then let frontend toggle expanded/compact cleanly.
+            // STA deadlock; never hide() here; if hidden/uncreated, ensure visible and
+            // interactive, otherwise let frontend purely toggle expanded/compact without
+            // mutating click-through lock state.
             let app_handle = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 let state_opt = app_handle
@@ -4267,11 +4274,12 @@ mod tests {
     #[test]
     fn test_default_global_shortcuts_unique_and_complete() {
         let list = default_global_shortcuts();
-        assert_eq!(list.len(), 6);
+        assert_eq!(list.len(), 7);
         let actions: BTreeSet<&str> = list.iter().map(|(_, _, a)| *a).collect();
-        assert_eq!(actions.len(), 6);
+        assert_eq!(actions.len(), 7);
         assert!(actions.contains("calibrate_key"));
         assert!(actions.contains("toggle_overlay"));
+        assert!(actions.contains("toggle_click_through"));
         assert!(actions.contains("play_or_arm"));
         assert!(actions.contains("emergency_stop"));
         assert!(actions.contains("prev_track"));
@@ -4700,7 +4708,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let state = SharedAppState::new(dir.clone());
         let statuses = state.hotkey_statuses.lock().unwrap().clone();
-        assert_eq!(statuses.len(), 6);
+        assert_eq!(statuses.len(), 7);
         let json = serde_json::to_string(&statuses[0]).unwrap();
         assert!(json.contains("\"nativeRegistered\""));
         assert!(json.contains("\"fallbackActive\""));

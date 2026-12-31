@@ -34,8 +34,8 @@ impl HotkeyModifiers {
     }
 }
 
-/// Parses a hotkey binding spec (e.g. `"F10"`, `"Alt+["`, `"Alt+]"`) or standard action name
-/// (`"emergency_stop"`, `"toggle_overlay"`, etc.) into `(expected_modifiers, normalized_key)`.
+/// Parses a hotkey binding spec (e.g. `"F10"`, `"Alt+["`, `"Alt+L"`) or standard action name
+/// (`"emergency_stop"`, `"toggle_overlay"`, `"toggle_click_through"`, etc.) into `(expected_modifiers, normalized_key)`.
 pub fn parse_hotkey_spec(spec: &str) -> Option<(HotkeyModifiers, String)> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
@@ -46,6 +46,7 @@ pub fn parse_hotkey_spec(spec: &str) -> Option<(HotkeyModifiers, String)> {
     let canonical = match trimmed {
         "calibrate_key" => "F7",
         "toggle_overlay" => "F8",
+        "toggle_click_through" => "Alt+L",
         "play_or_arm" => "F9",
         "emergency_stop" => "F10",
         "prev_track" => "Alt+[",
@@ -166,8 +167,8 @@ impl HotkeyGuardState {
     }
 }
 
-/// Lightweight Windows `GetAsyncKeyState` query restricted exclusively to the 6 supported
-/// global hotkey bindings (`F7`–`F10`, `Alt+[`, `Alt+]`) and modifier states.
+/// Lightweight Windows `GetAsyncKeyState` query restricted exclusively to the 7 supported
+/// global hotkey bindings (`F7`–`F10`, `Alt+[`, `Alt+]`, `Alt+L`) and modifier states.
 /// Returns `true` only when the target key is down and modifiers match strictly.
 /// Always returns `false` on non-Windows platforms.
 pub fn poll_hotkey_pressed_windows(action_key: &str) -> bool {
@@ -221,6 +222,7 @@ mod windows_hotkeys {
             "F10" => Some(0x79),
             "[" => Some(0xDB), // VK_OEM_4
             "]" => Some(0xDD), // VK_OEM_6
+            "L" => Some(0x4C),
             _ => None,
         }
     }
@@ -413,5 +415,15 @@ mod tests {
             alt_held,
             t0 + Duration::from_millis(100),
         ));
+
+        // 5. toggle_click_through parses cleanly to Alt+L
+        let (exp_lock, key_lock) =
+            parse_hotkey_spec("toggle_click_through").expect("parse toggle_click_through");
+        assert_eq!(exp_lock, alt_held);
+        assert_eq!(key_lock, "L");
+        assert_eq!(
+            parse_hotkey_spec("Alt+L"),
+            Some((alt_held, "L".to_string()))
+        );
     }
 }

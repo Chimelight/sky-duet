@@ -354,8 +354,9 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
 
     // Preview metadata defaults
     const hotkeys = await getHotkeyStatuses();
-    expect(hotkeys).toHaveLength(6);
+    expect(hotkeys).toHaveLength(7);
     expect(hotkeys.map((h) => h.action)).toContain("toggle_overlay");
+    expect(hotkeys.map((h) => h.action)).toContain("toggle_click_through");
     expect(hotkeys.map((h) => h.action)).not.toContain("toggle_guide");
     expect(await isRunningAsAdmin()).toBe(false);
     expect(await updateInstrumentSustain("piano_standard", true)).toEqual([]);

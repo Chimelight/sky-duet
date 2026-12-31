@@ -475,6 +475,7 @@ export async function getHotkeyStatuses(): Promise<HotkeyRegistrationStatus[]> {
     return [
       { action: "calibrate_key", shortcut: "F7", nativeRegistered: true, fallbackActive: false },
       { action: "toggle_overlay", shortcut: "F8", nativeRegistered: true, fallbackActive: false },
+      { action: "toggle_click_through", shortcut: "Alt+L", nativeRegistered: true, fallbackActive: false },
       { action: "play_or_arm", shortcut: "F9", nativeRegistered: true, fallbackActive: false },
       { action: "emergency_stop", shortcut: "F10", nativeRegistered: true, fallbackActive: false },
       { action: "prev_track", shortcut: "Alt+[", nativeRegistered: true, fallbackActive: false },

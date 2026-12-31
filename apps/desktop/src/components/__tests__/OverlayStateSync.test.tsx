@@ -634,3 +634,478 @@ describe("Overlay cross-window state sync & error handling (GitHub Issue #49)", 
     expect(initToast).toHaveTextContent("settings corrupt");
   });
 });
+
+describe("Overlay click-through dual-lock & hotkey decoupling (GitHub Issue #96)", () => {
+  let restoreMatchMedia: (() => void) | null = null;
+
+  const DUET_ANALYSIS = makeMockAnalysis({
+    project: makeMockProject({
+      playMode: "duet",
+      meta: {
+        title: "合奏双锁测试曲",
+        sourceType: "midi",
+        bpm: 120,
+        durationMs: 30_000,
+      },
+      tracks: [
+        {
+          id: "t1",
+          name: "基准轨",
+          sourceKind: "pitched",
+          role: "melody",
+          recordOrder: 1,
+          isAnchorTrack: true,
+          muted: false,
+          mapping: {
+            mode: "melody_15key",
+            targetInstrumentId: "piano_standard",
+            octaveShift: 0,
+            lockOctaveShift: false,
+          },
+          sourceNotes: [{ timeMs: 0, durationMs: 400, midi: 60, velocity: 100 }],
+        },
+        {
+          id: "t2",
+          name: "对拍副轨",
+          sourceKind: "pitched",
+          role: "harmony",
+          recordOrder: 2,
+          isAnchorTrack: false,
+          muted: false,
+          mapping: {
+            mode: "melody_15key",
+            targetInstrumentId: "piano_standard",
+            octaveShift: 0,
+            lockOctaveShift: false,
+          },
+          sourceNotes: [{ timeMs: 500, durationMs: 400, midi: 64, velocity: 100 }],
+        },
+      ],
+    }),
+  });
+
+  function renderDuetOverlay(props?: {
+    snapshot?: ReturnType<typeof makeMockIdleSnapshot>;
+    settings?: AppSettings;
+    onStartTrack?: (params: {
+      trackId: string;
+      speed: number;
+      armedAudioSync: boolean;
+    }) => Promise<void>;
+    onEmergencyStop?: () => Promise<void>;
+    localeMode?: "zh-CN" | "en-US";
+  }) {
+    const onStartTrack =
+      props?.onStartTrack ??
+      vi.fn<
+        (params: {
+          trackId: string;
+          speed: number;
+          armedAudioSync: boolean;
+        }) => Promise<void>
+      >().mockResolvedValue(undefined);
+    const onEmergencyStop =
+      props?.onEmergencyStop ??
+      vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    const initialSnapshot = props?.snapshot ?? makeMockIdleSnapshot();
+    const effectiveSettings = props?.settings ?? SAMPLE_SETTINGS;
+    const localeMode = props?.localeMode ?? "zh-CN";
+
+    const buildTree = (snap: ReturnType<typeof makeMockIdleSnapshot>) => (
+      <I18nProvider localeMode={localeMode}>
+        <OverlayView
+          analysis={DUET_ANALYSIS}
+          activeProjectId="proj_duet_lock"
+          instruments={[SAMPLE_PIANO]}
+          settings={effectiveSettings}
+          snapshot={snap}
+          isStandaloneWindow={true}
+          enableGlobalHotkeys={true}
+          onCloseOverlay={vi.fn()}
+          onCalibrateKey={vi.fn().mockResolvedValue({
+            f0Hz: 261.63,
+            confidence: 0.99,
+            keyIndex: 0,
+            keyName: "C",
+            octave: 4,
+          })}
+          onStartTrack={onStartTrack}
+          onTogglePause={vi.fn().mockResolvedValue(undefined)}
+          onEmergencyStop={onEmergencyStop}
+          onChangeOffset={vi.fn().mockResolvedValue(undefined)}
+        />
+      </I18nProvider>
+    );
+
+    const view = render(buildTree(initialSnapshot));
+    return {
+      ...view,
+      onStartTrack,
+      onEmergencyStop,
+      rerenderSnapshot(nextSnap: ReturnType<typeof makeMockIdleSnapshot>) {
+        view.rerender(buildTree(nextSnap));
+      },
+    };
+  }
+
+  beforeEach(() => {
+    bridgeMocks.hotkeyListeners.clear();
+    bridgeMocks.visibilityListeners.clear();
+    bridgeMocks.setOverlayClickThrough.mockReset().mockResolvedValue(undefined);
+    bridgeMocks.setOverlayWindowSize.mockReset().mockResolvedValue(undefined);
+    bridgeMocks.startCurrentWindowDragging
+      .mockReset()
+      .mockResolvedValue(undefined);
+    restoreMatchMedia = installMatchMediaMock(true);
+  });
+
+  afterEach(() => {
+    cleanup();
+    restoreMatchMedia?.();
+    restoreMatchMedia = null;
+    vi.restoreAllMocks();
+  });
+
+  it("sets autoLocked on duet overdub without collapsing console, renders non-clickable badge, and auto-releases when returning to idle", async () => {
+    const { onStartTrack, rerenderSnapshot } = renderDuetOverlay();
+
+    await waitFor(() => {
+      expect(bridgeMocks.hotkeyListeners.size).toBeGreaterThan(0);
+    });
+
+    // Switch to non-anchor track (t2) for duet overdub
+    fireEvent.click(screen.getByText("对拍副轨"));
+    expect(screen.getByTestId("overlay-expanded-console")).toBeInTheDocument();
+    expect(screen.getByTestId("overlay-lock-btn")).toBeInTheDocument();
+    expect(screen.queryByTestId("overlay-lock-badge")).not.toBeInTheDocument();
+
+    // Start duet overdub
+    fireEvent.click(screen.getByTestId("overlay-mini-play-btn"));
+    await waitFor(() => {
+      expect(onStartTrack).toHaveBeenCalledWith({
+        trackId: "t2",
+        speed: 1.0,
+        armedAudioSync: true,
+      });
+    });
+
+    // Must auto-lock click-through WITHOUT force-collapsing expanded console
+    expect(screen.getByTestId("overlay-expanded-console")).toBeInTheDocument();
+    expect(screen.queryByTestId("overlay-lock-btn")).not.toBeInTheDocument();
+
+    const badge = screen.getByTestId("overlay-lock-badge");
+    expect(badge.tagName).toBe("SPAN");
+    expect(badge).toHaveAttribute("role", "status");
+    expect(badge).toHaveAttribute("data-lock-source", "auto");
+    expect(badge).toHaveClass("pointer-events-none");
+    expect(badge).not.toHaveClass("cursor-pointer");
+
+    const hint = screen.getByTestId("overlay-lock-hint");
+    expect(hint).toHaveAttribute("data-lock-source", "auto");
+    expect(hint).toHaveTextContent("自动穿透中");
+    expect(hint).toHaveTextContent("Alt+L");
+    expect(bridgeMocks.setOverlayClickThrough).toHaveBeenLastCalledWith(true);
+
+    // Clicking the read-only badge must NOT unlock click-through
+    fireEvent.click(badge);
+    expect(screen.getByTestId("overlay-lock-badge")).toBeInTheDocument();
+
+    // Playback transitions idle -> armed -> playing -> idle: autoLocked releases automatically
+    rerenderSnapshot({ ...makeMockIdleSnapshot(), state: "armed" });
+    expect(screen.getByTestId("overlay-lock-badge")).toBeInTheDocument();
+
+    rerenderSnapshot({ ...makeMockIdleSnapshot(), state: "playing" });
+    expect(screen.getByTestId("overlay-lock-badge")).toBeInTheDocument();
+
+    rerenderSnapshot({ ...makeMockIdleSnapshot(), state: "idle" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("overlay-lock-badge")).not.toBeInTheDocument();
+      expect(screen.getByTestId("overlay-lock-btn")).toBeInTheDocument();
+      expect(bridgeMocks.setOverlayClickThrough).toHaveBeenLastCalledWith(false);
+    });
+  });
+
+  it("preserves manualLocked across duet overdub start, natural finish, and emergency_stop", async () => {
+    const { onStartTrack, rerenderSnapshot } = renderDuetOverlay();
+
+    await waitFor(() => {
+      expect(bridgeMocks.hotkeyListeners.size).toBeGreaterThan(0);
+    });
+
+    // Select non-anchor track and manually lock click-through
+    fireEvent.click(screen.getByText("对拍副轨"));
+    fireEvent.click(screen.getByTestId("overlay-lock-btn"));
+
+    const badge = screen.getByTestId("overlay-lock-badge");
+    expect(badge).toHaveAttribute("data-lock-source", "manual");
+    const hint = screen.getByTestId("overlay-lock-hint");
+    expect(hint).toHaveAttribute("data-lock-source", "manual");
+    expect(hint).toHaveTextContent("穿透已手动锁定");
+    expect(hint).toHaveTextContent("Alt+L");
+
+    // Trigger duet overdub via F9 hotkey while manually locked
+    act(() => {
+      emitHotkey("play_or_arm");
+    });
+    await waitFor(() => {
+      expect(onStartTrack).toHaveBeenCalledTimes(1);
+    });
+
+    // Manual lock source must remain manual (not overwritten by autoLocked)
+    expect(screen.getByTestId("overlay-lock-badge")).toHaveAttribute(
+      "data-lock-source",
+      "manual"
+    );
+    expect(screen.getByTestId("overlay-lock-hint")).toHaveAttribute(
+      "data-lock-source",
+      "manual"
+    );
+
+    // Transition armed -> playing -> idle must NOT release manualLocked
+    rerenderSnapshot({ ...makeMockIdleSnapshot(), state: "armed" });
+    rerenderSnapshot({ ...makeMockIdleSnapshot(), state: "playing" });
+    rerenderSnapshot({ ...makeMockIdleSnapshot(), state: "idle" });
+
+    expect(screen.getByTestId("overlay-lock-badge")).toHaveAttribute(
+      "data-lock-source",
+      "manual"
+    );
+    expect(screen.getByTestId("overlay-lock-hint")).toHaveTextContent(
+      "穿透已手动锁定"
+    );
+
+    // Global emergency_stop (F10) also must NOT clear manualLocked
+    act(() => {
+      emitHotkey("emergency_stop");
+    });
+    expect(screen.getByTestId("overlay-lock-badge")).toHaveAttribute(
+      "data-lock-source",
+      "manual"
+    );
+    expect(bridgeMocks.setOverlayClickThrough).toHaveBeenLastCalledWith(true);
+  });
+
+  it("decouples F8 (toggle_overlay) from Alt+L (toggle_click_through) and ignores Alt+L while overlay is hidden", async () => {
+    const { onStartTrack } = renderDuetOverlay();
+
+    await waitFor(() => {
+      expect(bridgeMocks.hotkeyListeners.size).toBeGreaterThan(0);
+      expect(bridgeMocks.visibilityListeners.size).toBeGreaterThan(0);
+    });
+
+    // 1. Unlocked -> Alt+L enables manualLocked
+    act(() => {
+      emitHotkey("toggle_click_through");
+    });
+    expect(screen.getByTestId("overlay-lock-badge")).toHaveAttribute(
+      "data-lock-source",
+      "manual"
+    );
+    expect(bridgeMocks.setOverlayClickThrough).toHaveBeenLastCalledWith(true);
+
+    // 2. F8 purely toggles expanded/collapsed WITHOUT modifying manualLocked
+    expect(screen.getByTestId("overlay-expanded-console")).toBeInTheDocument();
+    act(() => {
+      emitHotkey("toggle_overlay");
+    });
+    expect(
+      screen.queryByTestId("overlay-expanded-console")
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("overlay-lock-badge")).toHaveAttribute(
+      "data-lock-source",
+      "manual"
+    );
+
+    act(() => {
+      emitHotkey("toggle_overlay");
+    });
+    expect(screen.getByTestId("overlay-expanded-console")).toBeInTheDocument();
+    expect(screen.getByTestId("overlay-lock-badge")).toHaveAttribute(
+      "data-lock-source",
+      "manual"
+    );
+
+    // 3. Alt+L while locked unlocks immediately
+    act(() => {
+      emitHotkey("toggle_click_through");
+    });
+    expect(screen.queryByTestId("overlay-lock-badge")).not.toBeInTheDocument();
+    expect(screen.getByTestId("overlay-lock-btn")).toBeInTheDocument();
+    expect(bridgeMocks.setOverlayClickThrough).toHaveBeenLastCalledWith(false);
+
+    // 4. Alt+L also unlocks autoLocked in one press (even when F8 collapsed the console)
+    fireEvent.click(screen.getByText("对拍副轨"));
+    fireEvent.click(screen.getByTestId("overlay-mini-play-btn"));
+    await waitFor(() => {
+      expect(onStartTrack).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.getByTestId("overlay-lock-badge")).toHaveAttribute(
+      "data-lock-source",
+      "auto"
+    );
+
+    // F8 collapses without clearing autoLocked
+    act(() => {
+      emitHotkey("toggle_overlay");
+    });
+    expect(
+      screen.queryByTestId("overlay-expanded-console")
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("overlay-lock-badge")).toHaveAttribute(
+      "data-lock-source",
+      "auto"
+    );
+
+    // Alt+L clears autoLocked in a single press without forcing expand
+    act(() => {
+      emitHotkey("toggle_click_through");
+    });
+    expect(screen.queryByTestId("overlay-lock-badge")).not.toBeInTheDocument();
+    expect(screen.getByTestId("overlay-lock-btn")).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("overlay-expanded-console")
+    ).not.toBeInTheDocument();
+    expect(bridgeMocks.setOverlayClickThrough).toHaveBeenLastCalledWith(false);
+
+    // 5. While overlay is hidden (overlay-visibility(false)), Alt+L must be ignored
+    act(() => {
+      emitOverlayVisibility(false);
+    });
+    act(() => {
+      emitHotkey("toggle_click_through");
+    });
+    expect(screen.queryByTestId("overlay-lock-badge")).not.toBeInTheDocument();
+    expect(screen.getByTestId("overlay-lock-btn")).toBeInTheDocument();
+
+    // After overlay becomes visible again, Alt+L works normally
+    act(() => {
+      emitOverlayVisibility(true);
+    });
+    act(() => {
+      emitHotkey("toggle_click_through");
+    });
+    expect(screen.getByTestId("overlay-lock-badge")).toHaveAttribute(
+      "data-lock-source",
+      "manual"
+    );
+  });
+
+  it("clears autoLocked on recover_overlay and emergency_stop, and renders English hints cleanly", async () => {
+    const { onStartTrack } = renderDuetOverlay({ localeMode: "en-US" });
+
+    await waitFor(() => {
+      expect(bridgeMocks.hotkeyListeners.size).toBeGreaterThan(0);
+    });
+
+    fireEvent.click(screen.getByText("对拍副轨"));
+    fireEvent.click(screen.getByTestId("overlay-mini-play-btn"));
+    await waitFor(() => {
+      expect(onStartTrack).toHaveBeenCalledTimes(1);
+    });
+
+    expect(screen.getByTestId("overlay-lock-hint")).toHaveTextContent(
+      "Auto click-through active · Releases after playback (press Alt+L to unlock early)"
+    );
+
+    // Global emergency_stop releases autoLocked
+    act(() => {
+      emitHotkey("emergency_stop");
+    });
+    expect(screen.queryByTestId("overlay-lock-badge")).not.toBeInTheDocument();
+
+    // Re-enter autoLocked and collapse, then recover_overlay clears lock and expands
+    fireEvent.click(screen.getByTestId("overlay-mini-play-btn"));
+    await waitFor(() => {
+      expect(onStartTrack).toHaveBeenCalledTimes(2);
+    });
+    act(() => {
+      emitHotkey("toggle_overlay");
+    });
+    expect(
+      screen.queryByTestId("overlay-expanded-console")
+    ).not.toBeInTheDocument();
+
+    act(() => {
+      emitHotkey("recover_overlay");
+    });
+    expect(screen.queryByTestId("overlay-lock-badge")).not.toBeInTheDocument();
+    expect(screen.getByTestId("overlay-expanded-console")).toBeInTheDocument();
+  });
+
+  it("interpolates custom toggleClickThrough hotkey and guards stale onStartTrack resolution against hide/emergency_stop races", async () => {
+    const customSettings = makeMockSettings({
+      hotkeys: {
+        ...SAMPLE_SETTINGS.hotkeys,
+        toggleClickThrough: "Ctrl+Shift+L",
+      },
+    });
+    const firstDeferred = createDeferred<void>();
+    const secondDeferred = createDeferred<void>();
+    const onStartTrack = vi
+      .fn<
+        (params: {
+          trackId: string;
+          speed: number;
+          armedAudioSync: boolean;
+        }) => Promise<void>
+      >()
+      .mockReturnValueOnce(firstDeferred.promise)
+      .mockReturnValueOnce(secondDeferred.promise);
+
+    renderDuetOverlay({ settings: customSettings, onStartTrack });
+
+    await waitFor(() => {
+      expect(bridgeMocks.hotkeyListeners.size).toBeGreaterThan(0);
+      expect(bridgeMocks.visibilityListeners.size).toBeGreaterThan(0);
+    });
+
+    // Unlocked button tooltip interpolates custom hotkey
+    expect(screen.getByTestId("overlay-lock-btn")).toHaveAttribute(
+      "title",
+      expect.stringContaining("Ctrl+Shift+L")
+    );
+
+    // Manual lock badge & hint interpolate custom hotkey
+    fireEvent.click(screen.getByTestId("overlay-lock-btn"));
+    expect(screen.getByTestId("overlay-lock-badge")).toHaveAttribute(
+      "aria-label",
+      expect.stringContaining("Ctrl+Shift+L")
+    );
+    expect(screen.getByTestId("overlay-lock-hint")).toHaveTextContent(
+      "Ctrl+Shift+L"
+    );
+
+    act(() => {
+      emitHotkey("toggle_click_through");
+    });
+    expect(screen.queryByTestId("overlay-lock-badge")).not.toBeInTheDocument();
+
+    // Race 1: overlay hides while duet overdub start IPC is still pending -> late resolve must NOT re-lock
+    fireEvent.click(screen.getByText("对拍副轨"));
+    fireEvent.click(screen.getByTestId("overlay-mini-play-btn"));
+    act(() => {
+      emitOverlayVisibility(false);
+    });
+    await act(async () => {
+      firstDeferred.resolve(undefined);
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId("overlay-lock-badge")).not.toBeInTheDocument();
+    expect(bridgeMocks.setOverlayClickThrough).toHaveBeenLastCalledWith(false);
+
+    // Race 2: emergency_stop fires while duet overdub start IPC is still pending -> late resolve must NOT re-lock
+    act(() => {
+      emitOverlayVisibility(true);
+    });
+    fireEvent.click(screen.getByTestId("overlay-mini-play-btn"));
+    act(() => {
+      emitHotkey("emergency_stop");
+    });
+    await act(async () => {
+      secondDeferred.resolve(undefined);
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId("overlay-lock-badge")).not.toBeInTheDocument();
+    expect(bridgeMocks.setOverlayClickThrough).toHaveBeenLastCalledWith(false);
+  });
+});

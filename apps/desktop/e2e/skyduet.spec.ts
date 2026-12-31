@@ -118,6 +118,7 @@ async function installMockTauriRuntime(
       hotkeys: {
         calibrateKey: "F7",
         toggleOverlay: "F8",
+        toggleClickThrough: "Alt+L",
         playOrArm: "F9",
         emergencyStop: "F10",
         prevTrack: "Alt+[",
@@ -369,6 +370,7 @@ async function installMockTauriRuntime(
             return [
               { action: "calibrate_key", shortcut: "F7", nativeRegistered: true, fallbackActive: false },
               { action: "toggle_overlay", shortcut: "F8", nativeRegistered: true, fallbackActive: false },
+              { action: "toggle_click_through", shortcut: "Alt+L", nativeRegistered: true, fallbackActive: false },
               { action: "play_or_arm", shortcut: "F9", nativeRegistered: true, fallbackActive: false },
               { action: "emergency_stop", shortcut: "F10", nativeRegistered: true, fallbackActive: false },
               { action: "prev_track", shortcut: "Alt+[", nativeRegistered: true, fallbackActive: false },
@@ -554,7 +556,7 @@ test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-13)", () => {
     assertZeroErrors(errors);
   });
 
-  test("E2E-2 (#14): collapsing overlay enters compact mini bar without click-through deadlock, and lock toggle shows F8 hotkey", async ({
+  test("E2E-2 (#14 / #96): collapsing overlay enters compact mini bar without click-through deadlock, and lock shows read-only badge with Alt+L hint", async ({
     page,
   }) => {
     const errors = attachZeroErrorGuards(page);
@@ -565,6 +567,7 @@ test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-13)", () => {
     const expandedConsole = page.getByTestId("overlay-expanded-console");
     const expandBtn = page.getByTestId("overlay-expand-btn");
     const lockBtn = page.getByTestId("overlay-lock-btn");
+    const lockBadge = page.getByTestId("overlay-lock-badge");
     const lockHint = page.getByTestId("overlay-lock-hint");
 
     await expect(miniBar).toBeVisible();
@@ -605,10 +608,12 @@ test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-13)", () => {
     await expandBtn.click();
     await expect(expandedConsole).toBeVisible();
 
-    // Independent click-through lock button shows dynamic hotkey F8
+    // Independent click-through lock switches to read-only badge and shows Alt+L hint
     await lockBtn.click();
+    await expect(lockBtn).toHaveCount(0);
+    await expect(lockBadge).toBeVisible();
     await expect(lockHint).toBeVisible();
-    await expect(lockHint).toContainText("F8");
+    await expect(lockHint).toContainText("Alt+L");
 
     assertZeroErrors(errors);
   });
