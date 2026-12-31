@@ -3068,8 +3068,8 @@ fn build_project_analysis(
         mapped_tracks.push(rep);
     }
 
-    let solo_mixdown_report = if project.tracks.len() > 1 {
-        let track_refs: Vec<&Track> = project.tracks.iter().collect();
+    let solo_mixdown_report = if active_tracks.len() > 1 {
+        let track_refs: Vec<&Track> = active_tracks.iter().collect();
         let solo_track = solo_mixdown(&track_refs, 4, 35);
         Some(map_track(
             &solo_track,
@@ -8382,6 +8382,15 @@ mod tests {
         assert_eq!(duet_res.project.duet_clip.start_ms, 40_000);
         assert_eq!(duet_res.project.duet_clip.end_ms, 95_000);
         assert_eq!(duet_res.mapped_tracks[0].mapped_notes, 1);
+        let clipped_mixdown = duet_res
+            .solo_mixdown_report
+            .as_ref()
+            .expect("multi-track clipped project must emit clipped solo_mixdown_report");
+        assert_eq!(
+            clipped_mixdown.mapped_notes, 1,
+            "solo_mixdown_report in clipped scene mode must respect active_tracks clip window"
+        );
+        assert_eq!(clipped_mixdown.events[0].time_ms, 0);
 
         // 3. First entry into HarmonyHall (harmony_hall_clip: None) auto-recommends 55s window & preserves shared_memory_clip
         let mut switched = duet_res.project;
@@ -8426,6 +8435,12 @@ mod tests {
             ClipSceneMode::FullSong
         );
         assert_eq!(full_res.mapped_tracks[0].mapped_notes, 3);
+        let full_mixdown = full_res
+            .solo_mixdown_report
+            .as_ref()
+            .expect("multi-track full_song project must emit full-length solo_mixdown_report");
+        assert_eq!(full_mixdown.mapped_notes, 3);
+        assert_eq!(full_mixdown.events.last().unwrap().time_ms, 130_000);
 
         // 4. Song-level rename & arrangement meta update synchronize active state cleanly (#77)
         let saved_a = analyze_project_for_state(
