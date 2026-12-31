@@ -345,12 +345,64 @@ jobs:
           Write-Host "Verified SHA256SUMS.txt entries:"
           $sumsLines | ForEach-Object { Write-Host "  $_" }
 
-      - name: Generate Changelog via git-cliff
+      - name: Check for custom bilingual Release Notes
+        id: custom_notes
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outPath = Join-Path $env:RUNNER_TEMP "release-notes-body.md"
+          $customPath = $null
+          if ($env:RELEASE_TAG -match '^v[0-9A-Za-z._-]+\z') {
+            $customPath = Join-Path "docs/releases" "$($env:RELEASE_TAG).md"
+          }
+
+          $customBody = ""
+          if ($null -ne $customPath -and (Test-Path -LiteralPath $customPath -PathType Leaf)) {
+            $customBody = Get-Content -LiteralPath $customPath -Raw -Encoding UTF8
+          }
+
+          if (-not [string]::IsNullOrWhiteSpace($customBody)) {
+            Write-Host "Using bilingual release notes file: $customPath"
+            [System.IO.File]::WriteAllText($outPath, $customBody, [System.Text.UTF8Encoding]::new($false))
+            "found=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "source=file" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            if ($null -ne $customPath) {
+              Write-Host "No custom release notes at '$customPath'; will fall back to git-cliff changelog."
+            } else {
+              Write-Host "Release tag '$($env:RELEASE_TAG)' is outside custom release notes pattern; will fall back to git-cliff changelog."
+            }
+            "found=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "source=git-cliff" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+          "body_path=$outPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Generate Changelog via git-cliff (fallback)
+        if: steps.custom_notes.outputs.found != 'true'
         id: cliff
         uses: orhun/git-cliff-action@v4
         with:
           config: cliff.toml
           args: --latest --strip header
+        env:
+          OUTPUT: cliff-changelog.md
+
+      - name: Finalize git-cliff Release Notes body
+        if: steps.custom_notes.outputs.found != 'true'
+        shell: pwsh
+        env:
+          BODY_PATH: ${{ steps.custom_notes.outputs.body_path }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cliffFile = "cliff-changelog.md"
+          if (-not (Test-Path -LiteralPath $cliffFile -PathType Leaf)) {
+            throw "Expected git-cliff output file '$cliffFile' was not generated."
+          }
+          $fallback = Get-Content -LiteralPath $cliffFile -Raw -Encoding UTF8
+          Remove-Item -LiteralPath $cliffFile -Force -ErrorAction SilentlyContinue
+          [System.IO.File]::WriteAllText($env:BODY_PATH, $fallback, [System.Text.UTF8Encoding]::new($false))
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -363,7 +415,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: "SkyDuet ${{ steps.meta.outputs.tag }}"
-          body: ${{ steps.cliff.outputs.content }}
+          body_path: ${{ steps.custom_notes.outputs.body_path }}
           files: release-assets/*
           draft: false
           prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}

@@ -1,12 +1,128 @@
 import React, { useMemo } from "react";
+import type { SupportedLang } from "../lib/i18n";
 
 interface ReleaseNotesViewProps {
   content: string;
   emptyText: string;
+  lang?: SupportedLang;
+  fallbackNotice?: string;
   onOpenExternalUrl: (url: string) => void | Promise<void>;
 }
 
+export interface LocalizedReleaseNotesResult {
+  text: string;
+  hasLocalizedSection: boolean;
+  matchedTargetLang: boolean;
+}
+
 const ALLOWED_URL_PREFIX = "https://github.com/Chimelight/sky-duet/";
+const CJK_RE = /[\u4e00-\u9fff]/;
+const LANG_SECTION_RE =
+  /<!--\s*lang:(zh-CN|en-US)\s*-->([\s\S]*?)<!--\s*\/lang:\1\s*-->/i;
+
+const CLIFF_GROUP_ZH_MAP = new Map<string, string>([
+  ["features", "新增功能"],
+  ["bug fixes", "问题修复"],
+  ["performance", "性能优化"],
+  ["refactor", "架构与重构"],
+  ["documentation", "文档更新"],
+  ["testing", "测试与验证"],
+  ["ci / build", "构建与 CI"],
+  ["miscellaneous", "其他变更"],
+]);
+
+function normalizeLangTag(rawTag: string): SupportedLang {
+  return rawTag.toLowerCase() === "en-us" ? "en-US" : "zh-CN";
+}
+
+function stripStandaloneHtmlComments(raw: string): string {
+  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+  const kept: string[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const trimmed = lines[i].trim();
+    if (trimmed.startsWith("<!--")) {
+      if (trimmed.includes("-->")) {
+        i += 1;
+        continue;
+      }
+      i += 1;
+      while (i < lines.length && !lines[i].includes("-->")) {
+        i += 1;
+      }
+      if (i < lines.length) {
+        i += 1;
+      }
+      continue;
+    }
+    kept.push(lines[i]);
+    i += 1;
+  }
+
+  return kept.join("\n");
+}
+
+export function selectLocalizedReleaseNotes(
+  raw: string,
+  lang: SupportedLang
+): LocalizedReleaseNotesResult {
+  const normalized = raw.replace(/\r\n?/g, "\n");
+  const sections = new Map<SupportedLang, string[]>();
+  const re = new RegExp(LANG_SECTION_RE.source, "gi");
+  let match: RegExpExecArray | null;
+
+  while ((match = re.exec(normalized)) !== null) {
+    const sectionLang = normalizeLangTag(match[1]);
+    const body = match[2].trim();
+    if (!stripStandaloneHtmlComments(body).trim()) continue;
+    const list = sections.get(sectionLang) ?? [];
+    list.push(body);
+    sections.set(sectionLang, list);
+  }
+
+  if (sections.size > 0) {
+    const targetParts = sections.get(lang);
+    if (targetParts && targetParts.length > 0) {
+      return {
+        text: targetParts.join("\n\n"),
+        hasLocalizedSection: true,
+        matchedTargetLang: true,
+      };
+    }
+    const otherLang: SupportedLang = lang === "zh-CN" ? "en-US" : "zh-CN";
+    const fallbackParts = sections.get(otherLang) ?? [];
+    return {
+      text: fallbackParts.join("\n\n"),
+      hasLocalizedSection: true,
+      matchedTargetLang: false,
+    };
+  }
+
+  return {
+    text: normalized.trim(),
+    hasLocalizedSection: false,
+    matchedTargetLang: false,
+  };
+}
+
+export function shouldShowReleaseNotesFallbackNotice(
+  result: LocalizedReleaseNotesResult,
+  lang: SupportedLang
+): boolean {
+  const visibleText = stripStandaloneHtmlComments(result.text).trim();
+  if (!visibleText) return false;
+  if (result.hasLocalizedSection) {
+    return !result.matchedTargetLang;
+  }
+  const hasCjk = CJK_RE.test(visibleText);
+  return lang === "zh-CN" ? !hasCjk : hasCjk;
+}
+
+function localizeHeading(text: string, lang: SupportedLang): string {
+  if (lang !== "zh-CN") return text;
+  return CLIFF_GROUP_ZH_MAP.get(text.trim().toLowerCase()) ?? text;
+}
 
 type MarkdownBlock =
   | { type: "heading"; level: 1 | 2 | 3 | 4; text: string }
@@ -19,7 +135,7 @@ function isAllowedRepoUrl(url: string): boolean {
   return url.trim().startsWith(ALLOWED_URL_PREFIX);
 }
 
-function parseBlocks(raw: string): MarkdownBlock[] {
+function parseBlocks(raw: string, lang: SupportedLang): MarkdownBlock[] {
   const lines = raw.replace(/\r\n?/g, "\n").split("\n");
   const blocks: MarkdownBlock[] = [];
   let i = 0;
@@ -32,6 +148,22 @@ function parseBlocks(raw: string): MarkdownBlock[] {
       continue;
     }
 
+    // Skip standalone single-line or multi-line HTML comments (e.g., bilingual markers)
+    if (trimmed.startsWith("<!--")) {
+      if (trimmed.includes("-->")) {
+        i += 1;
+        continue;
+      }
+      i += 1;
+      while (i < lines.length && !lines[i].includes("-->")) {
+        i += 1;
+      }
+      if (i < lines.length) {
+        i += 1;
+      }
+      continue;
+    }
+
     // Ignore decorative horizontal rules
     if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
       i += 1;
@@ -41,7 +173,11 @@ function parseBlocks(raw: string): MarkdownBlock[] {
     const headingMatch = trimmed.match(/^(#{1,4})\s+(.*)$/);
     if (headingMatch) {
       const level = Math.min(4, headingMatch[1].length) as 1 | 2 | 3 | 4;
-      blocks.push({ type: "heading", level, text: headingMatch[2].trim() });
+      blocks.push({
+        type: "heading",
+        level,
+        text: localizeHeading(headingMatch[2].trim(), lang),
+      });
       i += 1;
       continue;
     }
@@ -94,6 +230,7 @@ function parseBlocks(raw: string): MarkdownBlock[] {
       const lineTrimmed = lines[i].trim();
       if (
         !lineTrimmed ||
+        lineTrimmed.startsWith("<!--") ||
         /^(?:-{3,}|\*{3,}|_{3,})$/.test(lineTrimmed) ||
         /^#{1,4}\s+/.test(lineTrimmed) ||
         /^[-*]\s+/.test(lineTrimmed) ||
@@ -220,15 +357,24 @@ function renderInline(
 const ReleaseNotesViewComponent: React.FC<ReleaseNotesViewProps> = ({
   content,
   emptyText,
+  lang = "zh-CN",
+  fallbackNotice,
   onOpenExternalUrl,
 }) => {
-  const trimmed = content.trim();
-  const blocks = useMemo(
-    () => (trimmed ? parseBlocks(trimmed) : []),
-    [trimmed]
+  const localized = useMemo(
+    () => selectLocalizedReleaseNotes(content, lang),
+    [content, lang]
   );
+  const blocks = useMemo(
+    () => (localized.text ? parseBlocks(localized.text, lang) : []),
+    [localized.text, lang]
+  );
+  const showFallbackNotice =
+    Boolean(fallbackNotice) &&
+    blocks.length > 0 &&
+    shouldShowReleaseNotesFallbackNotice(localized, lang);
 
-  if (!trimmed) {
+  if (blocks.length === 0) {
     return (
       <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 text-[11px] text-[var(--text-muted)]">
         {emptyText}
@@ -238,6 +384,14 @@ const ReleaseNotesViewComponent: React.FC<ReleaseNotesViewProps> = ({
 
   return (
     <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 max-h-56 overflow-y-auto space-y-2 break-words text-[var(--text-secondary,var(--text-primary))]">
+      {showFallbackNotice && fallbackNotice && (
+        <div
+          data-testid="release-notes-fallback-notice"
+          className="text-[10.5px] text-[var(--text-muted)] pb-1.5 border-b border-[var(--border-subtle)]/70"
+        >
+          {fallbackNotice}
+        </div>
+      )}
       {blocks.map((block, idx) => {
         const blockKey = `rn-b-${idx}`;
 
