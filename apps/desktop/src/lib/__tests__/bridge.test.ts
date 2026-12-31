@@ -65,6 +65,9 @@ import {
   onUpdateProgress,
   openDataDir,
   openExternalUrl,
+  pickAndImportScoreFile,
+  pickAndSaveCustomInstrumentIcon,
+  pickCustomInstrumentIconFile,
   prepareDiagnosticIssueDraft,
   readRecentLogs,
   readSampleWavBase64,
@@ -222,6 +225,50 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
     const calib = await calibrateSceneKey();
     expect(calib.keyName).toBe("C");
     expect(vi.getTimerCount()).toBe(0);
+
+    // Issue #81: native file dialog commands MUST be exempt from short 12s IPC timeout
+    let resolveScorePick!: (value: unknown) => void;
+    mockedInvoke.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveScorePick = resolve;
+      })
+    );
+    const scorePickPromise = pickAndImportScoreFile();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(120_000);
+    resolveScorePick(null);
+    await expect(scorePickPromise).resolves.toBeNull();
+
+    let resolveCardIconPick!: (value: unknown) => void;
+    mockedInvoke.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveCardIconPick = resolve;
+      })
+    );
+    const cardIconPickPromise = pickAndSaveCustomInstrumentIcon("piano_standard");
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(120_000);
+    resolveCardIconPick("data:image/png;base64,AAAA");
+    await expect(cardIconPickPromise).resolves.toBe("data:image/png;base64,AAAA");
+
+    let resolveFormIconPick!: (value: unknown) => void;
+    mockedInvoke.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveFormIconPick = resolve;
+      })
+    );
+    const formIconPickPromise = pickCustomInstrumentIconFile();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(120_000);
+    resolveFormIconPick({
+      fileName: "bell.png",
+      dataUrl: "data:image/png;base64,BBBB",
+    });
+    await expect(formIconPickPromise).resolves.toEqual({
+      fileName: "bell.png",
+      dataUrl: "data:image/png;base64,BBBB",
+    });
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("clears the timeout timer immediately when invoke resolves or rejects normally", async () => {
@@ -288,6 +335,16 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
         autoLaunch: true,
       })
     ).rejects.toBeInstanceOf(DesktopRuntimeRequiredError);
+
+    await expect(pickAndImportScoreFile()).rejects.toBeInstanceOf(
+      DesktopRuntimeRequiredError
+    );
+    await expect(
+      pickAndSaveCustomInstrumentIcon("piano_standard")
+    ).rejects.toBeInstanceOf(DesktopRuntimeRequiredError);
+    await expect(pickCustomInstrumentIconFile()).rejects.toBeInstanceOf(
+      DesktopRuntimeRequiredError
+    );
   });
 
   it("handles timeout error guards, disabled timeouts, and late invoke rejections cleanly", async () => {
@@ -490,6 +547,8 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
       fileName: "a.png",
       dataBase64: "AAA",
     });
+    await pickAndSaveCustomInstrumentIcon("piano");
+    await pickCustomInstrumentIconFile();
     await deleteCustomInstrumentIcon("piano");
     await registerCustomInstrument(dummyInstrument);
     await listSampledInstruments();
@@ -499,6 +558,7 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
     await listAudioDevices();
     await loadDemoProject();
     await importScoreBase64("demo.mid", "BASE64");
+    await pickAndImportScoreFile();
     await analyzeProject(dummyProject);
     await splitTrack(dummyProject, "t1");
     await duplicateTrack(dummyProject, "t1");
@@ -569,6 +629,8 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
       "list_instruments",
       "list_custom_instrument_icons",
       "save_custom_instrument_icon",
+      "pick_and_save_custom_instrument_icon",
+      "pick_custom_instrument_icon_file",
       "delete_custom_instrument_icon",
       "register_custom_instrument",
       "list_sampled_instruments",
@@ -578,6 +640,7 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
       "list_audio_devices",
       "load_demo_project",
       "import_score_base64",
+      "pick_and_import_score_file",
       "analyze_project",
       "split_track_cmd",
       "duplicate_track_cmd",

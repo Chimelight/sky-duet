@@ -108,6 +108,10 @@ vi.mock("../../lib/bridge", () => ({
     statusMessage: "",
   }),
   importScoreBase64: vi.fn(),
+  isRunningAsAdmin: vi.fn().mockResolvedValue(false),
+  pickAndImportScoreFile: vi.fn().mockResolvedValue(null),
+  pickAndSaveCustomInstrumentIcon: vi.fn().mockResolvedValue(null),
+  pickCustomInstrumentIconFile: vi.fn().mockResolvedValue(null),
   loadDemoProject: vi.fn(),
   loadSavedProject: (...args: unknown[]) =>
     bridgeMocks.loadSavedProject(...args),

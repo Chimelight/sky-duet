@@ -8,6 +8,7 @@ import {
   Pencil,
   Play,
   Search,
+  ShieldAlert,
   Sparkles,
   Star,
   Trash2,
@@ -19,7 +20,9 @@ import { useI18n } from "../lib/i18n";
 interface LibraryPageProps {
   projects: SavedProjectMeta[];
   loading: boolean;
+  isRunningAsAdmin?: boolean;
   onImportFile: (file: File) => Promise<void>;
+  onImportNative?: () => Promise<void>;
   onLoadDemo: () => Promise<void>;
   onOpenStudio: (projectId: string) => Promise<void>;
   onLaunchOverlay: (projectId: string) => Promise<void>;
@@ -38,7 +41,9 @@ function formatUpdatedAt(ms: number): string {
 export const LibraryPage: React.FC<LibraryPageProps> = ({
   projects,
   loading,
+  isRunningAsAdmin = false,
   onImportFile,
+  onImportNative,
   onLoadDemo,
   onOpenStudio,
   onLaunchOverlay,
@@ -89,6 +94,15 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       setRenameError(null);
     }
   }, [editingId, projects, filtered]);
+
+  const triggerImportPicker = () => {
+    if (loading) return;
+    if (onImportNative) {
+      void onImportNative();
+      return;
+    }
+    fileRef.current?.click();
+  };
 
   const handleDrop = async (ev: React.DragEvent) => {
     ev.preventDefault();
@@ -184,7 +198,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
           </button>
 
           <button
-            onClick={() => fileRef.current?.click()}
+            onClick={triggerImportPicker}
             disabled={loading}
             className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3.5 py-1.5 text-sm font-medium hover:opacity-90 transition cursor-pointer disabled:opacity-50"
           >
@@ -252,8 +266,10 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       {/* Drag & Drop Score Import Banner */}
       <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)]/70 overflow-hidden">
         <div
-          onClick={() => fileRef.current?.click()}
-          className={`p-5 text-center transition cursor-pointer ${
+          onClick={triggerImportPicker}
+          className={`p-5 text-center transition ${
+            loading ? "opacity-60 cursor-not-allowed" : "cursor-pointer"
+          } ${
             dragging
               ? "bg-[var(--accent-primary)]/12 ring-2 ring-inset ring-[var(--accent-primary)]"
               : "hover:bg-[var(--bg-muted)]/40"
@@ -262,10 +278,23 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
           <div className="flex items-center justify-center gap-2 text-[var(--accent-primary)] mb-1.5">
             <FileMusic className="w-5 h-5" />
           </div>
-          <p className="text-sm font-medium">{t("library.dropzone.title")}</p>
+          <p className="text-sm font-medium">
+            {isRunningAsAdmin
+              ? t("library.dropzone.adminTitle")
+              : t("library.dropzone.title")}
+          </p>
           <p className="text-xs text-[var(--text-muted)] mt-1">
             {t("library.dropzone.subtitle")}
           </p>
+          {isRunningAsAdmin && (
+            <div
+              data-testid="library-admin-uipi-hint"
+              className="mt-3 inline-flex items-center gap-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+            >
+              <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+              <span>{t("library.dropzone.adminHint")}</span>
+            </div>
+          )}
         </div>
       </div>
 

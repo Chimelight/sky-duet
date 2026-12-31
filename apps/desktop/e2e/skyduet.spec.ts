@@ -43,6 +43,7 @@ function assertZeroErrors(collector: ErrorCollector): void {
 interface MockTauriOptions {
   updateCheckResult?: Record<string, unknown>;
   rejectCommands?: Record<string, string>;
+  isRunningAsAdmin?: boolean;
 }
 
 async function installMockTauriRuntime(
@@ -54,10 +55,12 @@ async function installMockTauriRuntime(
       instruments,
       updateCheckResultOverride,
       rejectCommands,
+      isRunningAsAdminFlag,
     }: {
       instruments: unknown[];
       updateCheckResultOverride?: Record<string, unknown>;
       rejectCommands?: Record<string, string>;
+      isRunningAsAdminFlag: boolean;
     }) => {
       let nextCbId = 1;
       let nextEventId = 1;
@@ -255,6 +258,10 @@ async function installMockTauriRuntime(
     let activeProjectId: string | null = null;
     const savedProjectSnapshots = new Map<string, Record<string, unknown>>();
     let savedProjects: Array<Record<string, unknown>> = [];
+    const customInstrumentsList = [...instruments];
+    const customIcons: Record<string, string> = {};
+    const mockPngDataUrl =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
     const overlayState = {
       clickThrough: false,
       lastSize: { width: 0, height: 0 },
@@ -326,9 +333,35 @@ async function installMockTauriRuntime(
             return null;
           }
           case "list_instruments":
-            return instruments;
+            return customInstrumentsList;
+          case "register_custom_instrument": {
+            const prof = args.profile as Record<string, unknown> | undefined;
+            if (prof) {
+              customInstrumentsList.push(prof);
+              emitEvent("skyduet://instruments-updated", customInstrumentsList);
+            }
+            return customInstrumentsList;
+          }
           case "list_custom_instrument_icons":
-            return {};
+            return { ...customIcons };
+          case "save_custom_instrument_icon": {
+            const instId = String(args.instrumentId ?? "");
+            const dataBase64 = String(args.dataBase64 ?? mockPngDataUrl);
+            customIcons[instId] = dataBase64;
+            emitEvent("skyduet://instrument-icons-updated", instId);
+            return dataBase64;
+          }
+          case "pick_and_save_custom_instrument_icon": {
+            const instId = String(args.instrumentId ?? "");
+            customIcons[instId] = mockPngDataUrl;
+            emitEvent("skyduet://instrument-icons-updated", instId);
+            return mockPngDataUrl;
+          }
+          case "pick_custom_instrument_icon_file":
+            return {
+              fileName: "e2e_custom_bell.png",
+              dataUrl: mockPngDataUrl,
+            };
           case "list_sampled_instruments":
             return [];
           case "get_settings":
@@ -377,7 +410,35 @@ async function installMockTauriRuntime(
               { action: "next_track", shortcut: "Alt+]", nativeRegistered: true, fallbackActive: false },
             ];
           case "is_running_as_admin":
-            return false;
+            return isRunningAsAdminFlag;
+          case "pick_and_import_score_file": {
+            const baseProj = buildDemoAnalysis().project as Record<
+              string,
+              unknown
+            >;
+            (baseProj.meta as { title: string }).title = "管理员原生导入曲目";
+            activeProjectId = "native_imported_1";
+            activeAnalysis = buildDemoAnalysis(baseProj);
+            savedProjectSnapshots.set(
+              activeProjectId,
+              JSON.parse(JSON.stringify(activeAnalysis.project))
+            );
+            savedProjects = [
+              {
+                id: activeProjectId,
+                title: "管理员原生导入曲目",
+                sourceType: "midi",
+                durationMs: 30_000,
+                trackCount: 2,
+                playMode: "duet",
+                bestKeyName: "F",
+                favorite: false,
+                updatedAtMs: Date.now(),
+              },
+              ...savedProjects.filter((p) => p.id !== activeProjectId),
+            ];
+            return activeAnalysis;
+          }
           case "get_data_dir_path":
             return "/tmp/skyduet-e2e";
           case "read_recent_logs":
@@ -520,6 +581,7 @@ async function installMockTauriRuntime(
       instruments: BUILTIN_INSTRUMENTS,
       updateCheckResultOverride: options?.updateCheckResult,
       rejectCommands: options?.rejectCommands,
+      isRunningAsAdminFlag: Boolean(options?.isRunningAsAdmin),
     }
   );
 }
@@ -1372,6 +1434,57 @@ test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-13)", () => {
     // Switch back to Studio -> still shows renamed title
     await page.locator("nav").getByRole("button", { name: "编配" }).click();
     await expect(studioTitle).toHaveText("暮土协奏曲");
+
+    assertZeroErrors(errors);
+  });
+
+  test("E2E-14 (#81): elevated mode shows UIPI guidance and all 3 file-picking entries invoke native dialog commands", async ({
+    page,
+  }) => {
+    const errors = attachZeroErrorGuards(page);
+    await installMockTauriRuntime(page, { isRunningAsAdmin: true });
+
+    await page.goto("/");
+
+    // 1. Elevated Library view displays UIPI drag-and-drop guidance
+    const adminHint = page.getByTestId("library-admin-uipi-hint");
+    await expect(adminHint).toBeVisible();
+    await expect(adminHint).toContainText("请点击导入按钮选择文件");
+
+    // 2. Entry 1: Library Import button invokes native pick_and_import_score_file and opens Studio
+    await page.getByRole("button", { name: "导入曲谱 / 工程" }).click();
+    await expect(page.getByTestId("studio-project-title")).toHaveText(
+      "管理员原生导入曲目"
+    );
+
+    // 3. Navigate to Atlas for Entries 2 & 3
+    await page.locator("nav").getByRole("button", { name: "导航" }).click();
+
+    // Entry 2: Instrument card "更换图标" invokes pick_and_save_custom_instrument_icon
+    await page.getByRole("button", { name: "更换图标" }).first().click();
+    await expect(page.getByTestId("app-toast")).toContainText("自定义图标");
+
+    // Entry 3: New instrument form two-stage native icon picker
+    await page.getByRole("button", { name: "新增季节新乐器" }).click();
+    await page
+      .getByPlaceholder("例如：二重奏大钢琴 / 新季节竖琴")
+      .fill("星光手铃");
+    await page.getByRole("button", { name: "选择本地图标" }).click();
+    await expect(page.getByText("e2e_custom_bell.png")).toBeVisible();
+
+    await page.getByRole("button", { name: "保存至乐器库" }).click();
+    await expect(page.getByText("星光手铃")).toBeVisible();
+
+    const ipcCounts = await page.evaluate(
+      () =>
+        (
+          window as unknown as { __MOCK_IPC_COUNTS__: Record<string, number> }
+        ).__MOCK_IPC_COUNTS__
+    );
+    expect(ipcCounts["pick_and_import_score_file"]).toBe(1);
+    expect(ipcCounts["pick_and_save_custom_instrument_icon"]).toBe(1);
+    expect(ipcCounts["pick_custom_instrument_icon_file"]).toBe(1);
+    expect(ipcCounts["save_custom_instrument_icon"]).toBe(1);
 
     assertZeroErrors(errors);
   });

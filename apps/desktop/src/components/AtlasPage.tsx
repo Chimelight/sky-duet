@@ -24,6 +24,7 @@ import {
   type CustomRealmSpot,
   type DrumInstrumentProfile,
   type InstrumentProfile,
+  type PickedIconFile,
   type QuietnessLevel,
   type SamplerProgressEvent,
 } from "../types";
@@ -49,9 +50,14 @@ interface AtlasPageProps {
   ) => Promise<void>;
   onUploadInstrumentIcon: (
     instrumentId: string,
-    file: File,
+    file: File | PickedIconFile,
     displayName?: string
   ) => Promise<boolean>;
+  onPickInstrumentIcon?: (
+    instrumentId: string,
+    displayName?: string
+  ) => Promise<boolean>;
+  onPickNewInstrumentIcon?: () => Promise<PickedIconFile | null>;
   onResetInstrumentIcon: (
     instrumentId: string,
     displayName?: string
@@ -147,6 +153,8 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
   onRegisterInstrument,
   onToggleInstrumentSustain,
   onUploadInstrumentIcon,
+  onPickInstrumentIcon,
+  onPickNewInstrumentIcon,
   onResetInstrumentIcon,
   onAutoSampleInstrument,
   onSaveDrumProfile,
@@ -165,10 +173,14 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
   const [newKeyCount, setNewKeyCount] = useState<15 | 8>(15);
   const [newOctave, setNewOctave] = useState(4);
   const [newSustain, setNewSustain] = useState(false);
-  const [newIconFile, setNewIconFile] = useState<File | null>(null);
+  const [newIconSelection, setNewIconSelection] = useState<
+    File | PickedIconFile | null
+  >(null);
   const [newIconPreviewUrl, setNewIconPreviewUrl] = useState<string | null>(
     null
   );
+  const [pickingFormIcon, setPickingFormIcon] = useState(false);
+  const pickingFormIconRef = useRef(false);
   const [samplingId, setSamplingId] = useState<string | null>(null);
   const [registeringInst, setRegisteringInst] = useState(false);
   const [savingSpots, setSavingSpots] = useState(false);
@@ -176,6 +188,7 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
     null
   );
   const [uploadingIconId, setUploadingIconId] = useState<string | null>(null);
+  const uploadingIconIdRef = useRef<string | null>(null);
 
   const cardIconInputRef = useRef<HTMLInputElement | null>(null);
   const formIconInputRef = useRef<HTMLInputElement | null>(null);
@@ -472,7 +485,29 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
     [newName, newKeyCount, newSustain]
   );
 
-  const triggerCardIconPicker = (inst: InstrumentProfile) => {
+  const newIconDisplayName = newIconSelection
+    ? "name" in newIconSelection
+      ? newIconSelection.name
+      : newIconSelection.fileName
+    : null;
+
+  const triggerCardIconPicker = async (inst: InstrumentProfile) => {
+    if (uploadingIconIdRef.current !== null || uploadingIconId) return;
+    if (onPickInstrumentIcon) {
+      uploadingIconIdRef.current = inst.id;
+      setUploadingIconId(inst.id);
+      try {
+        await onPickInstrumentIcon(inst.id, instrumentName(inst));
+      } catch {
+        // Parent callback reports the error
+      } finally {
+        if (uploadingIconIdRef.current === inst.id) {
+          uploadingIconIdRef.current = null;
+        }
+        setUploadingIconId((cur) => (cur === inst.id ? null : cur));
+      }
+      return;
+    }
     iconTargetRef.current = { id: inst.id, name: instrumentName(inst) };
     if (cardIconInputRef.current) {
       cardIconInputRef.current.value = "";
@@ -498,11 +533,33 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
     }
   };
 
+  const triggerFormIconPicker = async () => {
+    if (pickingFormIconRef.current) return;
+    if (onPickNewInstrumentIcon) {
+      pickingFormIconRef.current = true;
+      setPickingFormIcon(true);
+      try {
+        const picked = await onPickNewInstrumentIcon();
+        if (picked) {
+          setNewIconSelection(picked);
+          setNewIconPreviewUrl(picked.dataUrl);
+        }
+      } catch {
+        // Parent callback reports the error
+      } finally {
+        pickingFormIconRef.current = false;
+        setPickingFormIcon(false);
+      }
+      return;
+    }
+    formIconInputRef.current?.click();
+  };
+
   const handleFormIconFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
-    setNewIconFile(file);
+    setNewIconSelection(file);
     const reader = new FileReader();
     reader.onload = () => {
       setNewIconPreviewUrl(String(reader.result ?? ""));
@@ -539,11 +596,15 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
     try {
       const registered = await onRegisterInstrument(profile);
       if (!registered) return;
-      if (newIconFile) {
-        await onUploadInstrumentIcon(id, newIconFile, instrumentName(profile));
+      if (newIconSelection) {
+        await onUploadInstrumentIcon(
+          id,
+          newIconSelection,
+          instrumentName(profile)
+        );
       }
       setNewName("");
-      setNewIconFile(null);
+      setNewIconSelection(null);
       setNewIconPreviewUrl(null);
       setShowAddInst(false);
     } catch {
@@ -760,7 +821,7 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                   {t("atlas.form.iconLabel")}
                 </div>
                 <div className="text-[11px] text-[var(--text-muted)]">
-                  {newIconFile ? newIconFile.name : t("atlas.form.iconHint")}
+                  {newIconDisplayName ?? t("atlas.form.iconHint")}
                 </div>
               </div>
               <input
@@ -773,17 +834,18 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() => formIconInputRef.current?.click()}
-                  className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer"
+                  disabled={pickingFormIcon}
+                  onClick={() => void triggerFormIconPicker()}
+                  className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
                 >
                   <ImagePlus className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
                   {t("atlas.form.chooseIconBtn")}
                 </button>
-                {newIconFile && (
+                {newIconSelection && (
                   <button
                     type="button"
                     onClick={() => {
-                      setNewIconFile(null);
+                      setNewIconSelection(null);
                       setNewIconPreviewUrl(null);
                     }}
                     className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2 py-1.5 text-[var(--text-muted)] hover:text-red-500 hover:border-red-500/40 transition cursor-pointer"
@@ -1010,7 +1072,7 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                       <button
                         type="button"
                         disabled={isUploadingIcon}
-                        onClick={() => triggerCardIconPicker(inst)}
+                        onClick={() => void triggerCardIconPicker(inst)}
                         className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
                         title={t("atlas.card.changeIconTooltip")}
                       >

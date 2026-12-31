@@ -17,6 +17,7 @@ import {
   type GithubTokenStatus,
   type InstrumentProfile,
   type LocaleMode,
+  type PickedIconFile,
   type PlaybackSnapshot,
   type ProjectAnalysisResponse,
   type SamplerProgressEvent,
@@ -48,6 +49,7 @@ import {
   getPlaybackSnapshot,
   getSettings,
   importScoreBase64,
+  isRunningAsAdmin,
   isTauriRuntime,
   listAudioDevices,
   listCustomInstrumentIcons,
@@ -67,6 +69,9 @@ import {
   onSettingsUpdated,
   onUpdateProgress,
   openExternalUrl,
+  pickAndImportScoreFile,
+  pickAndSaveCustomInstrumentIcon,
+  pickCustomInstrumentIconFile,
   prepareDiagnosticIssueDraft,
   recoverOverlayWindow,
   registerCustomInstrument,
@@ -246,6 +251,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   const [customSpots, setCustomSpots] = useState<CustomRealmSpot[]>([]);
   const [settings, setSettings] = useState<AppSettings>(FALLBACK_SETTINGS);
   const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
+  const [runningAsAdmin, setRunningAsAdmin] = useState(false);
   const [savedProjects, setSavedProjects] = useState<SavedProjectMeta[]>([]);
   const [activeAnalysis, setActiveAnalysisState] =
     useState<ProjectAnalysisResponse | null>(null);
@@ -517,6 +523,11 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       void listAudioDevices()
         .then((devs) => {
           if (!cancelled) setAudioDevices(devs);
+        })
+        .catch(() => {});
+      void isRunningAsAdmin()
+        .then((elevated) => {
+          if (!cancelled) setRunningAsAdmin(Boolean(elevated));
         })
         .catch(() => {});
     }
@@ -942,6 +953,56 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     }
   };
 
+  const handlePickAndImportScore = async () => {
+    if (!isTauriRuntime()) {
+      showToast(t("toast.tauriRequiredImport"));
+      return;
+    }
+
+    const reqSeq = beginProjectUpdate();
+    let appliedActiveAnalysis = false;
+    beginLoading();
+    try {
+      let res: ProjectAnalysisResponse | null;
+      try {
+        res = await pickAndImportScoreFile();
+      } catch (e) {
+        const isLatest = reqSeq === projectUpdateReqSeqRef.current;
+        finishProjectUpdate(reqSeq, false);
+        if (isLatest) {
+          showToast(t("toast.importFailed", { error: formatError(e) }));
+        }
+        return;
+      }
+
+      if (!res) {
+        // User cancelled the native file dialog — keep current state cleanly without error toast
+        finishProjectUpdate(reqSeq, false);
+        return;
+      }
+
+      if (reqSeq === projectUpdateReqSeqRef.current) {
+        setActiveAnalysis(res);
+        appliedActiveAnalysis = true;
+      }
+      finishProjectUpdate(reqSeq, appliedActiveAnalysis);
+      if (!appliedActiveAnalysis) return;
+      await refreshSavedProjects();
+      if (reqSeq !== projectUpdateReqSeqRef.current) return;
+      await syncActiveProjectId(reqSeq);
+      if (reqSeq !== projectUpdateReqSeqRef.current) return;
+      setTab("studio");
+      showToast(
+        t("toast.scoreImported", {
+          title: res.project.meta.title,
+          count: res.project.tracks.length,
+        })
+      );
+    } finally {
+      endLoading();
+    }
+  };
+
   const handleOpenSavedProject = async (projectId: string) => {
     const reqSeq = beginProjectUpdate();
     let appliedActiveAnalysis = false;
@@ -1192,22 +1253,30 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   const handleUploadInstrumentIcon = useCallback(
     async (
       instrumentId: string,
-      file: File,
+      fileOrPicked: File | PickedIconFile,
       displayName?: string
     ): Promise<boolean> => {
-      if (!isSupportedIconFile(file.name)) {
+      const fileName =
+        "name" in fileOrPicked ? fileOrPicked.name : fileOrPicked.fileName;
+      if (!isSupportedIconFile(fileName)) {
         showToast(tRef.current("toast.iconInvalidType"));
         return false;
       }
-      if (file.size > MAX_CUSTOM_ICON_BYTES) {
+      if (
+        "size" in fileOrPicked &&
+        fileOrPicked.size > MAX_CUSTOM_ICON_BYTES
+      ) {
         showToast(tRef.current("toast.iconTooLarge"));
         return false;
       }
       try {
-        const dataUrl = await fileToDataUrl(file);
+        const dataUrl =
+          "dataUrl" in fileOrPicked
+            ? fileOrPicked.dataUrl
+            : await fileToDataUrl(fileOrPicked);
         const savedUrl = await saveCustomInstrumentIcon({
           instrumentId,
-          fileName: file.name,
+          fileName,
           dataBase64: dataUrl,
         });
         setCustomInstrumentIcons((prev) => ({
@@ -1227,6 +1296,46 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       }
     },
     [formatError, instruments, instrumentName, showToast]
+  );
+
+  const handlePickAndUploadInstrumentIcon = useCallback(
+    async (instrumentId: string, displayName?: string): Promise<boolean> => {
+      try {
+        const savedUrl = await pickAndSaveCustomInstrumentIcon(instrumentId);
+        if (!savedUrl) {
+          return false;
+        }
+        setCustomInstrumentIcons((prev) => ({
+          ...prev,
+          [instrumentId]: savedUrl,
+        }));
+        const matched = instruments.find((i) => i.id === instrumentId);
+        const label =
+          displayName || instrumentName(matched, instrumentId) || instrumentId;
+        showToast(tRef.current("toast.iconSaved", { name: label }));
+        return true;
+      } catch (e) {
+        showToast(
+          tRef.current("toast.iconSaveFailed", { error: formatError(e) })
+        );
+        return false;
+      }
+    },
+    [formatError, instruments, instrumentName, showToast]
+  );
+
+  const handlePickNewInstrumentIcon = useCallback(
+    async (): Promise<PickedIconFile | null> => {
+      try {
+        return await pickCustomInstrumentIconFile();
+      } catch (e) {
+        showToast(
+          tRef.current("toast.iconPickFailed", { error: formatError(e) })
+        );
+        return null;
+      }
+    },
+    [formatError, showToast]
   );
 
   const handleResetInstrumentIcon = useCallback(
@@ -1847,7 +1956,11 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           <LibraryPage
             projects={savedProjects}
             loading={loading}
+            isRunningAsAdmin={runningAsAdmin}
             onImportFile={handleImportFile}
+            onImportNative={
+              isTauriRuntime() ? handlePickAndImportScore : undefined
+            }
             onLoadDemo={handleLoadDemo}
             onOpenStudio={handleOpenSavedProject}
             onLaunchOverlay={handleLaunchSavedProjectOverlay}
@@ -1988,6 +2101,12 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             }}
             onToggleInstrumentSustain={handleToggleInstrumentSustain}
             onUploadInstrumentIcon={handleUploadInstrumentIcon}
+            onPickInstrumentIcon={
+              isTauriRuntime() ? handlePickAndUploadInstrumentIcon : undefined
+            }
+            onPickNewInstrumentIcon={
+              isTauriRuntime() ? handlePickNewInstrumentIcon : undefined
+            }
             onResetInstrumentIcon={handleResetInstrumentIcon}
             onAutoSampleInstrument={handleAutoSampleInstrument}
             onSaveDrumProfile={handleSaveDrumProfile}
