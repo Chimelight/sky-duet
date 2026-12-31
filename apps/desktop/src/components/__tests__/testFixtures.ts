@@ -2,7 +2,6 @@ import { vi } from "vitest";
 import type {
   AppSettings,
   InstrumentProfile,
-  PlayMode,
   PlaybackSnapshot,
   ProjectAnalysisResponse,
   SkyDuetProject,
@@ -215,13 +214,12 @@ export function makeMockTrackReport(
 }
 
 export function makeMockProject(
-  overrides: Partial<SkyDuetProject> & { playMode?: PlayMode } = {}
+  overrides: Partial<SkyDuetProject> = {}
 ): SkyDuetProject {
-  const { meta, tuning, duetClip, tracks, playMode, ...rest } = overrides;
+  const { meta, tuning, duetClip, tracks, ...rest } = overrides;
   return {
-    schemaVersion: "1.1.0",
+    schemaVersion: "1.2",
     ...rest,
-    playMode: playMode ?? "duet",
     meta: {
       title: "测试乐曲",
       sourceType: "midi",
@@ -235,11 +233,12 @@ export function makeMockProject(
       ...(tuning ?? {}),
     },
     duetClip: {
-      maxLimitMs: 60_000,
+      maxLimitMs: 120_000,
       leadBufferMs: 1_000,
       tailBufferMs: 1_000,
       startMs: 0,
       endMs: 30_000,
+      sceneMode: "shared_memory",
       ...(duetClip ?? {}),
     },
     tracks: tracks ?? [

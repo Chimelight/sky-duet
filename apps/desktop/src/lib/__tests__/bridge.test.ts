@@ -60,6 +60,7 @@ import {
   onOverlayVisibility,
   onPlaybackSnapshot,
   onProjectUpdated,
+  onProjectsUpdated,
   onSamplerProgress,
   onSettingsUpdated,
   onUpdateProgress,
@@ -75,6 +76,7 @@ import {
   registerCustomInstrument,
   reloadActiveProjectFromDisk,
   renameSavedProject,
+  renameSong,
   runAutoSampler,
   saveCustomInstrumentIcon,
   saveCustomRealmSpots,
@@ -92,6 +94,8 @@ import {
   testKeySequence,
   togglePause,
   toggleProjectFavorite,
+  toggleSongFavorite,
+  updateArrangementMeta,
   updateInstrumentSustain,
 } from "../bridge";
 
@@ -431,6 +435,7 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
       onOverlayBanner(vi.fn()),
       onHotkey(vi.fn()),
       onProjectUpdated(vi.fn()),
+      onProjectsUpdated(vi.fn()),
       onSettingsUpdated(vi.fn()),
       onInstrumentsUpdated(vi.fn()),
       onInstrumentIconsUpdated(vi.fn()),
@@ -460,6 +465,7 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
     const bannerCb = vi.fn();
     const hotkeyCb = vi.fn();
     const projectCb = vi.fn();
+    const projectsCb = vi.fn();
     const settingsCb = vi.fn();
     const instCb = vi.fn();
     const iconsCb = vi.fn();
@@ -473,6 +479,7 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
       onOverlayBanner(bannerCb),
       onHotkey(hotkeyCb),
       onProjectUpdated(projectCb),
+      onProjectsUpdated(projectsCb),
       onSettingsUpdated(settingsCb),
       onInstrumentsUpdated(instCb),
       onInstrumentIconsUpdated(iconsCb),
@@ -486,6 +493,9 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
     channelHandlers.get("skyduet://overlay-banner")?.({ payload: { tone: "info" } });
     channelHandlers.get("skyduet://hotkey")?.({ payload: "toggle_overlay" });
     channelHandlers.get("skyduet://project-updated")?.({ payload: { bestKey: 5 } });
+    channelHandlers.get("skyduet://project-updated")?.({ payload: null });
+    channelHandlers.get("skyduet://projects-updated")?.({ payload: [{ id: "p1" }] });
+    channelHandlers.get("skyduet://projects-updated")?.({ payload: "ignored" });
     channelHandlers.get("skyduet://settings-updated")?.({ payload: { theme: "dark" } });
     channelHandlers.get("skyduet://instruments-updated")?.({ payload: null });
     channelHandlers.get("skyduet://instrument-icons-updated")?.({ payload: null });
@@ -498,6 +508,9 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
     expect(bannerCb).toHaveBeenCalledWith({ tone: "info" });
     expect(hotkeyCb).toHaveBeenCalledWith("toggle_overlay");
     expect(projectCb).toHaveBeenCalledWith({ bestKey: 5 });
+    expect(projectCb).toHaveBeenCalledWith(null);
+    expect(projectsCb).toHaveBeenCalledTimes(1);
+    expect(projectsCb).toHaveBeenCalledWith([{ id: "p1" }]);
     expect(settingsCb).toHaveBeenCalledWith({ theme: "dark" });
     expect(instCb).toHaveBeenCalledTimes(1);
     expect(iconsCb).toHaveBeenCalledTimes(1);
@@ -518,6 +531,7 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
       onOverlayBanner(vi.fn()),
       onHotkey(vi.fn()),
       onProjectUpdated(vi.fn()),
+      onProjectsUpdated(vi.fn()),
       onSettingsUpdated(vi.fn()),
       onInstrumentsUpdated(vi.fn()),
       onInstrumentIconsUpdated(vi.fn()),
@@ -568,7 +582,13 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
     await loadSavedProject("p1");
     await deleteSavedProject("p1");
     await toggleProjectFavorite("p1");
+    await toggleSongFavorite("song_1");
     await renameSavedProject("p1", "New Title");
+    await renameSong("song_1", "New Song Title");
+    await updateArrangementMeta("p1", {
+      songId: "song_1",
+      arrangementLabel: "3-Track 120s",
+    });
     await exportActiveProjectJson();
     await getActiveProjectPath();
     await reloadActiveProjectFromDisk();
@@ -650,7 +670,10 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
       "load_saved_project",
       "delete_saved_project",
       "toggle_project_favorite",
+      "toggle_song_favorite",
       "rename_saved_project",
+      "rename_song",
+      "update_arrangement_meta",
       "export_active_project_json",
       "get_active_project_path",
       "reload_active_project_from_disk",

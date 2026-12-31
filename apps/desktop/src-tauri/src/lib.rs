@@ -14,7 +14,7 @@ use skyduet_core::mapper::{
 };
 use skyduet_core::model::{
     ClipSceneMode, HighlightCandidate, InstrumentArchetype, InstrumentProfile, MappingMode,
-    PlayMode, SkyDuetProject, Track, TrackMappingReport, KEY_NAMES, SCHEMA_VERSION,
+    SkyDuetProject, Track, TrackMappingReport, KEY_NAMES, SCHEMA_VERSION,
     SUPPORTED_SCHEMA_VERSIONS,
 };
 use skyduet_core::splitter::{
@@ -39,8 +39,8 @@ use skyduet_platform::scheduler::{
     build_action_timeline, run_timeline_blocking, PlaybackSnapshot, PlaybackState, ScheduledAction,
 };
 use skyduet_platform::storage::{
-    write_file_atomic, AppLogger, CustomRealmSpot, DrumInstrumentProfile, DrumProfileStore,
-    InstrumentIconStore, ProjectStore, RealmSpotStore, SavedProjectMeta,
+    write_file_atomic, AppLogger, ArrangementMetaUpdate, CustomRealmSpot, DrumInstrumentProfile,
+    DrumProfileStore, InstrumentIconStore, ProjectStore, RealmSpotStore, SavedProjectMeta,
 };
 use skyduet_platform::updater::{
     check_for_updates as fetch_latest_release, download_and_verify_update, UpdateCheckResult,
@@ -2042,10 +2042,10 @@ async fn load_saved_project(
     .map_err(|e| format!("加载已保存工程任务异常: {}", e))?
 }
 
-fn delete_saved_project_in_state(
+fn delete_saved_project_in_state_with_active_flag(
     state: &SharedAppState,
     project_id: &str,
-) -> Result<Vec<SavedProjectMeta>, String> {
+) -> Result<(Vec<SavedProjectMeta>, bool), String> {
     let remaining = state
         .project_store
         .delete_project(project_id)
@@ -2053,7 +2053,7 @@ fn delete_saved_project_in_state(
 
     // Clear all three active state fields atomically under the exact same fixed lock order
     // (active_project_id -> active_project -> active_analysis) as analyze/rename.
-    {
+    let cleared_active = {
         let mut id_guard = state.active_project_id.lock().map_err(|e| e.to_string())?;
         if id_guard.as_deref() == Some(project_id) {
             let mut proj_guard = state.active_project.lock().map_err(|e| e.to_string())?;
@@ -2061,39 +2061,215 @@ fn delete_saved_project_in_state(
             *id_guard = None;
             *proj_guard = None;
             *analysis_guard = None;
+            true
+        } else {
+            false
         }
-    }
+    };
 
     state
         .logger
         .info(&format!("Deleted saved project: {}", project_id));
-    Ok(remaining)
+    Ok((remaining, cleared_active))
 }
 
 #[tauri::command]
 async fn delete_saved_project(
+    app: AppHandle,
     project_id: String,
     state: State<'_, SharedAppState>,
 ) -> Result<Vec<SavedProjectMeta>, String> {
     let st = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || delete_saved_project_in_state(&st, &project_id))
-        .await
-        .map_err(|e| format!("删除已保存工程任务异常: {}", e))?
+    let (remaining, cleared_active) = tauri::async_runtime::spawn_blocking(move || {
+        delete_saved_project_in_state_with_active_flag(&st, &project_id)
+    })
+    .await
+    .map_err(|e| format!("删除已保存工程任务异常: {}", e))??;
+
+    let _ = app.emit("skyduet://projects-updated", &remaining);
+    if cleared_active {
+        let _ = app.emit(
+            "skyduet://project-updated",
+            Option::<ProjectAnalysisResponse>::None,
+        );
+    }
+    Ok(remaining)
 }
 
 #[tauri::command]
 async fn toggle_project_favorite(
+    app: AppHandle,
     project_id: String,
     state: State<'_, SharedAppState>,
 ) -> Result<Vec<SavedProjectMeta>, String> {
     let store = Arc::clone(&state.project_store);
-    tauri::async_runtime::spawn_blocking(move || {
+    let projects = tauri::async_runtime::spawn_blocking(move || {
         store
             .toggle_favorite(&project_id)
             .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| format!("切换工程收藏状态任务异常: {}", e))?
+    .map_err(|e| format!("切换工程收藏状态任务异常: {}", e))??;
+
+    let _ = app.emit("skyduet://projects-updated", &projects);
+    Ok(projects)
+}
+
+#[tauri::command]
+async fn toggle_song_favorite(
+    app: AppHandle,
+    song_id: String,
+    state: State<'_, SharedAppState>,
+) -> Result<Vec<SavedProjectMeta>, String> {
+    let store = Arc::clone(&state.project_store);
+    let projects = tauri::async_runtime::spawn_blocking(move || {
+        store
+            .toggle_song_favorite(&song_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("切换歌曲收藏状态任务异常: {}", e))??;
+
+    let _ = app.emit("skyduet://projects-updated", &projects);
+    Ok(projects)
+}
+
+fn rename_song_in_state(
+    state: &SharedAppState,
+    song_id: &str,
+    new_song_title: &str,
+) -> Result<RenameProjectResponse, String> {
+    let (updated_projects, projects) = state
+        .project_store
+        .rename_song(song_id, new_song_title)
+        .map_err(|e| e.to_string())?;
+
+    let active_id = state
+        .active_project_id
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone();
+
+    let matching_active = active_id
+        .as_deref()
+        .and_then(|aid| updated_projects.into_iter().find(|(pid, _)| pid == aid));
+
+    let active_analysis = if let Some((aid, updated_proj)) = matching_active {
+        let analysis = build_project_analysis(updated_proj, state)?;
+        let id_guard = state.active_project_id.lock().map_err(|e| e.to_string())?;
+        if id_guard.as_deref() == Some(aid.as_str()) {
+            let mut proj_guard = state.active_project.lock().map_err(|e| e.to_string())?;
+            let mut analysis_guard = state.active_analysis.lock().map_err(|e| e.to_string())?;
+            *proj_guard = Some(analysis.project.clone());
+            *analysis_guard = Some(analysis.clone());
+            Some(analysis)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(RenameProjectResponse {
+        projects,
+        active_analysis,
+    })
+}
+
+#[tauri::command]
+async fn rename_song(
+    app: AppHandle,
+    song_id: String,
+    new_song_title: String,
+    state: State<'_, SharedAppState>,
+) -> Result<RenameProjectResponse, String> {
+    let st = state.inner().clone();
+    let resp = tauri::async_runtime::spawn_blocking(move || {
+        let resp = rename_song_in_state(&st, &song_id, &new_song_title)?;
+        st.logger.info(&format!(
+            "Renamed song '{}' -> '{}' (active={})",
+            song_id,
+            new_song_title.trim(),
+            resp.active_analysis.is_some()
+        ));
+        Ok::<RenameProjectResponse, String>(resp)
+    })
+    .await
+    .map_err(|e| format!("重命名歌曲任务异常: {}", e))??;
+
+    let _ = app.emit("skyduet://projects-updated", &resp.projects);
+    if let Some(ref analysis) = resp.active_analysis {
+        let _ = app.emit("skyduet://project-updated", analysis);
+    }
+
+    Ok(resp)
+}
+
+fn update_arrangement_meta_in_state(
+    state: &SharedAppState,
+    project_id: &str,
+    update: ArrangementMetaUpdate,
+) -> Result<RenameProjectResponse, String> {
+    let (updated_project, updated_meta, projects) = state
+        .project_store
+        .update_arrangement_meta(project_id, update)
+        .map_err(|e| e.to_string())?;
+
+    let is_active = state
+        .active_project_id
+        .lock()
+        .map_err(|e| e.to_string())?
+        .as_deref()
+        == Some(updated_meta.id.as_str());
+
+    let active_analysis = if is_active {
+        let analysis = build_project_analysis(updated_project, state)?;
+        let id_guard = state.active_project_id.lock().map_err(|e| e.to_string())?;
+        if id_guard.as_deref() == Some(updated_meta.id.as_str()) {
+            let mut proj_guard = state.active_project.lock().map_err(|e| e.to_string())?;
+            let mut analysis_guard = state.active_analysis.lock().map_err(|e| e.to_string())?;
+            *proj_guard = Some(analysis.project.clone());
+            *analysis_guard = Some(analysis.clone());
+            Some(analysis)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(RenameProjectResponse {
+        projects,
+        active_analysis,
+    })
+}
+
+#[tauri::command]
+async fn update_arrangement_meta(
+    app: AppHandle,
+    project_id: String,
+    update: ArrangementMetaUpdate,
+    state: State<'_, SharedAppState>,
+) -> Result<RenameProjectResponse, String> {
+    let st = state.inner().clone();
+    let resp = tauri::async_runtime::spawn_blocking(move || {
+        let resp = update_arrangement_meta_in_state(&st, &project_id, update)?;
+        st.logger.info(&format!(
+            "Updated arrangement metadata for '{}' (active={})",
+            project_id,
+            resp.active_analysis.is_some()
+        ));
+        Ok::<RenameProjectResponse, String>(resp)
+    })
+    .await
+    .map_err(|e| format!("更新编曲版本信息任务异常: {}", e))??;
+
+    let _ = app.emit("skyduet://projects-updated", &resp.projects);
+    if let Some(ref analysis) = resp.active_analysis {
+        let _ = app.emit("skyduet://project-updated", analysis);
+    }
+
+    Ok(resp)
 }
 
 fn rename_saved_project_in_state_inner<F>(
@@ -2178,6 +2354,7 @@ async fn rename_saved_project(
     .await
     .map_err(|e| format!("重命名已保存工程任务异常: {}", e))??;
 
+    let _ = app.emit("skyduet://projects-updated", &resp.projects);
     if let Some(ref analysis) = resp.active_analysis {
         let _ = app.emit("skyduet://project-updated", analysis);
     }
@@ -2846,19 +3023,13 @@ fn build_project_analysis(
 
     let drum_profiles = state.drum_profile_store.load_profiles().unwrap_or_default();
 
-    // Stamp current Schema v1.2, materialize effective scene_mode, and keep legacy play_mode
-    // synchronized with materialized_scene so downstream consumers (OverlayView / App / storage)
-    // never diverge on externally edited .skyduet files (until #77 removes PlayMode completely).
+    // Stamp current Schema v1.2 and materialize effective scene_mode so saved files are
+    // self-describing and contain zero legacy `playMode`.
     let materialized_scene = project.effective_scene_mode();
     project.schema_version = SCHEMA_VERSION.to_string();
     if project.duet_clip.scene_mode.is_none() {
         project.duet_clip.scene_mode = Some(materialized_scene);
     }
-    project.play_mode = if materialized_scene == ClipSceneMode::FullSong {
-        PlayMode::Solo
-    } else {
-        PlayMode::Duet
-    };
     sync_active_clip_slot(&mut project);
 
     let key_info = find_optimal_major_key(&project.tracks);
@@ -4875,7 +5046,10 @@ pub fn run() {
             load_saved_project,
             delete_saved_project,
             toggle_project_favorite,
+            toggle_song_favorite,
             rename_saved_project,
+            rename_song,
+            update_arrangement_meta,
             export_active_project_json,
             get_active_project_path,
             reload_active_project_from_disk,
@@ -4900,6 +5074,13 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn delete_saved_project_in_state(
+        state: &SharedAppState,
+        project_id: &str,
+    ) -> Result<Vec<SavedProjectMeta>, String> {
+        delete_saved_project_in_state_with_active_flag(state, project_id).map(|(rem, _)| rem)
+    }
 
     fn now_epoch_millis() -> u128 {
         std::time::SystemTime::now()
@@ -5171,7 +5352,7 @@ mod tests {
     #[test]
     fn test_single_track_solo_project_skips_mixdown_and_preserves_sustain() {
         use skyduet_core::model::{
-            AccidentalPolicy, DuetClip, MappingMode, PlayMode, ProjectMeta, SourceKind, SourceNote,
+            AccidentalPolicy, DuetClip, MappingMode, ProjectMeta, SourceKind, SourceNote,
             TrackMapping, TrackRole, TuningConfig, SCHEMA_VERSION,
         };
 
@@ -5229,12 +5410,11 @@ mod tests {
                 artist: None,
                 arrangement_label: None,
             },
-            play_mode: PlayMode::Solo,
             tuning: TuningConfig {
                 target_key: 0,
                 accidental_policy: AccidentalPolicy::NearestDiatonic,
             },
-            duet_clip: DuetClip::default_for_duration(2500),
+            duet_clip: DuetClip::full_song_for_duration(2500),
             tracks: vec![violin_track.clone()],
         };
 
@@ -8100,8 +8280,8 @@ mod tests {
     #[test]
     fn test_build_project_analysis_drives_clipping_by_effective_scene_mode_issue_76() {
         use skyduet_core::model::{
-            AccidentalPolicy, ClipRange, DuetClip, PlayMode, ProjectMeta, SourceKind, SourceNote,
-            TrackMapping, TrackRole, TuningConfig, HARMONY_HALL_LIMIT_MS, SHARED_MEMORY_LIMIT_MS,
+            ClipRange, SourceKind, SourceNote, TrackMapping, TrackRole, HARMONY_HALL_LIMIT_MS,
+            SHARED_MEMORY_LIMIT_MS,
         };
 
         let dir = std::env::temp_dir().join(format!(
@@ -8154,74 +8334,45 @@ mod tests {
             ],
         };
 
-        // 1. Legacy v1.1 Solo (scene_mode: None, stale 0..55s clip) -> FullSong, MUST NOT truncate 130s note!
-        let legacy_solo = SkyDuetProject {
-            schema_version: "1.1".to_string(),
-            meta: ProjectMeta {
-                title: "Legacy Solo Long".to_string(),
-                source_type: "midi".to_string(),
-                bpm: 120.0,
-                duration_ms: 140_000,
-                song_id: None,
-                song_title: None,
-                artist: None,
-                arrangement_label: None,
+        // 1. Legacy v1.1 Solo JSON (playMode: "solo", scene_mode: None, stale 0..55s clip)
+        //    deserializes via edge migration to FullSong and MUST NOT truncate 130s note!
+        let legacy_solo_json = serde_json::json!({
+            "schemaVersion": "1.1",
+            "meta": { "title": "Legacy Solo Long", "sourceType": "midi", "bpm": 120.0, "durationMs": 140_000 },
+            "playMode": "solo",
+            "tuning": { "targetKey": 0, "accidentalPolicy": "nearest_diatonic" },
+            "duetClip": {
+                "maxLimitMs": 60_000, "leadBufferMs": 2_000, "tailBufferMs": 3_000,
+                "startMs": 0, "endMs": 55_000
             },
-            play_mode: PlayMode::Solo,
-            tuning: TuningConfig {
-                target_key: 0,
-                accidental_policy: AccidentalPolicy::NearestDiatonic,
-            },
-            duet_clip: DuetClip {
-                max_limit_ms: 60_000,
-                lead_buffer_ms: 2_000,
-                tail_buffer_ms: 3_000,
-                start_ms: 0,
-                end_ms: 55_000,
-                scene_mode: None,
-                shared_memory_clip: None,
-                harmony_hall_clip: None,
-            },
-            tracks: vec![make_track("t1")],
-        };
+            "tracks": [make_track("t1")]
+        });
+        let legacy_solo: SkyDuetProject = serde_json::from_value(legacy_solo_json).unwrap();
         let solo_res = build_project_analysis(legacy_solo, &state).expect("analyze legacy solo");
         assert_eq!(solo_res.project.schema_version, "1.2");
+        assert_eq!(
+            solo_res.project.effective_scene_mode(),
+            ClipSceneMode::FullSong
+        );
         assert_eq!(solo_res.mapped_tracks[0].mapped_notes, 3);
         assert_eq!(
             solo_res.mapped_tracks[0].events.last().unwrap().time_ms,
             130_000
         );
 
-        // 2. Legacy v1.1 Duet (scene_mode: None, 40s..95s) -> Custom, preserves 60s range & excludes 0ms and 130s!
-        let legacy_duet = SkyDuetProject {
-            schema_version: "1.1".to_string(),
-            meta: ProjectMeta {
-                title: "Legacy Duet 60s".to_string(),
-                source_type: "midi".to_string(),
-                bpm: 120.0,
-                duration_ms: 140_000,
-                song_id: None,
-                song_title: None,
-                artist: None,
-                arrangement_label: None,
+        // 2. Legacy v1.1 Duet JSON (playMode: "duet", 40s..95s) -> Custom, preserves 60s range & excludes 0ms and 130s!
+        let legacy_duet_json = serde_json::json!({
+            "schemaVersion": "1.1",
+            "meta": { "title": "Legacy Duet 60s", "sourceType": "midi", "bpm": 120.0, "durationMs": 140_000 },
+            "playMode": "duet",
+            "tuning": { "targetKey": 0, "accidentalPolicy": "nearest_diatonic" },
+            "duetClip": {
+                "maxLimitMs": 60_000, "leadBufferMs": 2_000, "tailBufferMs": 3_000,
+                "startMs": 40_000, "endMs": 95_000
             },
-            play_mode: PlayMode::Duet,
-            tuning: TuningConfig {
-                target_key: 0,
-                accidental_policy: AccidentalPolicy::NearestDiatonic,
-            },
-            duet_clip: DuetClip {
-                max_limit_ms: 60_000,
-                lead_buffer_ms: 2_000,
-                tail_buffer_ms: 3_000,
-                start_ms: 40_000,
-                end_ms: 95_000,
-                scene_mode: None,
-                shared_memory_clip: None,
-                harmony_hall_clip: None,
-            },
-            tracks: vec![make_track("t1"), make_track("t2")],
-        };
+            "tracks": [make_track("t1"), make_track("t2")]
+        });
+        let legacy_duet: SkyDuetProject = serde_json::from_value(legacy_duet_json).unwrap();
         let duet_res = build_project_analysis(legacy_duet, &state).expect("analyze legacy duet");
         assert_eq!(
             duet_res.project.effective_scene_mode(),
@@ -8266,30 +8417,70 @@ mod tests {
         assert_eq!(sm_res.project.duet_clip.end_ms, 120_000);
         assert!(sm_res.project.duet_clip.harmony_hall_clip.is_some());
 
-        // 4. Externally edited v1.2 mismatch (sceneMode=shared_memory with stale playMode=solo,
-        //    and reverse sceneMode=full_song with stale playMode=duet) must sync play_mode cleanly
-        let mut mismatch_to_duet = sm_res.project.clone();
-        mismatch_to_duet.play_mode = PlayMode::Solo;
-        mismatch_to_duet.duet_clip.scene_mode = Some(ClipSceneMode::SharedMemory);
-        let synced_duet =
-            build_project_analysis(mismatch_to_duet, &state).expect("sync mismatch to duet");
-        assert_eq!(synced_duet.project.play_mode, PlayMode::Duet);
+        // Switching to FullSong unclips all 3 notes
+        let mut back_full = sm_res.project;
+        back_full.duet_clip.scene_mode = Some(ClipSceneMode::FullSong);
+        let full_res = build_project_analysis(back_full, &state).expect("analyze full song");
         assert_eq!(
-            synced_duet.project.effective_scene_mode(),
-            ClipSceneMode::SharedMemory
-        );
-
-        let mut mismatch_to_solo = synced_duet.project;
-        mismatch_to_solo.play_mode = PlayMode::Duet;
-        mismatch_to_solo.duet_clip.scene_mode = Some(ClipSceneMode::FullSong);
-        let synced_solo =
-            build_project_analysis(mismatch_to_solo, &state).expect("sync mismatch to solo");
-        assert_eq!(synced_solo.project.play_mode, PlayMode::Solo);
-        assert_eq!(
-            synced_solo.project.effective_scene_mode(),
+            full_res.project.effective_scene_mode(),
             ClipSceneMode::FullSong
         );
-        assert_eq!(synced_solo.mapped_tracks[0].mapped_notes, 3);
+        assert_eq!(full_res.mapped_tracks[0].mapped_notes, 3);
+
+        // 4. Song-level rename & arrangement meta update synchronize active state cleanly (#77)
+        let saved_a = analyze_project_for_state(
+            full_res.project.clone(),
+            Some("song_ver_a".to_string()),
+            &state,
+        )
+        .expect("save ver a");
+        assert_eq!(saved_a.project.meta.title, "Legacy Duet 60s");
+        let _saved_b =
+            analyze_project_for_state(full_res.project, Some("song_ver_b".to_string()), &state)
+                .expect("save ver b");
+
+        // Group song_ver_b (currently active) into song_ver_a and set arrangement label
+        let meta_resp = update_arrangement_meta_in_state(
+            &state,
+            "song_ver_b",
+            ArrangementMetaUpdate {
+                song_id: Some("song_ver_a".to_string()),
+                song_title: None,
+                arrangement_label: Some(Some("音乐厅 60s".to_string())),
+            },
+        )
+        .expect("group active arrangement");
+        assert!(meta_resp.active_analysis.is_some());
+        assert_eq!(
+            meta_resp
+                .active_analysis
+                .as_ref()
+                .unwrap()
+                .project
+                .meta
+                .arrangement_label
+                .as_deref(),
+            Some("音乐厅 60s")
+        );
+
+        // Rename song updates both versions on disk and synchronizes active_analysis
+        let rename_resp =
+            rename_song_in_state(&state, "song_ver_a", "晨岛终章").expect("rename song");
+        assert!(rename_resp.active_analysis.is_some());
+        assert_eq!(
+            rename_resp
+                .active_analysis
+                .as_ref()
+                .unwrap()
+                .project
+                .meta
+                .title,
+            "晨岛终章"
+        );
+        assert!(rename_resp
+            .projects
+            .iter()
+            .all(|m| m.song_id == "song_ver_a" && m.song_title == "晨岛终章"));
 
         let _ = fs::remove_dir_all(&dir);
     }

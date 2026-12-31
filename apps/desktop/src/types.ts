@@ -1,4 +1,3 @@
-export type PlayMode = "solo" | "duet";
 export type ClipSceneMode =
   | "full_song"
   | "shared_memory"
@@ -41,13 +40,23 @@ export type HotkeyAction =
   | "prev_track"
   | "next_track";
 
+export interface ArrangementMetaUpdate {
+  songId?: string;
+  songTitle?: string;
+  arrangementLabel?: string | null;
+}
+
 export interface SavedProjectMeta {
   id: string;
   title: string;
+  songId: string;
+  songTitle: string;
+  artist?: string;
+  arrangementLabel?: string;
+  primaryInstruments: string[];
   sourceType: string;
   durationMs: number;
   trackCount: number;
-  playMode: PlayMode;
   bestKeyName: string;
   favorite: boolean;
   updatedAtMs: number;
@@ -339,7 +348,6 @@ export interface SkyDuetProject {
     artist?: string;
     arrangementLabel?: string;
   };
-  playMode: PlayMode;
   tuning: {
     targetKey: number;
     accidentalPolicy: AccidentalPolicy;
@@ -349,14 +357,19 @@ export interface SkyDuetProject {
 }
 
 /**
- * Resolves the effective clip scene mode for v1.2 and legacy v1.0/v1.1 projects
- * lacking `duetClip.sceneMode` (mirrors `SkyDuetProject::effective_scene_mode` in Rust).
+ * Resolves the effective clip scene mode for v1.2 projects
+ * (mirrors `SkyDuetProject::effective_scene_mode` in Rust).
  */
 export function getEffectiveSceneMode(project: SkyDuetProject): ClipSceneMode {
   if (project.duetClip.sceneMode) {
     return project.duetClip.sceneMode;
   }
-  return project.playMode === "solo" ? "full_song" : "custom";
+  if (project.tracks.length > 1) {
+    return project.duetClip.maxLimitMs === SHARED_MEMORY_LIMIT_MS
+      ? "shared_memory"
+      : "custom";
+  }
+  return "full_song";
 }
 
 /**

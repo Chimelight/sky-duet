@@ -11,9 +11,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../lib/i18n";
 import {
   SOLO_MIXDOWN_TRACK_ID,
+  type ClipSceneMode,
   type HotkeyAction,
   type InstrumentProfile,
-  type PlayMode,
   type ProjectAnalysisResponse,
   type TrackMappingReport,
 } from "../../types";
@@ -81,7 +81,10 @@ vi.mock("../../lib/bridge", () => ({
   duplicateTrack: vi.fn(),
   mergeTracks: vi.fn(),
   toggleProjectFavorite: vi.fn(),
+  toggleSongFavorite: vi.fn(),
   renameSavedProject: vi.fn(),
+  renameSong: vi.fn(),
+  updateArrangementMeta: vi.fn(),
   deleteSavedProject: vi.fn(),
   reloadActiveProjectFromDisk: vi.fn(),
   exportActiveProjectJson: vi.fn(),
@@ -113,6 +116,7 @@ vi.mock("../../lib/bridge", () => ({
   prepareDiagnosticIssueDraft: vi.fn(),
   openExternalUrl: vi.fn(),
   onProjectUpdated: vi.fn().mockResolvedValue(() => {}),
+  onProjectsUpdated: vi.fn().mockResolvedValue(() => {}),
   onSettingsUpdated: vi.fn().mockResolvedValue(() => {}),
   onInstrumentsUpdated: vi.fn().mockResolvedValue(() => {}),
   onInstrumentIconsUpdated: vi.fn().mockResolvedValue(() => {}),
@@ -185,7 +189,9 @@ function makeReport(
   };
 }
 
-function makeThreeTrackAnalysis(playMode: PlayMode): ProjectAnalysisResponse {
+function makeThreeTrackAnalysis(
+  sceneMode: ClipSceneMode
+): ProjectAnalysisResponse {
   const track1Report = makeReport(
     "track_1",
     "Vocals Melody",
@@ -221,24 +227,24 @@ function makeThreeTrackAnalysis(playMode: PlayMode): ProjectAnalysisResponse {
 
   return {
     project: {
-      schemaVersion: "1.0.0",
+      schemaVersion: "1.2",
       meta: {
         title: "星河三轨独奏曲",
         sourceType: "midi",
         bpm: 118,
         durationMs: 180_000,
       },
-      playMode,
       tuning: {
         targetKey: 5,
         accidentalPolicy: "nearest_diatonic",
       },
       duetClip: {
-        maxLimitMs: 60_000,
+        maxLimitMs: 120_000,
         leadBufferMs: 1_000,
         tailBufferMs: 1_000,
         startMs: 0,
-        endMs: 58_000,
+        endMs: sceneMode === "full_song" ? 180_000 : 118_000,
+        sceneMode,
       },
       tracks: [
         {
@@ -301,7 +307,7 @@ function makeThreeTrackAnalysis(playMode: PlayMode): ProjectAnalysisResponse {
 }
 
 function makeSingleTrackSoloAnalysis(): ProjectAnalysisResponse {
-  const full = makeThreeTrackAnalysis("solo");
+  const full = makeThreeTrackAnalysis("full_song");
   return {
     ...full,
     project: {
@@ -309,6 +315,7 @@ function makeSingleTrackSoloAnalysis(): ProjectAnalysisResponse {
       tracks: [full.project.tracks[0]],
     },
     mappedTracks: [full.mappedTracks[0]],
+    soloMixdownReport: undefined,
   };
 }
 
@@ -347,8 +354,8 @@ describe("Public Solo mode track selection (GitHub Issue #37)", () => {
     window.history.replaceState({}, "", `/${originalSearch}`);
   });
 
-  it("renders Full-Track Mixdown plus all individual tracks with Solo tags, hides Duet tags and overdub checkbox, and keeps Offset controls", () => {
-    const analysis = makeThreeTrackAnalysis("solo");
+  it("renders Full-Track Mixdown plus all individual multi-track controls orthogonally in full_song mode and keeps Offset controls", () => {
+    const analysis = makeThreeTrackAnalysis("full_song");
 
     render(
       <I18nProvider localeMode="zh-CN">
@@ -376,43 +383,39 @@ describe("Public Solo mode track selection (GitHub Issue #37)", () => {
       </I18nProvider>
     );
 
-    // (a) Mixdown option rendered first with [合轴], 全轨合轴独奏, 合轴
+    // (a) Mixdown option rendered first with [合轴], 全轨合轴独奏, 合轴 and selected by default in full_song
     const mixdownBtn = screen.getByTestId("overlay-track-solo-mixdown");
     expect(mixdownBtn).toHaveTextContent("[合轴]");
     expect(mixdownBtn).toHaveTextContent("全轨合轴独奏");
     expect(mixdownBtn).toHaveTextContent("合轴");
     expect(mixdownBtn).toHaveAttribute("aria-pressed", "true");
 
-    // All 3 individual tracks rendered with [单轨] and 完整单轨
+    // All 3 individual tracks remain available for orthogonal overdubbing (no playMode wall)
     const track1Btn = screen.getByTestId("overlay-track-track_1");
     const track2Btn = screen.getByTestId("overlay-track-track_2");
     const track3Btn = screen.getByTestId("overlay-track-track_3");
 
-    for (const [btn, name, instName] of [
-      [track1Btn, "Vocals Melody", "常规钢琴"],
-      [track2Btn, "Harp Harmony", "竖琴"],
-      [track3Btn, "Percussion Drums", "常规手鼓"],
-    ] as const) {
-      expect(btn).toHaveTextContent("[单轨]");
-      expect(btn).toHaveTextContent(name);
-      expect(btn).toHaveTextContent(instName);
-      expect(btn).toHaveTextContent("完整单轨");
-    }
+    expect(track1Btn).toHaveTextContent("[基准1]");
+    expect(track1Btn).toHaveTextContent("Vocals Melody");
+    expect(track1Btn).toHaveTextContent("常规钢琴");
+    expect(track2Btn).toHaveTextContent("[录2]");
+    expect(track2Btn).toHaveTextContent("Harp Harmony");
+    expect(track2Btn).toHaveTextContent("竖琴");
+    expect(track3Btn).toHaveTextContent("[录3]");
+    expect(track3Btn).toHaveTextContent("Percussion Drums");
+    expect(track3Btn).toHaveTextContent("常规手鼓");
 
-    // No Duet-specific tags or armCheckbox in Solo mode
-    expect(screen.queryByText("[基准1]")).not.toBeInTheDocument();
-    expect(screen.queryByText("[录2]")).not.toBeInTheDocument();
-    expect(screen.queryByText("音频对拍")).not.toBeInTheDocument();
+    // Multi-track projects always expose overdub audio sync option regardless of sceneMode
     expect(
-      screen.queryByTestId("overlay-arm-checkbox-label")
-    ).not.toBeInTheDocument();
+      screen.getByTestId("overlay-arm-checkbox-label")
+    ).toBeInTheDocument();
 
     // Offset -5 / +5 controls stay visible
     expect(screen.getByText("-5")).toBeInTheDocument();
     expect(screen.getByText("+5")).toBeInTheDocument();
   });
 
-  it("omits redundant mixdown entry when Solo mode project has only 1 track", () => {
+  it("omits redundant mixdown entry and audio sync checkbox when project has only 1 track", () => {
     render(
       <I18nProvider localeMode="zh-CN">
         <OverlayView
@@ -436,19 +439,22 @@ describe("Public Solo mode track selection (GitHub Issue #37)", () => {
     expect(
       screen.queryByTestId("overlay-track-solo-mixdown")
     ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("overlay-arm-checkbox-label")
+    ).not.toBeInTheDocument();
     const onlyTrack = screen.getByTestId("overlay-track-track_1");
     expect(onlyTrack).toHaveTextContent("[单轨]");
     expect(onlyTrack).toHaveTextContent("Vocals Melody");
     expect(onlyTrack).toHaveAttribute("aria-pressed", "true");
   });
 
-  it("starts with SOLO_MIXDOWN_TRACK_ID by default and switches to individual full-length tracks with updated mini-bar subtitle", async () => {
+  it("starts with SOLO_MIXDOWN_TRACK_ID by default in full_song and switches to individual tracks with updated mini-bar subtitle", async () => {
     const onStartTrack = vi.fn().mockResolvedValue(undefined);
 
     render(
       <I18nProvider localeMode="zh-CN">
         <OverlayView
-          analysis={makeThreeTrackAnalysis("solo")}
+          analysis={makeThreeTrackAnalysis("full_song")}
           activeProjectId="proj_solo"
           instruments={SAMPLE_INSTRUMENTS}
           settings={OVERLAY_SETTINGS}
@@ -484,7 +490,7 @@ describe("Public Solo mode track selection (GitHub Issue #37)", () => {
       });
     });
 
-    // (c) Clicking individual track Vocals Melody updates mini-bar and plays track_1
+    // (c) Clicking anchor track Vocals Melody updates mini-bar and plays track_1 immediately
     fireEvent.click(screen.getByTestId("overlay-track-track_1"));
     expect(screen.getByTestId("overlay-mini-subtitle")).toHaveTextContent(
       "Vocals Melody · 常规钢琴"
@@ -508,7 +514,7 @@ describe("Public Solo mode track selection (GitHub Issue #37)", () => {
       });
     });
 
-    // Selecting Percussion Drums (track_3) also works and keeps armedAudioSync false
+    // Selecting non-anchor Percussion Drums (track_3) arms audio sync when checkbox is enabled
     fireEvent.click(screen.getByTestId("overlay-track-track_3"));
     expect(screen.getByTestId("overlay-mini-subtitle")).toHaveTextContent(
       "Percussion Drums · 常规手鼓"
@@ -519,7 +525,7 @@ describe("Public Solo mode track selection (GitHub Issue #37)", () => {
       expect(onStartTrack).toHaveBeenLastCalledWith({
         trackId: "track_3",
         speed: 1.0,
-        armedAudioSync: false,
+        armedAudioSync: true,
       });
     });
   });
@@ -528,7 +534,7 @@ describe("Public Solo mode track selection (GitHub Issue #37)", () => {
     render(
       <I18nProvider localeMode="zh-CN">
         <OverlayView
-          analysis={makeThreeTrackAnalysis("solo")}
+          analysis={makeThreeTrackAnalysis("full_song")}
           activeProjectId="proj_solo"
           instruments={SAMPLE_INSTRUMENTS}
           settings={OVERLAY_SETTINGS}
@@ -596,16 +602,17 @@ describe("Public Solo mode track selection (GitHub Issue #37)", () => {
     );
   });
 
-  it("falls back to tracks[0] when switching from Solo (with mixdown selected) to Duet, and preserves explicit track when switching Duet to Solo", async () => {
+  it("defaults to track_1 on shared_memory project load while keeping solo mixdown orthogonally available, and preserves explicit track across sceneMode edits", async () => {
     const onStartTrack = vi.fn().mockResolvedValue(undefined);
-    const soloAnalysis = makeThreeTrackAnalysis("solo");
-    const duetAnalysis = makeThreeTrackAnalysis("duet");
+    const fullSongAnalysis = makeThreeTrackAnalysis("full_song");
+    const clipAnalysis = makeThreeTrackAnalysis("shared_memory");
 
+    // Opening a shared_memory multi-track project defaults to anchor track_1
     const { rerender } = render(
       <I18nProvider localeMode="zh-CN">
         <OverlayView
-          analysis={soloAnalysis}
-          activeProjectId="proj_mode_switch"
+          analysis={clipAnalysis}
+          activeProjectId="proj_clip"
           instruments={SAMPLE_INSTRUMENTS}
           settings={OVERLAY_SETTINGS}
           snapshot={IDLE_SNAPSHOT}
@@ -621,36 +628,10 @@ describe("Public Solo mode track selection (GitHub Issue #37)", () => {
       </I18nProvider>
     );
 
-    // Selected SOLO_MIXDOWN_TRACK_ID in Solo mode
     expect(screen.getByTestId("overlay-track-solo-mixdown")).toHaveAttribute(
       "aria-pressed",
-      "true"
+      "false"
     );
-
-    // Switch to Duet mode -> mixdown hidden, falls back to tracks[0] (track_1), Duet controls appear
-    rerender(
-      <I18nProvider localeMode="zh-CN">
-        <OverlayView
-          analysis={duetAnalysis}
-          activeProjectId="proj_mode_switch"
-          instruments={SAMPLE_INSTRUMENTS}
-          settings={OVERLAY_SETTINGS}
-          snapshot={IDLE_SNAPSHOT}
-          isStandaloneWindow={false}
-          enableGlobalHotkeys={false}
-          onCloseOverlay={vi.fn()}
-          onCalibrateKey={vi.fn()}
-          onStartTrack={onStartTrack}
-          onTogglePause={vi.fn().mockResolvedValue(undefined)}
-          onEmergencyStop={vi.fn().mockResolvedValue(undefined)}
-          onChangeOffset={vi.fn().mockResolvedValue(undefined)}
-        />
-      </I18nProvider>
-    );
-
-    expect(
-      screen.queryByTestId("overlay-track-solo-mixdown")
-    ).not.toBeInTheDocument();
     expect(screen.getByTestId("overlay-track-track_1")).toHaveAttribute(
       "aria-pressed",
       "true"
@@ -672,7 +653,7 @@ describe("Public Solo mode track selection (GitHub Issue #37)", () => {
       });
     });
 
-    // User selects track_2 in Duet, then switches back to Solo -> keeps track_2 selected
+    // User selects track_2, then switches sceneMode to full_song on same project -> preserves track_2
     fireEvent.click(screen.getByTestId("overlay-track-track_2"));
     expect(screen.getByTestId("overlay-track-track_2")).toHaveAttribute(
       "aria-pressed",
@@ -682,8 +663,8 @@ describe("Public Solo mode track selection (GitHub Issue #37)", () => {
     rerender(
       <I18nProvider localeMode="zh-CN">
         <OverlayView
-          analysis={soloAnalysis}
-          activeProjectId="proj_mode_switch"
+          analysis={fullSongAnalysis}
+          activeProjectId="proj_clip"
           instruments={SAMPLE_INSTRUMENTS}
           settings={OVERLAY_SETTINGS}
           snapshot={IDLE_SNAPSHOT}
@@ -712,8 +693,8 @@ describe("Public Solo mode track selection (GitHub Issue #37)", () => {
     );
   });
 
-  it("routes App handleStartTrack to soloMixdownReport for SOLO_MIXDOWN_TRACK_ID and mappedTracks[i] for individual tracks in Solo mode", async () => {
-    const soloAnalysis = makeThreeTrackAnalysis("solo");
+  it("routes App handleStartTrack to soloMixdownReport for SOLO_MIXDOWN_TRACK_ID and mappedTracks[i] for individual tracks", async () => {
+    const soloAnalysis = makeThreeTrackAnalysis("full_song");
     bridgeMocks.getActiveAnalysis.mockResolvedValue(soloAnalysis);
     bridgeMocks.getActiveProjectPath.mockResolvedValue(
       "C:/skyduet/projects/proj_solo.skyduet"
@@ -738,7 +719,7 @@ describe("Public Solo mode track selection (GitHub Issue #37)", () => {
       armedAudioSync: false,
     });
 
-    // 2. Select Vocals Melody (track_1) -> sends mappedTracks[0] (full-length Vocals Melody report)
+    // 2. Select Vocals Melody (track_1 anchor) -> sends mappedTracks[0] with armedAudioSync: false
     fireEvent.click(screen.getByTestId("overlay-track-track_1"));
     fireEvent.click(screen.getByTestId("overlay-primary-play-btn"));
     await waitFor(() => {
@@ -750,7 +731,7 @@ describe("Public Solo mode track selection (GitHub Issue #37)", () => {
       armedAudioSync: false,
     });
 
-    // 3. Select Percussion Drums (track_3) -> sends mappedTracks[2] (full-length 8-key drum report)
+    // 3. Select Percussion Drums (track_3 non-anchor) -> sends mappedTracks[2] with armedAudioSync: true
     fireEvent.click(screen.getByTestId("overlay-track-track_3"));
     fireEvent.click(screen.getByTestId("overlay-primary-play-btn"));
     await waitFor(() => {
@@ -759,7 +740,7 @@ describe("Public Solo mode track selection (GitHub Issue #37)", () => {
     expect(bridgeMocks.startPlayback.mock.calls[2][0]).toMatchObject({
       report: soloAnalysis.mappedTracks[2],
       speed: 1.0,
-      armedAudioSync: false,
+      armedAudioSync: true,
     });
   });
 });

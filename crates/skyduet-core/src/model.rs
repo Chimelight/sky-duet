@@ -21,29 +21,86 @@ pub const KEY_NAMES: [&str; 12] = [
     "C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B",
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SkyDuetProject {
     pub schema_version: String,
     pub meta: ProjectMeta,
-    pub play_mode: PlayMode,
     pub tuning: TuningConfig,
     pub duet_clip: DuetClip,
     pub tracks: Vec<Track>,
 }
 
+/// Edge read-time migration DTO for `SkyDuetProject`: accepts legacy v1.0/v1.1 `"playMode"`
+/// during deserialization only, translates it once into `duet_clip.scene_mode`, and discards
+/// `"playMode"` so the core model and newly written v1.2 JSON remain completely free of it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSkyDuetProject {
+    schema_version: String,
+    meta: ProjectMeta,
+    #[serde(default)]
+    play_mode: Option<String>,
+    tuning: TuningConfig,
+    duet_clip: DuetClip,
+    tracks: Vec<Track>,
+}
+
+impl<'de> Deserialize<'de> for SkyDuetProject {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let mut raw = RawSkyDuetProject::deserialize(deserializer)?;
+        if raw.duet_clip.scene_mode.is_none() {
+            let legacy_mode = raw
+                .play_mode
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase());
+            raw.duet_clip.scene_mode = Some(match legacy_mode.as_deref() {
+                Some("solo") => ClipSceneMode::FullSong,
+                Some("duet") => ClipSceneMode::Custom,
+                _ => raw.duet_clip.effective_scene_mode(raw.tracks.len()),
+            });
+        }
+        Ok(Self {
+            schema_version: raw.schema_version,
+            meta: raw.meta,
+            tuning: raw.tuning,
+            duet_clip: raw.duet_clip,
+            tracks: raw.tracks,
+        })
+    }
+}
+
 impl SkyDuetProject {
-    /// Resolves the authoritative clip scene mode for this project, providing lossless
-    /// backward compatibility for legacy v1.0/v1.1 `.skyduet` files lacking `sceneMode`:
-    /// - Legacy `PlayMode::Solo` -> `ClipSceneMode::FullSong` (never silently truncates)
-    /// - Legacy `PlayMode::Duet` -> `ClipSceneMode::Custom` (preserves existing 60s window)
+    /// Resolves the authoritative clip scene mode for this project.
     pub fn effective_scene_mode(&self) -> ClipSceneMode {
-        self.duet_clip.effective_scene_mode(self.play_mode)
+        self.duet_clip.effective_scene_mode(self.tracks.len())
     }
 
     /// Counts non-muted tracks that participate in playback/recording.
     pub fn active_track_count(&self) -> usize {
         self.tracks.iter().filter(|t| !t.muted).count()
+    }
+
+    /// Extracts up to 3 distinct instrument IDs from unmuted tracks (preserving track order)
+    /// for rendering arrangement instrumentation badges in the song-aggregated library.
+    pub fn primary_instruments(&self) -> Vec<String> {
+        let mut result = Vec::new();
+        for track in self.tracks.iter().filter(|t| !t.muted) {
+            let inst_id = track.mapping.target_instrument_id.trim();
+            if inst_id.is_empty() {
+                continue;
+            }
+            if !result.iter().any(|existing: &String| existing == inst_id) {
+                result.push(inst_id.to_string());
+                if result.len() >= SHARED_MEMORY_MAX_ACTIVE_TRACKS {
+                    break;
+                }
+            }
+        }
+        result
     }
 }
 
@@ -54,7 +111,7 @@ pub struct ProjectMeta {
     pub source_type: String,
     pub bpm: f64,
     pub duration_ms: u64,
-    /// Reserved optional song-aggregation fields for Schema v1.2 (consumed by #77).
+    /// Optional song-aggregation fields (Schema v1.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub song_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -65,11 +122,15 @@ pub struct ProjectMeta {
     pub arrangement_label: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum PlayMode {
-    Solo,
-    Duet,
+impl ProjectMeta {
+    /// Returns the song's display title (`song_title` if non-empty, otherwise falling back to `title`).
+    pub fn effective_song_title(&self) -> &str {
+        self.song_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.title.as_str())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -186,13 +247,18 @@ impl DuetClip {
         }
     }
 
-    pub fn effective_scene_mode(&self, play_mode: PlayMode) -> ClipSceneMode {
+    pub fn effective_scene_mode(&self, track_count: usize) -> ClipSceneMode {
         if let Some(mode) = self.scene_mode {
             return mode;
         }
-        match play_mode {
-            PlayMode::Solo => ClipSceneMode::FullSong,
-            PlayMode::Duet => ClipSceneMode::Custom,
+        if track_count > 1 {
+            if self.max_limit_ms == SHARED_MEMORY_LIMIT_MS {
+                ClipSceneMode::SharedMemory
+            } else {
+                ClipSceneMode::Custom
+            }
+        } else {
+            ClipSceneMode::FullSong
         }
     }
 

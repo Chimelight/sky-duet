@@ -1,6 +1,6 @@
 use crate::model::{
-    fit_clip_range_for_window, ClipRange, ClipSceneMode, HighlightCandidate, PlayMode,
-    SkyDuetProject, SourceKind, TrackRole, CUSTOM_SHORT_LIMIT_MS, HARMONY_HALL_LIMIT_MS,
+    fit_clip_range_for_window, ClipRange, ClipSceneMode, HighlightCandidate, SkyDuetProject,
+    SourceKind, TrackRole, CUSTOM_SHORT_LIMIT_MS, HARMONY_HALL_LIMIT_MS,
     MIN_EFFECTIVE_CLIP_WINDOW_MS, SHARED_MEMORY_LIMIT_MS,
 };
 
@@ -342,13 +342,11 @@ pub fn apply_clip_scene_mode(
 
     match target_mode {
         ClipSceneMode::FullSong => {
-            project.play_mode = PlayMode::Solo;
             project.duet_clip.scene_mode = Some(ClipSceneMode::FullSong);
             project.duet_clip.start_ms = 0;
             project.duet_clip.end_ms = duration_ms;
         }
         ClipSceneMode::SharedMemory => {
-            project.play_mode = PlayMode::Duet;
             project.duet_clip.scene_mode = Some(ClipSceneMode::SharedMemory);
             project.duet_clip.max_limit_ms = SHARED_MEMORY_LIMIT_MS;
             let eff_win = project.duet_clip.effective_window_ms();
@@ -367,7 +365,6 @@ pub fn apply_clip_scene_mode(
             project.duet_clip.shared_memory_clip = Some(chosen);
         }
         ClipSceneMode::HarmonyHall => {
-            project.play_mode = PlayMode::Duet;
             project.duet_clip.scene_mode = Some(ClipSceneMode::HarmonyHall);
             project.duet_clip.max_limit_ms = HARMONY_HALL_LIMIT_MS;
             let eff_win = project.duet_clip.effective_window_ms();
@@ -386,7 +383,6 @@ pub fn apply_clip_scene_mode(
             project.duet_clip.harmony_hall_clip = Some(chosen);
         }
         ClipSceneMode::Custom => {
-            project.play_mode = PlayMode::Duet;
             project.duet_clip.scene_mode = Some(ClipSceneMode::Custom);
             let next_limit = custom_limit_ms.unwrap_or(if project.duet_clip.max_limit_ms > 0 {
                 project.duet_clip.max_limit_ms

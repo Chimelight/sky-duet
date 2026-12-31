@@ -69,6 +69,7 @@ vi.mock("../../lib/bridge", async (importOriginal) => {
     setOverlayWindowSize: vi.fn().mockResolvedValue(undefined),
     startCurrentWindowDragging: vi.fn().mockResolvedValue(undefined),
     onProjectUpdated: vi.fn().mockResolvedValue(() => {}),
+    onProjectsUpdated: vi.fn().mockResolvedValue(() => {}),
     onSettingsUpdated: vi.fn().mockResolvedValue(() => {}),
     onInstrumentsUpdated: vi.fn().mockResolvedValue(() => {}),
     onInstrumentIconsUpdated: vi.fn().mockResolvedValue(() => {}),
@@ -178,7 +179,6 @@ const SAMPLE_ANALYSIS: ProjectAnalysisResponse = {
       bpm: 120,
       durationMs: 30_000,
     },
-    playMode: "duet",
     tuning: {
       targetKey: 5,
       accidentalPolicy: "nearest_diatonic",

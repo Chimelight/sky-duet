@@ -1117,10 +1117,10 @@ mod tests {
 
     #[test]
     fn test_refresh_clip_anchor_order_deprioritizes_unpitched_percussion_behind_bass_and_melody() {
-        use crate::model::{DuetClip, PlayMode, ProjectMeta};
+        use crate::model::{DuetClip, ProjectMeta};
 
         let mut project = SkyDuetProject {
-            schema_version: "1.1".to_string(),
+            schema_version: "1.2".to_string(),
             meta: ProjectMeta {
                 title: "Drum Intro Song".to_string(),
                 source_type: "midi".to_string(),
@@ -1131,7 +1131,6 @@ mod tests {
                 artist: None,
                 arrangement_label: None,
             },
-            play_mode: PlayMode::Duet,
             tuning: TuningConfig {
                 target_key: 0,
                 accidental_policy: AccidentalPolicy::NearestDiatonic,

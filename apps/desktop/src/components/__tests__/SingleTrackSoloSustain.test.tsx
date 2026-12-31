@@ -112,17 +112,17 @@ function makeSingleTrackViolinSoloAnalysis(
         bpm: 120,
         durationMs: 3000,
       },
-      playMode: "solo",
       tuning: {
         targetKey: 0,
         accidentalPolicy: "nearest_diatonic",
       },
       duetClip: {
-        maxLimitMs: 60_000,
+        maxLimitMs: 120_000,
         leadBufferMs: 2_000,
         tailBufferMs: 3_000,
         startMs: 0,
         endMs: 3000,
+        sceneMode: "full_song",
       },
       tracks: [
         {
