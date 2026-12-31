@@ -70,7 +70,9 @@ const YIN_MIN_RMS: f64 = 0.001;
 const YIN_MIN_CONFIDENCE: f64 = 0.65;
 
 /// YIN fundamental frequency estimator for WASAPI Scene Key & Auto-Sampler calibration.
-/// Detects frequencies in [60Hz, 1200Hz] (covers Contrabass C2 ~ Winter Piano D6).
+/// Detects frequencies in [60Hz, 1200Hz] (covers B1/C2 ~ D6, suited for mid-range 15-key
+/// melodic instruments; intentionally keeps a 60Hz floor to reject 50Hz mains hum, so
+/// Contrabass low register C1..Bb1 and percussion are outside calibration scope).
 /// Short-circuits immediately on silent / low-RMS buffers and rejects noisy/aperiodic
 /// signals whose periodicity confidence falls below `YIN_MIN_CONFIDENCE`.
 pub fn detect_pitch_yin(samples: &[f32], sample_rate: u32) -> Option<PitchDetection> {

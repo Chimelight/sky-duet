@@ -312,6 +312,31 @@ describe("overlay status, banner, and sampler localization helpers", () => {
       "en-US"
     );
     expect(rawChineseFallback).not.toMatch(CJK_RE);
+
+    // Issue #91: calibrate_noisy_audio guides users toward mid-range 15-key melodic instruments
+    const noisyZh = formatOverlayBanner(
+      {
+        text: "",
+        tone: "danger",
+        code: "calibrate_noisy_audio",
+        params: { confidence: "42" },
+      },
+      tZh,
+      "zh-CN"
+    );
+    const noisyEn = formatOverlayBanner(
+      {
+        text: "",
+        tone: "danger",
+        code: "calibrate_noisy_audio",
+        params: { confidence: "42" },
+      },
+      tEn,
+      "en-US"
+    );
+    expect(noisyZh).toContain("15 键乐器");
+    expect(noisyEn).toContain("Piano/Harp (mid-range 15-key)");
+    expect(noisyEn).not.toMatch(CJK_RE);
   });
 
   it("localizes sampler progress phases without leaking raw Chinese message in en-US", () => {

@@ -1108,4 +1108,24 @@ describe("Overlay click-through dual-lock & hotkey decoupling (GitHub Issue #96)
     expect(screen.queryByTestId("overlay-lock-badge")).not.toBeInTheDocument();
     expect(bridgeMocks.setOverlayClickThrough).toHaveBeenLastCalledWith(false);
   });
+
+  it("renders restrained bilingual calibration instrument guidance in overlay (#91)", () => {
+    const { unmount } = renderDuetOverlay({ localeMode: "zh-CN" });
+    const zhHint = screen.getByTestId("overlay-calibrate-hint");
+    expect(zhHint).toHaveTextContent("15 键乐器");
+    expect(zhHint).toHaveAttribute(
+      "title",
+      expect.stringContaining("低音提琴低音区与打击乐器不适用")
+    );
+    unmount();
+
+    renderDuetOverlay({ localeMode: "en-US" });
+    const enHint = screen.getByTestId("overlay-calibrate-hint");
+    expect(enHint).toHaveTextContent("Piano/Harp (mid-range 15-key)");
+    expect(enHint).toHaveTextContent("percussion");
+    expect(enHint).toHaveAttribute(
+      "title",
+      expect.stringContaining("mid-range 15-key melodic instrument")
+    );
+  });
 });
