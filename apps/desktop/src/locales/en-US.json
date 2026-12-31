@@ -386,6 +386,7 @@
   "settings.updates.publishedAt": "Published {{date}}",
   "settings.updates.releaseNotesLabel": "Release Notes",
   "settings.updates.noReleaseNotes": "No release notes provided for this version.",
+  "settings.updates.releaseNotesFallbackHint": "English release notes are not available for this version; showing original notes.",
   "settings.updates.downloadInstallBtn": "Download & Install ({{size}})",
   "settings.updates.downloadPortableBtn": "Download Portable (.zip, {{size}})",
   "settings.updates.openReleasePageBtn": "View Release in Browser",

@@ -1013,6 +1013,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <ReleaseNotesView
                 content={updateInfo.releaseNotes}
                 emptyText={t("settings.updates.noReleaseNotes")}
+                lang={lang}
+                fallbackNotice={t("settings.updates.releaseNotesFallbackHint")}
                 onOpenExternalUrl={onOpenExternalUrl}
               />
             </div>

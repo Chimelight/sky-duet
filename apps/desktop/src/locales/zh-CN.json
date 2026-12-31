@@ -386,6 +386,7 @@
   "settings.updates.publishedAt": "发布于 {{date}}",
   "settings.updates.releaseNotesLabel": "更新日志",
   "settings.updates.noReleaseNotes": "该版本未提供更新说明。",
+  "settings.updates.releaseNotesFallbackHint": "该版本未提供中文更新说明，以下展示原始版本日志。",
   "settings.updates.downloadInstallBtn": "下载并安装更新 ({{size}})",
   "settings.updates.downloadPortableBtn": "下载便携版 (.zip, {{size}})",
   "settings.updates.openReleasePageBtn": "浏览器打开 Release 页面",
