@@ -25,10 +25,18 @@ import {
   X,
 } from "lucide-react";
 import {
+  CUSTOM_SHORT_LIMIT_MS,
+  HARMONY_HALL_LIMIT_MS,
+  MIN_EFFECTIVE_CLIP_WINDOW_MS,
+  SHARED_MEMORY_LIMIT_MS,
+  SHARED_MEMORY_MAX_ACTIVE_TRACKS,
+  fitClipRangeForWindow,
   getDefaultDrumPadLabels,
   getDefaultGmDrumMap,
+  getEffectiveSceneMode,
   KEY_NAMES,
   formatTimeMs,
+  type ClipSceneMode,
   type DrumInstrumentProfile,
   type DrumSimplifyLevel,
   type InstrumentProfile,
@@ -283,13 +291,16 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     }
   }, [project?.duetClip.startMs, project?.duetClip.endMs]);
 
-  // Cancel any pending clip slider debounce when leaving duet mode
+  // Cancel any pending clip slider debounce when switching to Full Song mode
+  const currentSceneMode: ClipSceneMode | null = project
+    ? getEffectiveSceneMode(project)
+    : null;
   useEffect(() => {
-    if (project?.playMode !== "duet") {
+    if (currentSceneMode === "full_song") {
       cancelClipDebounce();
       setDraftClipStartMs(null);
     }
-  }, [project?.playMode, cancelClipDebounce]);
+  }, [currentSceneMode, cancelClipDebounce]);
 
   const instMap = useMemo(
     () => new Map(instruments.map((i) => [i.id, i])),
@@ -386,17 +397,19 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   // Build structural fingerprint excluding mute/solo so toggling M/S mid-playback never restarts engine
   const auditionContentSignature = useMemo(() => {
     if (!analysis || !project) return "";
+    const sceneMode = getEffectiveSceneMode(project);
     const parts = [
       activeProjectId ?? "",
       project.meta.sourceType,
       String(project.meta.durationMs),
       project.playMode,
+      sceneMode,
       String(project.tuning.targetKey),
       String(project.duetClip.startMs),
       String(project.duetClip.endMs),
     ];
     if (
-      project.playMode === "solo" &&
+      sceneMode === "full_song" &&
       project.tracks.length > 1 &&
       analysis.soloMixdownReport
     ) {
@@ -415,16 +428,17 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   // Sync tracks into AuditionEngine when song structure / instrument / key changes
   useEffect(() => {
     if (!analysis || !project) return;
+    const isClipWindow = getEffectiveSceneMode(project) !== "full_song";
     const clipDur = Math.max(
       1000,
       project.duetClip.endMs - project.duetClip.startMs
     );
     const windowMs = Math.max(
       1000,
-      project.playMode === "duet" ? clipDur : project.meta.durationMs
+      isClipWindow ? clipDur : project.meta.durationMs
     );
     const hasSoloMixdown =
-      project.playMode === "solo" &&
+      !isClipWindow &&
       project.tracks.length > 1 &&
       Boolean(analysis.soloMixdownReport);
     const effectiveSoloId =
@@ -499,7 +513,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   useEffect(() => {
     if (!project) return;
     const hasSoloMixdown =
-      project.playMode === "solo" &&
+      getEffectiveSceneMode(project) === "full_song" &&
       project.tracks.length > 1 &&
       Boolean(analysis?.soloMixdownReport);
     const effectiveSoloId =
@@ -551,9 +565,10 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     soloTrackId && project.tracks.some((tr) => tr.id === soloTrackId)
       ? soloTrackId
       : null;
+  const isClipSceneActive = getEffectiveSceneMode(project) !== "full_song";
   const stripWindowMs = Math.max(
     1000,
-    project.playMode === "duet" ? clipDuration : project.meta.durationMs
+    isClipSceneActive ? clipDuration : project.meta.durationMs
   );
   const playheadScoreMs = auditionMs;
 
@@ -571,7 +586,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     clipDebounceTimerRef.current = window.setTimeout(() => {
       clipDebounceTimerRef.current = null;
       const curProject = latestProjectRef.current;
-      if (!curProject || curProject.playMode !== "duet") {
+      if (!curProject || getEffectiveSceneMode(curProject) === "full_song") {
         if (mountedRef.current) {
           setDraftClipStartMs(null);
         }
@@ -587,6 +602,18 @@ export const StudioPage: React.FC<StudioPageProps> = ({
         draft.meta.durationMs,
         nextStartMs + curClipDur
       );
+      const curMode = getEffectiveSceneMode(draft);
+      if (curMode === "shared_memory") {
+        draft.duetClip.sharedMemoryClip = {
+          startMs: draft.duetClip.startMs,
+          endMs: draft.duetClip.endMs,
+        };
+      } else if (curMode === "harmony_hall") {
+        draft.duetClip.harmonyHallClip = {
+          startMs: draft.duetClip.startMs,
+          endMs: draft.duetClip.endMs,
+        };
+      }
       const seq = ++clipCommitSeqRef.current;
       void Promise.resolve(onUpdateProjectRef.current(draft))
         .catch(() => false)
@@ -910,31 +937,181 @@ export const StudioPage: React.FC<StudioPageProps> = ({
           </span>
         </div>
 
-        {/* Mode Switcher */}
-        <div className="inline-flex rounded-md border border-[var(--border-subtle)] bg-[var(--bg-muted)] p-0.5 text-xs">
-          <button
-            onClick={() => mutateProject((d) => (d.playMode = "solo"))}
-            className={`px-3 py-1 rounded transition cursor-pointer ${
-              project.playMode === "solo"
-                ? "bg-[var(--bg-card)] text-[var(--text-primary)] shadow-xs font-medium"
-                : "text-[var(--text-muted)]"
-            }`}
-          >
-            {t("studio.mode.solo")}
-          </button>
-          <button
-            onClick={() => mutateProject((d) => (d.playMode = "duet"))}
-            className={`px-3 py-1 rounded transition cursor-pointer ${
-              project.playMode === "duet"
-                ? "bg-[var(--bg-card)] text-[var(--text-primary)] shadow-xs font-medium"
-                : "text-[var(--text-muted)]"
-            }`}
-          >
-            {t("studio.mode.duet", {
-              seconds: Math.round(project.duetClip.maxLimitMs / 1000),
-            })}
-          </button>
-        </div>
+        {/* Scene Mode Switcher (Full Song / 120s Shared Memory / 60s Harmony Hall / 30s) */}
+        {(() => {
+          const activeSceneMode = getEffectiveSceneMode(project);
+          const isCustom30s =
+            activeSceneMode === "custom" &&
+            project.duetClip.maxLimitMs === CUSTOM_SHORT_LIMIT_MS;
+
+          const switchSceneMode = (
+            target:
+              | "full_song"
+              | "shared_memory"
+              | "harmony_hall"
+              | "custom_30s"
+          ) => {
+            cancelClipDebounce();
+            setDraftClipStartMs(null);
+            void mutateProject((d) => {
+              const prevMode = getEffectiveSceneMode(d);
+              const targetScene: ClipSceneMode =
+                target === "custom_30s" ? "custom" : target;
+
+              // Save active range back into previous scene slot before leaving it
+              if (prevMode !== targetScene) {
+                if (prevMode === "shared_memory") {
+                  d.duetClip.sharedMemoryClip = {
+                    startMs: d.duetClip.startMs,
+                    endMs: d.duetClip.endMs,
+                  };
+                } else if (prevMode === "harmony_hall") {
+                  d.duetClip.harmonyHallClip = {
+                    startMs: d.duetClip.startMs,
+                    endMs: d.duetClip.endMs,
+                  };
+                }
+              }
+
+              const buffers =
+                d.duetClip.leadBufferMs + d.duetClip.tailBufferMs;
+
+              if (target === "full_song") {
+                d.playMode = "solo";
+                d.duetClip.sceneMode = "full_song";
+                d.duetClip.startMs = 0;
+                d.duetClip.endMs = d.meta.durationMs;
+                return;
+              }
+
+              d.playMode = "duet";
+              if (target === "shared_memory") {
+                d.duetClip.sceneMode = "shared_memory";
+                d.duetClip.maxLimitMs = SHARED_MEMORY_LIMIT_MS;
+                const effWin = Math.max(
+                  MIN_EFFECTIVE_CLIP_WINDOW_MS,
+                  SHARED_MEMORY_LIMIT_MS - buffers
+                );
+                if (d.duetClip.sharedMemoryClip) {
+                  const restored = fitClipRangeForWindow(
+                    d.duetClip.sharedMemoryClip.startMs,
+                    d.meta.durationMs,
+                    effWin
+                  );
+                  d.duetClip.startMs = restored.startMs;
+                  d.duetClip.endMs = restored.endMs;
+                  d.duetClip.sharedMemoryClip = restored;
+                } else {
+                  // First entry: leave slot undefined so backend auto-recommends 115s highlight
+                  const provisional = fitClipRangeForWindow(
+                    d.duetClip.startMs,
+                    d.meta.durationMs,
+                    effWin
+                  );
+                  d.duetClip.startMs = provisional.startMs;
+                  d.duetClip.endMs = provisional.endMs;
+                }
+                return;
+              }
+
+              if (target === "harmony_hall") {
+                d.duetClip.sceneMode = "harmony_hall";
+                d.duetClip.maxLimitMs = HARMONY_HALL_LIMIT_MS;
+                const effWin = Math.max(
+                  MIN_EFFECTIVE_CLIP_WINDOW_MS,
+                  HARMONY_HALL_LIMIT_MS - buffers
+                );
+                if (d.duetClip.harmonyHallClip) {
+                  const restored = fitClipRangeForWindow(
+                    d.duetClip.harmonyHallClip.startMs,
+                    d.meta.durationMs,
+                    effWin
+                  );
+                  d.duetClip.startMs = restored.startMs;
+                  d.duetClip.endMs = restored.endMs;
+                  d.duetClip.harmonyHallClip = restored;
+                } else {
+                  // First entry: leave slot undefined so backend auto-recommends 55s highlight
+                  const provisional = fitClipRangeForWindow(
+                    d.duetClip.startMs,
+                    d.meta.durationMs,
+                    effWin
+                  );
+                  d.duetClip.startMs = provisional.startMs;
+                  d.duetClip.endMs = provisional.endMs;
+                }
+                return;
+              }
+
+              // custom_30s
+              d.duetClip.sceneMode = "custom";
+              d.duetClip.maxLimitMs = CUSTOM_SHORT_LIMIT_MS;
+              const effWin = Math.max(
+                MIN_EFFECTIVE_CLIP_WINDOW_MS,
+                CUSTOM_SHORT_LIMIT_MS - buffers
+              );
+              const fitted = fitClipRangeForWindow(
+                d.duetClip.startMs,
+                d.meta.durationMs,
+                effWin
+              );
+              d.duetClip.startMs = fitted.startMs;
+              d.duetClip.endMs = fitted.endMs;
+            });
+          };
+
+          const sceneOptions: Array<{
+            id: "full_song" | "shared_memory" | "harmony_hall" | "custom_30s";
+            label: string;
+            active: boolean;
+          }> = [
+            {
+              id: "full_song",
+              label: t("studio.scene.fullSong"),
+              active: activeSceneMode === "full_song",
+            },
+            {
+              id: "shared_memory",
+              label: t("studio.scene.sharedMemory"),
+              active: activeSceneMode === "shared_memory",
+            },
+            {
+              id: "harmony_hall",
+              label: t("studio.scene.harmonyHall"),
+              active: activeSceneMode === "harmony_hall",
+            },
+            {
+              id: "custom_30s",
+              label: t("studio.scene.custom30s"),
+              active: isCustom30s,
+            },
+          ];
+
+          return (
+            <div
+              role="group"
+              aria-label={t("studio.clip.limitLabel")}
+              className="inline-flex flex-wrap rounded-md border border-[var(--border-subtle)] bg-[var(--bg-muted)] p-0.5 text-xs"
+            >
+              {sceneOptions.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-testid={`studio-scene-${opt.id}`}
+                  aria-pressed={opt.active}
+                  onClick={() => switchSceneMode(opt.id)}
+                  className={`px-2.5 py-1 rounded transition cursor-pointer ${
+                    opt.active
+                      ? "bg-[var(--bg-card)] text-[var(--text-primary)] shadow-xs font-medium"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          );
+        })()}
 
         {/* Key Tuning & Export */}
         <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -1027,158 +1204,219 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       <div className="flex-1 flex overflow-hidden">
         {/* Left: Highlight Slicer + Multi-Track Timeline */}
         <div className="flex-1 flex flex-col overflow-hidden border-r border-[var(--border-subtle)]">
-          {/* Duet Highlight Slicer Panel */}
-          {project.playMode === "duet" ? (
-            <div className="shrink-0 p-4 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-medium">
-                  <span>{t("studio.clip.title")}</span>
-                  <span className="text-[var(--text-muted)] font-mono-num">
-                    ({formatTimeMs(effectiveClipStartMs)} –{" "}
-                    {formatTimeMs(effectiveClipEndMs)},{" "}
-                    {t("studio.clip.effectiveDuration", {
-                      seconds: Math.round(clipDuration / 1000),
-                    })}
-                    )
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5 text-xs">
-                  <span className="text-[var(--text-muted)]">
-                    {t("studio.clip.limitLabel")}
-                  </span>
-                  {[60_000, 30_000].map((lim) => (
-                    <button
-                      key={lim}
-                      onClick={() => {
-                        cancelClipDebounce();
-                        setDraftClipStartMs(null);
-                        mutateProject((d) => {
-                          d.duetClip.maxLimitMs = lim;
-                          const win =
-                            lim -
-                            d.duetClip.leadBufferMs -
-                            d.duetClip.tailBufferMs;
-                          d.duetClip.endMs = Math.min(
-                            d.meta.durationMs,
-                            d.duetClip.startMs + win
-                          );
-                        });
-                      }}
-                      className={`px-2 py-0.5 rounded border text-xs cursor-pointer ${
-                        project.duetClip.maxLimitMs === lim
-                          ? "border-[var(--accent-primary)] text-[var(--accent-primary)] bg-[var(--accent-primary)]/10"
-                          : "border-[var(--border-subtle)] text-[var(--text-muted)]"
-                      }`}
-                    >
-                      {lim / 1000}s
-                    </button>
-                  ))}
-                </div>
-              </div>
+          {/* Clip Highlight Slicer Panel (driven by effectiveSceneMode) */}
+          {(() => {
+            const activeSceneMode = getEffectiveSceneMode(project);
+            const activeUnmutedTracks = project.tracks.filter((tr) => !tr.muted);
+            const showTrackLimitWarning =
+              activeSceneMode !== "full_song" &&
+              activeUnmutedTracks.length > SHARED_MEMORY_MAX_ACTIVE_TRACKS;
 
-              {/* Top 3 Highlight Pills */}
-              <div className="flex flex-wrap gap-2">
-                {analysis.highlights.map((h) => {
-                  const isActive =
-                    h.startMs === effectiveClipStartMs &&
-                    h.endMs === effectiveClipEndMs;
-                  return (
-                    <button
-                      key={h.rank}
-                      onClick={() => {
-                        cancelClipDebounce();
-                        setDraftClipStartMs(null);
-                        mutateProject((d) => {
-                          d.duetClip.startMs = h.startMs;
-                          d.duetClip.endMs = h.endMs;
-                        });
-                      }}
-                      className={`text-left rounded-md border px-2.5 py-1.5 text-xs transition cursor-pointer ${
-                        isActive
-                          ? "border-[var(--accent-primary)] bg-[var(--accent-primary)]/10"
-                          : "border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--bg-muted)]"
-                      }`}
-                    >
-                      <div className="font-medium font-mono-num">
-                        #{h.rank} {formatTimeMs(h.startMs)}–
-                        {formatTimeMs(h.endMs)}{" "}
-                        <span className="text-[var(--accent-primary)]">
-                          (
-                          {t("studio.clip.score", {
-                            score: Math.round(h.totalScore * 100),
-                          })}
-                          )
-                        </span>
-                      </div>
-                      <div className="text-[11px] text-[var(--text-muted)] line-clamp-1">
-                        {h.reason}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Visual Clip Range Bar */}
-              <div className="space-y-1.5">
-                <div className="relative h-6 rounded bg-[var(--bg-muted)] overflow-hidden border border-[var(--border-subtle)]">
-                  <div
-                    className="absolute top-0 bottom-0 bg-[var(--accent-primary)]/25 border-x-2 border-[var(--accent-primary)]"
-                    style={{
-                      left: `${(effectiveClipStartMs / totalDuration) * 100}%`,
-                      width: `${Math.max(4, (clipDuration / totalDuration) * 100)}%`,
-                    }}
-                  />
-                </div>
-                <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] font-mono-num">
-                  <span>{t("studio.clip.startOffset")}</span>
-                  <input
-                    type="range"
-                    data-testid="studio-clip-start-slider"
-                    min={0}
-                    max={Math.max(0, project.meta.durationMs - clipDuration)}
-                    step={1000}
-                    value={effectiveClipStartMs}
-                    onChange={(e) =>
-                      handleClipStartSliderChange(Number(e.target.value))
+            const handleKeepFirstThreeTracks = () => {
+              void mutateProject((d) => {
+                const unmutedRanked = d.tracks
+                  .map((tr, idx) => ({ tr, idx }))
+                  .filter(({ tr }) => !tr.muted)
+                  .sort((a, b) => {
+                    const anchorDiff =
+                      Number(b.tr.isAnchorTrack) - Number(a.tr.isAnchorTrack);
+                    if (anchorDiff !== 0) return anchorDiff;
+                    if (a.tr.recordOrder !== b.tr.recordOrder) {
+                      return a.tr.recordOrder - b.tr.recordOrder;
                     }
-                    className="flex-1 mx-3 accent-[var(--accent-primary)]"
-                  />
+                    return a.idx - b.idx;
+                  });
+                const keepIds = new Set(
+                  unmutedRanked
+                    .slice(0, SHARED_MEMORY_MAX_ACTIVE_TRACKS)
+                    .map(({ tr }) => tr.id)
+                );
+                for (const tr of d.tracks) {
+                  if (!tr.muted && !keepIds.has(tr.id)) {
+                    tr.muted = true;
+                  }
+                }
+              });
+            };
+
+            if (activeSceneMode === "full_song") {
+              return (
+                <div
+                  data-testid="studio-solo-banner"
+                  className="shrink-0 px-4 py-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] flex items-center justify-between text-xs"
+                >
                   <span>
-                    {formatTimeMs(effectiveClipStartMs)} /{" "}
-                    {formatTimeMs(project.meta.durationMs)}
+                    <strong>{t("studio.soloBanner.title")}</strong>
+                    {project.tracks.length > 1 && analysis.soloMixdownReport
+                      ? t("studio.soloBanner.desc", {
+                          notes: analysis.soloMixdownReport.mappedNotes,
+                        })
+                      : t("studio.soloBanner.descSingle", {
+                          instrument: (() => {
+                            const firstTrack = project.tracks[0];
+                            if (!firstTrack) return "";
+                            const firstInst = resolveInstrument(
+                              instMap,
+                              firstTrack.mapping.targetInstrumentId
+                            );
+                            return instrumentName(
+                              firstInst,
+                              firstTrack.mapping.targetInstrumentId
+                            );
+                          })(),
+                          notes: analysis.mappedTracks[0]?.mappedNotes ?? 0,
+                        })}
                   </span>
                 </div>
+              );
+            }
+
+            const sceneBadgeText =
+              activeSceneMode === "shared_memory"
+                ? t("studio.scene.sharedMemory")
+                : activeSceneMode === "harmony_hall"
+                  ? t("studio.scene.harmonyHall")
+                  : t("studio.scene.customBadge", {
+                      seconds: Math.round(project.duetClip.maxLimitMs / 1000),
+                    });
+
+            return (
+              <div
+                data-testid="studio-clip-panel"
+                className="shrink-0 p-4 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
+                    <span>{t("studio.clip.title")}</span>
+                    <span
+                      data-testid="studio-clip-scene-badge"
+                      className="rounded border border-[var(--accent-primary)]/40 bg-[var(--accent-primary)]/10 text-[var(--accent-primary)] px-1.5 py-0.5 text-[11px] font-medium"
+                    >
+                      {sceneBadgeText}
+                    </span>
+                    <span className="text-[var(--text-muted)] font-mono-num">
+                      ({formatTimeMs(effectiveClipStartMs)} –{" "}
+                      {formatTimeMs(effectiveClipEndMs)},{" "}
+                      {t("studio.clip.effectiveDuration", {
+                        seconds: Math.round(clipDuration / 1000),
+                      })}
+                      )
+                    </span>
+                  </div>
+                </div>
+
+                {/* Non-blocking Shared Memory >3 Active Tracks Guidance */}
+                {showTrackLimitWarning && (
+                  <div
+                    role="status"
+                    data-testid="studio-track-limit-banner"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+                  >
+                    <span className="leading-snug">
+                      {t("studio.clip.trackLimitWarning", {
+                        count: activeUnmutedTracks.length,
+                        limit: SHARED_MEMORY_MAX_ACTIVE_TRACKS,
+                      })}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="studio-mute-extra-tracks-btn"
+                      onClick={handleKeepFirstThreeTracks}
+                      className="shrink-0 rounded border border-amber-500/50 bg-[var(--bg-card)] px-2.5 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-200 hover:bg-amber-500/15 transition cursor-pointer"
+                    >
+                      {t("studio.clip.keepFirstThreeBtn")}
+                    </button>
+                  </div>
+                )}
+
+                {/* Top 3 Highlight Pills */}
+                <div className="flex flex-wrap gap-2">
+                  {analysis.highlights.map((h) => {
+                    const isActive =
+                      h.startMs === effectiveClipStartMs &&
+                      h.endMs === effectiveClipEndMs;
+                    return (
+                      <button
+                        key={h.rank}
+                        onClick={() => {
+                          cancelClipDebounce();
+                          setDraftClipStartMs(null);
+                          void mutateProject((d) => {
+                            d.duetClip.startMs = h.startMs;
+                            d.duetClip.endMs = h.endMs;
+                            const curMode = getEffectiveSceneMode(d);
+                            if (curMode === "shared_memory") {
+                              d.duetClip.sharedMemoryClip = {
+                                startMs: h.startMs,
+                                endMs: h.endMs,
+                              };
+                            } else if (curMode === "harmony_hall") {
+                              d.duetClip.harmonyHallClip = {
+                                startMs: h.startMs,
+                                endMs: h.endMs,
+                              };
+                            }
+                          });
+                        }}
+                        className={`text-left rounded-md border px-2.5 py-1.5 text-xs transition cursor-pointer ${
+                          isActive
+                            ? "border-[var(--accent-primary)] bg-[var(--accent-primary)]/10"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--bg-muted)]"
+                        }`}
+                      >
+                        <div className="font-medium font-mono-num">
+                          #{h.rank} {formatTimeMs(h.startMs)}–
+                          {formatTimeMs(h.endMs)}{" "}
+                          <span className="text-[var(--accent-primary)]">
+                            (
+                            {t("studio.clip.score", {
+                              score: Math.round(h.totalScore * 100),
+                            })}
+                            )
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-[var(--text-muted)] line-clamp-1">
+                          {h.reason}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Visual Clip Range Bar */}
+                <div className="space-y-1.5">
+                  <div className="relative h-6 rounded bg-[var(--bg-muted)] overflow-hidden border border-[var(--border-subtle)]">
+                    <div
+                      className="absolute top-0 bottom-0 bg-[var(--accent-primary)]/25 border-x-2 border-[var(--accent-primary)]"
+                      style={{
+                        left: `${(effectiveClipStartMs / totalDuration) * 100}%`,
+                        width: `${Math.max(4, (clipDuration / totalDuration) * 100)}%`,
+                      }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] font-mono-num">
+                    <span>{t("studio.clip.startOffset")}</span>
+                    <input
+                      type="range"
+                      data-testid="studio-clip-start-slider"
+                      min={0}
+                      max={Math.max(0, project.meta.durationMs - clipDuration)}
+                      step={1000}
+                      value={effectiveClipStartMs}
+                      onChange={(e) =>
+                        handleClipStartSliderChange(Number(e.target.value))
+                      }
+                      className="flex-1 mx-3 accent-[var(--accent-primary)]"
+                    />
+                    <span>
+                      {formatTimeMs(effectiveClipStartMs)} /{" "}
+                      {formatTimeMs(project.meta.durationMs)}
+                    </span>
+                  </div>
+                </div>
               </div>
-            </div>
-          ) : (
-            <div
-              data-testid="studio-solo-banner"
-              className="shrink-0 px-4 py-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] flex items-center justify-between text-xs"
-            >
-              <span>
-                <strong>{t("studio.soloBanner.title")}</strong>
-                {project.tracks.length > 1 && analysis.soloMixdownReport
-                  ? t("studio.soloBanner.desc", {
-                      notes: analysis.soloMixdownReport.mappedNotes,
-                    })
-                  : t("studio.soloBanner.descSingle", {
-                      instrument: (() => {
-                        const firstTrack = project.tracks[0];
-                        if (!firstTrack) return "";
-                        const firstInst = resolveInstrument(
-                          instMap,
-                          firstTrack.mapping.targetInstrumentId
-                        );
-                        return instrumentName(
-                          firstInst,
-                          firstTrack.mapping.targetInstrumentId
-                        );
-                      })(),
-                      notes: analysis.mappedTracks[0]?.mappedNotes ?? 0,
-                    })}
-              </span>
-            </div>
-          )}
+            );
+          })()}
 
           {/* Track List Toolbar */}
           <div className="shrink-0 flex items-center justify-between px-4 py-2 border-b border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs">
@@ -1428,7 +1666,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                       />
                     ) : (
                       <div className="h-full flex items-center justify-center text-[10px] text-[var(--text-muted)]">
-                        {project.playMode === "duet"
+                        {isClipSceneActive
                           ? t("studio.track.emptyClip")
                           : t("studio.track.emptyNotes")}
                       </div>
@@ -1444,7 +1682,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                       )}
 
                     <span className="pointer-events-none absolute right-1.5 bottom-0.5 text-[9px] font-mono-num text-[var(--text-muted)]/75">
-                      {project.playMode === "duet"
+                      {isClipSceneActive
                         ? t("studio.track.clipTag", {
                             duration: formatTimeMs(clipDuration),
                           })

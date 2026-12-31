@@ -13,15 +13,19 @@ mod tests {
         analyze_signal_level, detect_pitch_yin, detect_pitch_yin_robust, detect_sustain_capability,
         detect_sustain_capability_ab, midi_to_freq, AudioSyncTrigger, CalibrationError,
     };
-    use crate::highlight::recommend_highlights;
+    use crate::highlight::{
+        apply_clip_scene_mode, recommend_highlights, recommend_highlights_for_window,
+    };
     use crate::importer::{MidiImporter, ScoreImporter, SkyJsonImporter};
     use crate::instruments::InstrumentRegistry;
     use crate::mapper::{
         find_optimal_major_key, map_track, refresh_clip_anchor_order, slice_and_trim_tracks,
     };
     use crate::model::{
-        AccidentalPolicy, DrumSimplifyLevel, InstrumentArchetype, InstrumentProfile, MappingMode,
-        MelodyToDrumStrategy, SourceKind, SourceNote, Track, TrackMapping, TrackRole, TuningConfig,
+        fit_clip_range_for_window, AccidentalPolicy, ClipRange, ClipSceneMode, DrumSimplifyLevel,
+        InstrumentArchetype, InstrumentProfile, MappingMode, MelodyToDrumStrategy, SourceKind,
+        SourceNote, Track, TrackMapping, TrackRole, TuningConfig, HARMONY_HALL_LIMIT_MS,
+        SCHEMA_VERSION, SHARED_MEMORY_LIMIT_MS,
     };
     use crate::splitter::{duplicate_track, solo_mixdown, split_single_track_piano};
     use midly::{
@@ -324,8 +328,20 @@ mod tests {
         assert!((key_analysis.best_hit_rate - 1.0).abs() < 1e-6);
         project.tuning.target_key = key_analysis.best_key;
 
-        // 2. Highlight detection should pick Chorus region (around 52s..107s or 85s..140s)
-        let highlights = recommend_highlights(&project, 3);
+        // 2. Highlight detection defaults to Shared Memory 120s (115s effective window) on multi-track
+        assert_eq!(project.schema_version, SCHEMA_VERSION);
+        assert_eq!(project.duet_clip.max_limit_ms, SHARED_MEMORY_LIMIT_MS);
+        assert_eq!(project.effective_scene_mode(), ClipSceneMode::SharedMemory);
+
+        let highlights_120s = recommend_highlights(&project, 3);
+        assert!(!highlights_120s.is_empty());
+        assert_eq!(
+            highlights_120s[0].end_ms - highlights_120s[0].start_ms,
+            115_000
+        );
+
+        // And Harmony Hall 60s (55s effective window) via recommend_highlights_for_window hits Chorus 1 or 2
+        let highlights = recommend_highlights_for_window(&project, 55_000, 3);
         assert!(!highlights.is_empty());
         assert_eq!(highlights[0].end_ms - highlights[0].start_ms, 55_000);
         // Best highlight should overlap heavily with Chorus 1 (52s-84s) or Chorus 2 (108s-140s)
@@ -382,11 +398,163 @@ mod tests {
         assert!(!rep_drum_beat.events.is_empty());
         assert!(rep_drum_beat.events.iter().all(|e| e.key_index <= 7));
 
-        // 6. Verify .skyduet v1.1 JSON roundtrip serialization
+        // 6. Verify .skyduet v1.2 JSON roundtrip serialization
         let serialized = serde_json::to_string_pretty(&project).unwrap();
-        assert!(serialized.contains("\"schemaVersion\": \"1.1\""));
+        assert!(serialized.contains("\"schemaVersion\": \"1.2\""));
         let roundtrip: crate::model::SkyDuetProject = serde_json::from_str(&serialized).unwrap();
         assert_eq!(roundtrip.tracks.len(), project.tracks.len());
+    }
+
+    #[test]
+    fn test_schema_v1_2_dual_scene_slots_tail_fit_and_legacy_v1_1_compat_issue_76() {
+        let midi_bytes = make_test_midi_bytes(); // 140s, 3 tracks
+        let mut project = MidiImporter
+            .import_bytes("Dual Scene Song", &midi_bytes)
+            .expect("import multi-track MIDI");
+
+        // Multi-track import defaults to SharedMemory 120s (115s effective)
+        assert_eq!(project.schema_version, "1.2");
+        assert_eq!(project.duet_clip.max_limit_ms, SHARED_MEMORY_LIMIT_MS);
+        assert_eq!(project.duet_clip.effective_window_ms(), 115_000);
+        assert_eq!(project.effective_scene_mode(), ClipSceneMode::SharedMemory);
+
+        // Single-track SkyJSON import defaults to FullSong (unclipped)
+        let single_json = r#"[{"name":"Solo Star","bpm":100,"pitchLevel":0,"isEncrypted":false,"songNotes":[{"time":0,"key":"1Key0"},{"time":130000,"key":"1Key4"}]}]"#;
+        let single_proj = SkyJsonImporter
+            .import_bytes("Solo Star", single_json.as_bytes())
+            .expect("import single-track SkyJSON");
+        assert_eq!(single_proj.schema_version, "1.2");
+        assert_eq!(single_proj.effective_scene_mode(), ClipSceneMode::FullSong);
+        assert_eq!(single_proj.duet_clip.start_ms, 0);
+        assert_eq!(single_proj.duet_clip.end_ms, single_proj.meta.duration_ms);
+
+        // User adjusts 120s Shared Memory clip to [10_000, 125_000]
+        project.duet_clip.start_ms = 10_000;
+        project.duet_clip.end_ms = 125_000;
+        project.duet_clip.shared_memory_clip = Some(ClipRange {
+            start_ms: 10_000,
+            end_ms: 125_000,
+        });
+
+        // Switch 120s -> 60s Harmony Hall (first time): saves 120s slot and auto-recommends 55s highlight
+        apply_clip_scene_mode(&mut project, ClipSceneMode::HarmonyHall, None);
+        assert_eq!(project.effective_scene_mode(), ClipSceneMode::HarmonyHall);
+        assert_eq!(project.duet_clip.max_limit_ms, HARMONY_HALL_LIMIT_MS);
+        assert_eq!(
+            project.duet_clip.end_ms - project.duet_clip.start_ms,
+            55_000
+        );
+        assert_eq!(
+            project.duet_clip.shared_memory_clip,
+            Some(ClipRange {
+                start_ms: 10_000,
+                end_ms: 125_000
+            })
+        );
+        assert!(project.duet_clip.harmony_hall_clip.is_some());
+
+        // User tweaks 60s Harmony Hall clip to [60_000, 115_000]
+        project.duet_clip.start_ms = 60_000;
+        project.duet_clip.end_ms = 115_000;
+
+        // Switch 60s -> 120s Shared Memory: saves 60s slot & restores 120s slot verbatim!
+        apply_clip_scene_mode(&mut project, ClipSceneMode::SharedMemory, None);
+        assert_eq!(project.duet_clip.start_ms, 10_000);
+        assert_eq!(project.duet_clip.end_ms, 125_000);
+        assert_eq!(
+            project.duet_clip.harmony_hall_clip,
+            Some(ClipRange {
+                start_ms: 60_000,
+                end_ms: 115_000
+            })
+        );
+
+        // Switch back 120s -> 60s: restores [60_000, 115_000] verbatim!
+        apply_clip_scene_mode(&mut project, ClipSceneMode::HarmonyHall, None);
+        assert_eq!(project.duet_clip.start_ms, 60_000);
+        assert_eq!(project.duet_clip.end_ms, 115_000);
+
+        // Switch to FullSong -> unclipped 0..duration_ms without wiping either remembered slot
+        apply_clip_scene_mode(&mut project, ClipSceneMode::FullSong, None);
+        assert_eq!(project.effective_scene_mode(), ClipSceneMode::FullSong);
+        assert_eq!(project.duet_clip.start_ms, 0);
+        assert_eq!(project.duet_clip.end_ms, project.meta.duration_ms);
+        assert_eq!(
+            project.duet_clip.shared_memory_clip,
+            Some(ClipRange {
+                start_ms: 10_000,
+                end_ms: 125_000
+            })
+        );
+        assert_eq!(
+            project.duet_clip.harmony_hall_clip,
+            Some(ClipRange {
+                start_ms: 60_000,
+                end_ms: 115_000
+            })
+        );
+
+        // Expanding window near song tail shifts start_ms backward to keep full effective window
+        let fitted = fit_clip_range_for_window(150_000, 180_000, 115_000);
+        assert_eq!(
+            fitted,
+            ClipRange {
+                start_ms: 65_000,
+                end_ms: 180_000
+            }
+        );
+
+        // Degenerate buffer config (effective_window == 0) must clamp to MIN_EFFECTIVE_CLIP_WINDOW_MS (10s), never 0ms
+        let degenerate = fit_clip_range_for_window(50_000, 180_000, 0);
+        assert_eq!(
+            degenerate,
+            ClipRange {
+                start_ms: 50_000,
+                end_ms: 60_000
+            }
+        );
+
+        // Legacy v1.1 JSON without sceneMode/slots/songMeta deserializes cleanly (NG-6)
+        let legacy_v1_1_duet = r#"{
+            "schemaVersion": "1.1",
+            "meta": { "title": "Legacy Duet", "sourceType": "midi", "bpm": 120.0, "durationMs": 140000 },
+            "playMode": "duet",
+            "tuning": { "targetKey": 5, "accidentalPolicy": "nearest_diatonic" },
+            "duetClip": { "maxLimitMs": 60000, "leadBufferMs": 2000, "tailBufferMs": 3000, "startMs": 42000, "endMs": 97000 },
+            "tracks": []
+        }"#;
+        let parsed_duet: crate::model::SkyDuetProject =
+            serde_json::from_str(legacy_v1_1_duet).expect("legacy v1.1 duet must deserialize");
+        assert_eq!(parsed_duet.effective_scene_mode(), ClipSceneMode::Custom);
+        assert_eq!(parsed_duet.duet_clip.max_limit_ms, 60_000);
+        assert_eq!(parsed_duet.duet_clip.start_ms, 42_000);
+        assert_eq!(parsed_duet.duet_clip.end_ms, 97_000);
+        assert_eq!(parsed_duet.meta.song_id, None);
+
+        let legacy_v1_1_solo = r#"{
+            "schemaVersion": "1.1",
+            "meta": { "title": "Legacy Solo", "sourceType": "sky_json", "bpm": 120.0, "durationMs": 140000 },
+            "playMode": "solo",
+            "tuning": { "targetKey": 0, "accidentalPolicy": "nearest_diatonic" },
+            "duetClip": { "maxLimitMs": 60000, "leadBufferMs": 2000, "tailBufferMs": 3000, "startMs": 0, "endMs": 55000 },
+            "tracks": []
+        }"#;
+        let parsed_solo: crate::model::SkyDuetProject =
+            serde_json::from_str(legacy_v1_1_solo).expect("legacy v1.1 solo must deserialize");
+        assert_eq!(parsed_solo.effective_scene_mode(), ClipSceneMode::FullSong);
+        assert_eq!(parsed_solo.duet_clip.max_limit_ms, 60_000);
+
+        // Reserved ProjectMeta fields omit when None and roundtrip cleanly when Some
+        let mut with_meta = parsed_duet;
+        with_meta.meta.song_id = Some("song_aurora_01".to_string());
+        with_meta.meta.song_title = Some("Aurora".to_string());
+        with_meta.meta.artist = Some("AURORA".to_string());
+        with_meta.meta.arrangement_label = Some("三轨合奏".to_string());
+        let wire = serde_json::to_string(&with_meta).unwrap();
+        assert!(wire.contains("\"songId\":\"song_aurora_01\""));
+        assert!(wire.contains("\"arrangementLabel\":\"三轨合奏\""));
+        let back: crate::model::SkyDuetProject = serde_json::from_str(&wire).unwrap();
+        assert_eq!(back.meta, with_meta.meta);
     }
 
     #[test]

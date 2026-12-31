@@ -1730,18 +1730,18 @@ async function runLiveAudit(cliOptions) {
       `ovNoProject=${ovTextAfterDemo.includes('未加载曲目')}, ovSnippet="${ovTextAfterDemo.replace(/\s+/g, ' ').slice(0, 120)}"`
     );
 
-    // Studio: Solo <-> Duet mode toggle
-    await mainPage.getByRole('button', { name: /公共独奏/ }).click();
+    // Studio: Full Song <-> Shared Memory (120s) mode toggle
+    await mainPage.locator('[data-testid="studio-scene-full_song"]').click();
     await sleep(300);
-    const soloBanner = await mainPage.locator('text=公共现场完整独奏模式').isVisible();
-    await mainPage.getByRole('button', { name: /留影合奏/ }).click();
+    const soloBanner = await mainPage.locator('[data-testid="studio-solo-banner"]').isVisible();
+    await mainPage.locator('[data-testid="studio-scene-shared_memory"]').click();
     await sleep(300);
-    const soloBannerGone = !(await mainPage.locator('text=公共现场完整独奏模式').isVisible());
+    const soloBannerGone = !(await mainPage.locator('[data-testid="studio-solo-banner"]').isVisible());
     record(
       'StudioE2E',
-      'Solo <-> Duet mode toggle',
+      'Full Song <-> Shared Memory (120s) scene toggle',
       soloBanner && soloBannerGone,
-      `soloBanner=${soloBanner}, backToDuet=${soloBannerGone}`
+      `soloBanner=${soloBanner}, backToSharedMemory=${soloBannerGone}`
     );
 
     // Studio: Duplicate track (3 -> 4)
