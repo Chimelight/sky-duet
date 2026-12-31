@@ -17,6 +17,7 @@ import type {
   InstrumentSamplePackResponse,
   KeyTestDoneEvent,
   OverlayBannerEvent,
+  PickedIconFile,
   PlaybackSnapshot,
   ProjectAnalysisResponse,
   RenameProjectResponse,
@@ -43,6 +44,9 @@ const LONG_RUNNING_NO_TIMEOUT_COMMANDS = new Set<string>([
   "calibrate_scene_key",
   "download_and_install_update",
   "test_key_sequence",
+  "pick_and_import_score_file",
+  "pick_and_save_custom_instrument_icon",
+  "pick_custom_instrument_icon_file",
 ]);
 
 let ipcTimeoutOverrideForTest: number | null = null;
@@ -208,6 +212,27 @@ export async function saveCustomInstrumentIcon(payload: {
   return invokeWithTimeout("save_custom_instrument_icon", payload);
 }
 
+export async function pickAndSaveCustomInstrumentIcon(
+  instrumentId: string
+): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    throw new DesktopRuntimeRequiredError();
+  }
+  return invokeWithTimeout<string | null>(
+    "pick_and_save_custom_instrument_icon",
+    { instrumentId }
+  );
+}
+
+export async function pickCustomInstrumentIconFile(): Promise<PickedIconFile | null> {
+  if (!isTauriRuntime()) {
+    throw new DesktopRuntimeRequiredError();
+  }
+  return invokeWithTimeout<PickedIconFile | null>(
+    "pick_custom_instrument_icon_file"
+  );
+}
+
 export async function deleteCustomInstrumentIcon(
   instrumentId: string
 ): Promise<void> {
@@ -259,6 +284,15 @@ export async function importScoreBase64(
   contentBase64: string
 ): Promise<ProjectAnalysisResponse> {
   return invokeWithTimeout("import_score_base64", { filename, contentBase64 });
+}
+
+export async function pickAndImportScoreFile(): Promise<ProjectAnalysisResponse | null> {
+  if (!isTauriRuntime()) {
+    throw new DesktopRuntimeRequiredError();
+  }
+  return invokeWithTimeout<ProjectAnalysisResponse | null>(
+    "pick_and_import_score_file"
+  );
 }
 
 export async function analyzeProject(

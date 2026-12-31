@@ -1163,12 +1163,21 @@ fn encode_base64(bytes: &[u8]) -> String {
 }
 
 fn read_icon_bytes_with_retry(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+
     const MAX_RETRIES: usize = 3;
     const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
+    let max_read = (MAX_ICON_BYTES + 1) as u64;
 
     let mut attempt = 0usize;
     loop {
-        match fs::read(path) {
+        let res = (|| -> std::io::Result<Vec<u8>> {
+            let file = fs::File::open(path)?;
+            let mut buf = Vec::new();
+            file.take(max_read).read_to_end(&mut buf)?;
+            Ok(buf)
+        })();
+        match res {
             Ok(bytes) => return Ok(bytes),
             Err(_) if attempt < MAX_RETRIES => {
                 attempt += 1;
@@ -1179,6 +1188,16 @@ fn read_icon_bytes_with_retry(path: &std::path::Path) -> std::io::Result<Vec<u8>
     }
 }
 
+/// Validated icon file loaded from a user-selected local path (never exposes full path to frontend).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedIconFile {
+    pub file_name: String,
+    pub ext: String,
+    pub mime: &'static str,
+    pub bytes: Vec<u8>,
+    pub data_url: String,
+}
+
 /// Thread-safe local store for user-uploaded custom instrument icons (`data_dir/instrument_icons/`).
 pub struct InstrumentIconStore {
     icons_dir: PathBuf,
@@ -1186,6 +1205,57 @@ pub struct InstrumentIconStore {
 }
 
 impl InstrumentIconStore {
+    pub fn validate_id(instrument_id: &str) -> Result<&str, String> {
+        validate_instrument_id(instrument_id)
+    }
+
+    pub fn read_validated_icon_file(path: &std::path::Path) -> Result<ValidatedIconFile, String> {
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.trim().is_empty())
+            .ok_or_else(|| "无法识别所选图标文件名".to_string())?
+            .to_string();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.trim().is_empty())
+            .ok_or_else(|| format!("图标文件名 '{}' 缺少有效扩展名", file_name))?;
+        let (norm_ext, mime) = normalize_icon_ext(ext)?;
+        let meta = fs::metadata(path).map_err(|e| format!("读取图标文件信息失败: {}", e))?;
+        if !meta.is_file() {
+            return Err("所选图标路径不是有效文件".to_string());
+        }
+        if meta.len() == 0 {
+            return Err("图标文件内容为空".to_string());
+        }
+        if meta.len() > MAX_ICON_BYTES as u64 {
+            return Err(format!(
+                "图标文件超出 2 MB 限制（当前 {} 字节）",
+                meta.len()
+            ));
+        }
+        let bytes =
+            read_icon_bytes_with_retry(path).map_err(|e| format!("读取图标文件失败: {}", e))?;
+        if bytes.is_empty() {
+            return Err("图标文件内容为空".to_string());
+        }
+        if bytes.len() > MAX_ICON_BYTES {
+            return Err(format!(
+                "图标文件超出 2 MB 限制（当前 {} 字节）",
+                bytes.len()
+            ));
+        }
+        let data_url = format!("data:{};base64,{}", mime, encode_base64(&bytes));
+        Ok(ValidatedIconFile {
+            file_name,
+            ext: norm_ext,
+            mime,
+            bytes,
+            data_url,
+        })
+    }
+
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         let icons_dir = data_dir.into().join("instrument_icons");
         let _ = fs::create_dir_all(&icons_dir);
@@ -1920,6 +1990,32 @@ mod tests {
         assert!(store.save_icon("foo.bar", "png", png_bytes).is_err());
         assert!(store.save_icon("", "png", png_bytes).is_err());
         assert!(store.remove_icon("../evil").is_err());
+
+        // 6. read_validated_icon_file validates extension, non-empty, <= 2 MB, and returns data_url without exposing path
+        let valid_png_path = dir.join("picked_bell.PNG");
+        fs::write(&valid_png_path, png_bytes).unwrap();
+        let validated = InstrumentIconStore::read_validated_icon_file(&valid_png_path)
+            .expect("valid PNG file must pass validation");
+        assert_eq!(validated.file_name, "picked_bell.PNG");
+        assert_eq!(validated.ext, "png");
+        assert_eq!(validated.mime, "image/png");
+        assert_eq!(validated.bytes, png_bytes);
+        assert!(validated.data_url.starts_with("data:image/png;base64,"));
+
+        let empty_png_path = dir.join("empty.png");
+        fs::write(&empty_png_path, b"").unwrap();
+        assert!(InstrumentIconStore::read_validated_icon_file(&empty_png_path).is_err());
+
+        let big_png_path = dir.join("oversize.png");
+        fs::write(&big_png_path, vec![7u8; MAX_ICON_BYTES + 1]).unwrap();
+        assert!(InstrumentIconStore::read_validated_icon_file(&big_png_path).is_err());
+
+        let bad_ext_path = dir.join("bad.gif");
+        fs::write(&bad_ext_path, b"GIF89a").unwrap();
+        assert!(InstrumentIconStore::read_validated_icon_file(&bad_ext_path).is_err());
+
+        assert!(InstrumentIconStore::validate_id("piano_standard").is_ok());
+        assert!(InstrumentIconStore::validate_id("../evil").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

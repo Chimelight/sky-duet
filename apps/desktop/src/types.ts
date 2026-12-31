@@ -469,6 +469,11 @@ export interface KeyAcousticProfile {
   sustainMidDipDb?: number;
 }
 
+export interface PickedIconFile {
+  fileName: string;
+  dataUrl: string;
+}
+
 export interface InstrumentAcousticProfile {
   referencePeakDb: number;
   keys: KeyAcousticProfile[];

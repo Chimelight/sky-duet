@@ -19,7 +19,7 @@ use skyduet_core::model::{
 use skyduet_core::splitter::{
     duplicate_track, merge_tracks, solo_mixdown, split_single_track_piano,
 };
-use skyduet_platform::config::{AppSettings, SyncConfig};
+use skyduet_platform::config::{AppSettings, LocaleMode, SyncConfig};
 use skyduet_platform::diagnostics::{
     build_diagnostic_markdown, get_github_token_status as load_github_token_status,
     load_github_token, save_github_token, submit_github_issue, DiagnosticContext, DiagnosticDraft,
@@ -863,6 +863,7 @@ pub struct SharedAppState {
     pub sampler_cancel_flag: Arc<AtomicBool>,
     pub update_cancel: Arc<AtomicBool>,
     pub update_running: Arc<AtomicBool>,
+    pub file_dialog_open: Arc<AtomicBool>,
     pub hotkey_guard: Arc<Mutex<HotkeyGuardState>>,
     pub hotkey_statuses: Arc<Mutex<Vec<HotkeyRegistrationStatus>>>,
     pub hotkey_shutdown: Arc<AtomicBool>,
@@ -989,6 +990,7 @@ impl SharedAppState {
             sampler_cancel_flag: Arc::new(AtomicBool::new(false)),
             update_cancel: Arc::new(AtomicBool::new(false)),
             update_running: Arc::new(AtomicBool::new(false)),
+            file_dialog_open: Arc::new(AtomicBool::new(false)),
             hotkey_guard: Arc::new(Mutex::new(HotkeyGuardState::new())),
             hotkey_statuses: Arc::new(Mutex::new(initial_hotkey_statuses)),
             hotkey_shutdown: Arc::new(AtomicBool::new(false)),
@@ -1410,6 +1412,267 @@ async fn save_custom_instrument_icon(
     .map_err(|e| format!("保存自定义图标任务异常: {}", e))?
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PickedIconFile {
+    pub file_name: String,
+    pub data_url: String,
+}
+
+const MAX_SCORE_IMPORT_BYTES: usize = 16 * 1024 * 1024;
+const ALLOWED_SCORE_EXTS: [&str; 5] = ["mid", "midi", "json", "txt", "skyduet"];
+const ALLOWED_ICON_DIALOG_EXTS: [&str; 5] = ["png", "webp", "jpg", "jpeg", "svg"];
+
+struct FileDialogGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for FileDialogGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
+
+fn try_acquire_file_dialog(state: &SharedAppState, zh: bool) -> Result<FileDialogGuard, String> {
+    state
+        .file_dialog_open
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .map(|_| FileDialogGuard {
+            flag: Arc::clone(&state.file_dialog_open),
+        })
+        .map_err(|_| {
+            if zh {
+                "已有文件选择窗口正在打开，请先完成或关闭当前对话框".to_string()
+            } else {
+                "A file dialog is already open. Please finish or close it first.".to_string()
+            }
+        })
+}
+
+#[cfg(windows)]
+fn system_ui_is_zh() -> bool {
+    extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+    }
+    // Win32 PRIMARYLANGID(langid) == LANG_CHINESE (0x04)
+    let lang_id = unsafe { GetUserDefaultUILanguage() };
+    (lang_id & 0x03ff) == 0x04
+}
+
+#[cfg(not(windows))]
+fn system_ui_is_zh() -> bool {
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                return trimmed.starts_with("zh");
+            }
+        }
+    }
+    false
+}
+
+fn is_zh_dialog_locale(state: &SharedAppState) -> bool {
+    let locale = state
+        .settings
+        .lock()
+        .map(|cfg| cfg.locale)
+        .unwrap_or(LocaleMode::System);
+    match locale {
+        LocaleMode::ZhCn => true,
+        LocaleMode::EnUs => false,
+        LocaleMode::System => system_ui_is_zh(),
+    }
+}
+
+fn build_native_file_dialog(
+    app: &AppHandle,
+    title: &str,
+    filter_name: &str,
+    extensions: &[&str],
+) -> rfd::AsyncFileDialog {
+    let dialog = rfd::AsyncFileDialog::new()
+        .set_title(title)
+        .add_filter(filter_name, extensions);
+    if let Some(main_win) = app.get_webview_window("main") {
+        dialog.set_parent(&main_win)
+    } else {
+        dialog
+    }
+}
+
+fn import_score_bytes_for_filename(filename: &str, bytes: &[u8]) -> Result<SkyDuetProject, String> {
+    if bytes.is_empty() {
+        return Err("曲谱或工程文件内容为空".to_string());
+    }
+    if bytes.len() > MAX_SCORE_IMPORT_BYTES {
+        return Err(format!(
+            "曲谱或工程文件超出 16 MB 限制（当前 {} 字节）",
+            bytes.len()
+        ));
+    }
+
+    let lower = filename.to_lowercase();
+    let title = filename
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(filename);
+
+    let mut project = if lower.ends_with(".skyduet") {
+        serde_json::from_slice::<SkyDuetProject>(bytes)
+            .map_err(|e| format!("invalid .skyduet file: {}", e))?
+    } else if lower.ends_with(".json") || lower.ends_with(".txt") {
+        SkyJsonImporter
+            .import_bytes(title, bytes)
+            .map_err(|e| e.to_string())?
+    } else {
+        MidiImporter
+            .import_bytes(title, bytes)
+            .map_err(|e| e.to_string())?
+    };
+
+    if project.meta.source_type == "midi" {
+        let key_info = find_optimal_major_key(&project.tracks);
+        project.tuning.target_key = key_info.best_key;
+        let highlights = recommend_highlights(&project, 3);
+        if let Some(top) = highlights.first() {
+            project.duet_clip.start_ms = top.start_ms;
+            project.duet_clip.end_ms = top.end_ms;
+        }
+    }
+
+    Ok(project)
+}
+
+fn read_and_import_score_path(path: &Path) -> Result<(String, SkyDuetProject), String> {
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.trim().is_empty())
+        .ok_or_else(|| "无法识别所选文件名".to_string())?
+        .to_string();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+        .ok_or_else(|| format!("文件 '{}' 缺少有效扩展名", filename))?;
+    if !ALLOWED_SCORE_EXTS.contains(&ext.as_str()) {
+        return Err(format!(
+            "不支持的文件格式 '.{}': 仅支持 .mid / .midi / .json / .txt / .skyduet",
+            ext
+        ));
+    }
+
+    let meta = fs::metadata(path).map_err(|e| format!("读取文件信息失败: {}", e))?;
+    if !meta.is_file() {
+        return Err("所选路径不是有效文件".to_string());
+    }
+    if meta.len() == 0 {
+        return Err("曲谱或工程文件内容为空".to_string());
+    }
+    if meta.len() > MAX_SCORE_IMPORT_BYTES as u64 {
+        return Err(format!(
+            "曲谱或工程文件超出 16 MB 限制（当前 {} 字节）",
+            meta.len()
+        ));
+    }
+
+    let mut bytes = Vec::new();
+    {
+        use std::io::Read;
+        let file = fs::File::open(path).map_err(|e| format!("读取文件失败: {}", e))?;
+        file.take((MAX_SCORE_IMPORT_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("读取文件失败: {}", e))?;
+    }
+    let project = import_score_bytes_for_filename(&filename, &bytes)?;
+    Ok((filename, project))
+}
+
+#[tauri::command]
+async fn pick_and_save_custom_instrument_icon(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+    instrument_id: String,
+) -> Result<Option<String>, String> {
+    InstrumentIconStore::validate_id(&instrument_id)?;
+    let zh = is_zh_dialog_locale(state.inner());
+    let _dialog_guard = try_acquire_file_dialog(state.inner(), zh)?;
+    let title = if zh {
+        "选择乐器自定义图标"
+    } else {
+        "Choose Custom Instrument Icon"
+    };
+    let filter_name = if zh {
+        "图标图片 (PNG / WebP / JPG / SVG)"
+    } else {
+        "Icon Images (PNG / WebP / JPG / SVG)"
+    };
+    let Some(handle) =
+        build_native_file_dialog(&app, title, filter_name, &ALLOWED_ICON_DIALOG_EXTS)
+            .pick_file()
+            .await
+    else {
+        return Ok(None);
+    };
+
+    let path = handle.path().to_path_buf();
+    let store = Arc::clone(&state.instrument_icon_store);
+    let logger = Arc::clone(&state.logger);
+    tauri::async_runtime::spawn_blocking(move || {
+        let validated = InstrumentIconStore::read_validated_icon_file(&path)?;
+        let data_url = store.save_icon(&instrument_id, &validated.ext, &validated.bytes)?;
+        logger.info(&format!(
+            "Saved custom instrument icon for '{}' via native dialog ({}, {} bytes)",
+            instrument_id,
+            validated.ext,
+            validated.bytes.len()
+        ));
+        let _ = app.emit("skyduet://instrument-icons-updated", &instrument_id);
+        Ok(Some(data_url))
+    })
+    .await
+    .map_err(|e| format!("选择并保存自定义图标任务异常: {}", e))?
+}
+
+#[tauri::command]
+async fn pick_custom_instrument_icon_file(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+) -> Result<Option<PickedIconFile>, String> {
+    let zh = is_zh_dialog_locale(state.inner());
+    let _dialog_guard = try_acquire_file_dialog(state.inner(), zh)?;
+    let title = if zh {
+        "选择乐器自定义图标"
+    } else {
+        "Choose Custom Instrument Icon"
+    };
+    let filter_name = if zh {
+        "图标图片 (PNG / WebP / JPG / SVG)"
+    } else {
+        "Icon Images (PNG / WebP / JPG / SVG)"
+    };
+    let Some(handle) =
+        build_native_file_dialog(&app, title, filter_name, &ALLOWED_ICON_DIALOG_EXTS)
+            .pick_file()
+            .await
+    else {
+        return Ok(None);
+    };
+
+    let path = handle.path().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        let validated = InstrumentIconStore::read_validated_icon_file(&path)?;
+        Ok(Some(PickedIconFile {
+            file_name: validated.file_name,
+            data_url: validated.data_url,
+        }))
+    })
+    .await
+    .map_err(|e| format!("选择自定义图标任务异常: {}", e))?
+}
+
 #[tauri::command]
 async fn delete_custom_instrument_icon(
     app: AppHandle,
@@ -1583,34 +1846,7 @@ async fn import_score_base64(
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(content_base64)
             .map_err(|e| format!("base64 decode failed: {}", e))?;
-        let lower = filename.to_lowercase();
-        let title = filename
-            .rsplit_once('.')
-            .map(|(stem, _)| stem)
-            .unwrap_or(&filename);
-
-        let mut project = if lower.ends_with(".skyduet") {
-            serde_json::from_slice::<SkyDuetProject>(&bytes)
-                .map_err(|e| format!("invalid .skyduet file: {}", e))?
-        } else if lower.ends_with(".json") || lower.ends_with(".txt") {
-            SkyJsonImporter
-                .import_bytes(title, &bytes)
-                .map_err(|e| e.to_string())?
-        } else {
-            MidiImporter
-                .import_bytes(title, &bytes)
-                .map_err(|e| e.to_string())?
-        };
-
-        if project.meta.source_type == "midi" {
-            let key_info = find_optimal_major_key(&project.tracks);
-            project.tuning.target_key = key_info.best_key;
-            let highlights = recommend_highlights(&project, 3);
-            if let Some(top) = highlights.first() {
-                project.duet_clip.start_ms = top.start_ms;
-                project.duet_clip.end_ms = top.end_ms;
-            }
-        }
+        let project = import_score_bytes_for_filename(&filename, &bytes)?;
 
         // Importing a new file starts a fresh local library entry without mutating active state before disk save.
         st.logger
@@ -1619,6 +1855,45 @@ async fn import_score_base64(
     })
     .await
     .map_err(|e| format!("导入谱面任务异常: {}", e))?
+}
+
+#[tauri::command]
+async fn pick_and_import_score_file(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+) -> Result<Option<ProjectAnalysisResponse>, String> {
+    let zh = is_zh_dialog_locale(state.inner());
+    let _dialog_guard = try_acquire_file_dialog(state.inner(), zh)?;
+    let title = if zh {
+        "导入曲谱或工程文件"
+    } else {
+        "Import Score or Project File"
+    };
+    let filter_name = if zh {
+        "曲谱与工程 (.mid / .midi / .json / .txt / .skyduet)"
+    } else {
+        "Scores & Projects (.mid / .midi / .json / .txt / .skyduet)"
+    };
+    let Some(handle) = build_native_file_dialog(&app, title, filter_name, &ALLOWED_SCORE_EXTS)
+        .pick_file()
+        .await
+    else {
+        return Ok(None);
+    };
+
+    let path = handle.path().to_path_buf();
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (filename, project) = read_and_import_score_path(&path)?;
+        st.logger.info(&format!(
+            "Imported score file via native dialog: {}",
+            filename
+        ));
+        let analysis = analyze_and_store_new(&app, project, &st)?;
+        Ok(Some(analysis))
+    })
+    .await
+    .map_err(|e| format!("选择并导入谱面任务异常: {}", e))?
 }
 
 #[tauri::command]
@@ -4548,6 +4823,8 @@ pub fn run() {
             load_instrument_sample_pack,
             list_custom_instrument_icons,
             save_custom_instrument_icon,
+            pick_and_save_custom_instrument_icon,
+            pick_custom_instrument_icon_file,
             delete_custom_instrument_icon,
             list_sampled_instruments,
             read_sample_wav_base64,
@@ -4556,6 +4833,7 @@ pub fn run() {
             list_audio_devices,
             load_demo_project,
             import_score_base64,
+            pick_and_import_score_file,
             analyze_project,
             split_track_cmd,
             duplicate_track_cmd,
@@ -7675,5 +7953,109 @@ mod tests {
             matched.is_some(),
             "F5 scanner must trigger on Winter Piano F5"
         );
+    }
+
+    #[test]
+    fn test_issue_81_read_and_import_score_path_validates_ext_size_and_imports_formats() {
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_issue81_score_pick_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Valid MIDI imports cleanly and populates optimal key + highlight clip
+        let midi_path = dir.join("demo_song.mid");
+        fs::write(&midi_path, build_demo_midi_bytes()).unwrap();
+        let (midi_name, midi_proj) =
+            read_and_import_score_path(&midi_path).expect("valid .mid should import");
+        assert_eq!(midi_name, "demo_song.mid");
+        assert_eq!(midi_proj.meta.source_type, "midi");
+        assert!(!midi_proj.tracks.is_empty());
+
+        // 2. Valid .skyduet round-trip imports cleanly
+        let skyduet_path = dir.join("saved_piece.skyduet");
+        fs::write(&skyduet_path, serde_json::to_vec(&midi_proj).unwrap()).unwrap();
+        let (proj_name, proj_loaded) =
+            read_and_import_score_path(&skyduet_path).expect("valid .skyduet should import");
+        assert_eq!(proj_name, "saved_piece.skyduet");
+        assert_eq!(proj_loaded.tracks.len(), midi_proj.tracks.len());
+
+        // 3. Disallowed extensions (.exe, .mp3, missing ext) are rejected before parsing
+        let exe_path = dir.join("malicious.exe");
+        fs::write(&exe_path, b"MZfake").unwrap();
+        assert!(read_and_import_score_path(&exe_path).is_err());
+
+        let mp3_path = dir.join("audio.mp3");
+        fs::write(&mp3_path, b"ID3fake").unwrap();
+        assert!(read_and_import_score_path(&mp3_path).is_err());
+
+        let no_ext_path = dir.join("noext");
+        fs::write(&no_ext_path, b"123").unwrap();
+        assert!(read_and_import_score_path(&no_ext_path).is_err());
+
+        // 4. Empty file and oversized (> 16 MB) file are rejected
+        let empty_path = dir.join("empty.mid");
+        fs::write(&empty_path, b"").unwrap();
+        assert!(read_and_import_score_path(&empty_path).is_err());
+
+        let huge_path = dir.join("huge.mid");
+        fs::write(&huge_path, vec![0u8; MAX_SCORE_IMPORT_BYTES + 1]).unwrap();
+        assert!(read_and_import_score_path(&huge_path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_issue_81_native_dialog_commands_are_async_and_never_accept_arbitrary_path_arg() {
+        let src = include_str!("lib.rs");
+        let runtime_src = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("lib.rs must contain #[cfg(test)]");
+
+        for cmd_name in [
+            "pick_and_import_score_file",
+            "pick_and_save_custom_instrument_icon",
+            "pick_custom_instrument_icon_file",
+        ] {
+            let needle = format!("async fn {}(", cmd_name);
+            let start = runtime_src
+                .find(&needle)
+                .unwrap_or_else(|| panic!("expected async command `{cmd_name}` in lib.rs"));
+            let sig_slice = &runtime_src[start..];
+            let sig_end = sig_slice
+                .find(") ->")
+                .unwrap_or_else(|| panic!("missing return type on `{cmd_name}`"));
+            let signature = &sig_slice[..sig_end];
+            assert!(
+                !signature.to_ascii_lowercase().contains("path"),
+                "native dialog command `{cmd_name}` must NEVER accept a frontend-supplied file path parameter: {signature}"
+            );
+            assert!(
+                runtime_src.contains(&format!("{},", cmd_name)),
+                "native dialog command `{cmd_name}` must be registered in generate_handler!"
+            );
+        }
+
+        // Also verify RAII file dialog exclusivity guard blocks concurrent dialogs and releases on drop
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_issue81_dialog_guard_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+        {
+            let _guard = try_acquire_file_dialog(&state, true).expect("first acquire succeeds");
+            assert!(
+                try_acquire_file_dialog(&state, true).is_err(),
+                "concurrent native file dialog must be rejected while one is open"
+            );
+            assert!(try_acquire_file_dialog(&state, false).is_err());
+        }
+        // Released cleanly on drop
+        let _guard2 =
+            try_acquire_file_dialog(&state, false).expect("guard must release cleanly after drop");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
