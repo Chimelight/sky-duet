@@ -15,12 +15,12 @@ import {
   X,
 } from "lucide-react";
 import {
-  DEFAULT_DRUM_PAD_LABELS,
   DEFAULT_REALM_SPOTS,
   DRUM_ROLE_PRESETS,
   KEY_NAMES,
   MAJOR_SCALE_OFFSETS_15,
   deriveGmDrumMapFromPadLabels,
+  getDefaultDrumPadLabels,
   type CustomRealmSpot,
   type DrumInstrumentProfile,
   type InstrumentProfile,
@@ -101,7 +101,7 @@ function getAuditionKeyNoteLabel(
   if (inst.archetype === "unpitched_8key_percussion") {
     const raw =
       drumProfiles[inst.id]?.padLabels[keyIndex] ??
-      DEFAULT_DRUM_PAD_LABELS[keyIndex] ??
+      getDefaultDrumPadLabels(inst.id)[keyIndex] ??
       `#${keyIndex}`;
     return drumPadLabel(raw);
   }
@@ -184,9 +184,9 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
   // 8-Key Drum Auditory Calibration Wizard state
   const [calibratingDrum, setCalibratingDrum] =
     useState<InstrumentProfile | null>(null);
-  const [wizardPadLabels, setWizardPadLabels] = useState<string[]>([
-    ...DEFAULT_DRUM_PAD_LABELS,
-  ]);
+  const [wizardPadLabels, setWizardPadLabels] = useState<string[]>(() =>
+    getDefaultDrumPadLabels()
+  );
   const [wizardPreviewingIdx, setWizardPreviewingIdx] = useState<number | null>(
     null
   );
@@ -387,14 +387,14 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
   const openDrumWizard = (inst: InstrumentProfile) => {
     const existing = drumProfiles[inst.id];
     setWizardPadLabels(
-      existing ? [...existing.padLabels] : [...DEFAULT_DRUM_PAD_LABELS]
+      existing ? [...existing.padLabels] : getDefaultDrumPadLabels(inst.id)
     );
     setCalibratingDrum(inst);
   };
 
   const derivedWizardMap = useMemo(
-    () => deriveGmDrumMapFromPadLabels(wizardPadLabels),
-    [wizardPadLabels]
+    () => deriveGmDrumMapFromPadLabels(wizardPadLabels, calibratingDrum?.id),
+    [wizardPadLabels, calibratingDrum?.id]
   );
 
   const handleSaveWizard = async () => {
@@ -402,10 +402,14 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
     savingWizardRef.current = true;
     setSavingWizard(true);
     try {
+      const defaultLabels = getDefaultDrumPadLabels(calibratingDrum.id);
       const normalized = wizardPadLabels.map(
-        (lbl, idx) => lbl.trim() || DEFAULT_DRUM_PAD_LABELS[idx]
+        (lbl, idx) => lbl.trim() || defaultLabels[idx]
       ) as [string, string, string, string, string, string, string, string];
-      const gmDrumMap = deriveGmDrumMapFromPadLabels(normalized);
+      const gmDrumMap = deriveGmDrumMapFromPadLabels(
+        normalized,
+        calibratingDrum.id
+      );
       const saved = await onSaveDrumProfile({
         instrumentId: calibratingDrum.id,
         padLabels: normalized,
@@ -1484,7 +1488,9 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
 
             <div className="flex items-center justify-between px-5 py-3 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/50">
               <button
-                onClick={() => setWizardPadLabels([...DEFAULT_DRUM_PAD_LABELS])}
+                onClick={() =>
+                  setWizardPadLabels(getDefaultDrumPadLabels(calibratingDrum?.id))
+                }
                 className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
               >
                 <RotateCcw className="w-3.5 h-3.5" />

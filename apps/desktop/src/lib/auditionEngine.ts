@@ -172,11 +172,28 @@ function isAudioContextLike(value: unknown): value is AudioContext {
   );
 }
 
+interface CachedSamplePack {
+  buffers: Map<number, AudioBuffer>;
+  keyGainDb: Map<number, number>;
+}
+
+/**
+ * Converts an optional relative loudness compensation in dB (clamped to `[-12, +6] dB`)
+ * to a linear Web Audio gain multiplier. Missing / non-finite / `0` values fall back to `1.0`.
+ */
+export function dbToClampedLinearGain(db: number | undefined): number {
+  if (db === undefined || !Number.isFinite(db) || db === 0) {
+    return 1;
+  }
+  const clamped = Math.max(-12, Math.min(6, db));
+  return Math.pow(10, clamped / 20);
+}
+
 /**
  * Multi-track real-time Web Audio audition engine with:
  * - Per-track GainNode for glitch-free live Mute / Solo mixing
  * - Generation-guarded scheduling + 10ms active-voice fadeout on seek/stop/pause/speed change
- * - Cached real WAV sample packs per instrument with high-quality Web Audio synth fallback
+ * - Cached real WAV sample packs per instrument with relative loudness restoration and Web Audio synth fallback
  * - Mockable AudioContext injection for deterministic unit tests
  */
 export class AuditionEngine {
@@ -199,7 +216,7 @@ export class AuditionEngine {
   private trackMix = new Map<string, TrackMixConfig>();
   private trackGainValues = new Map<string, number>();
 
-  private samplePackCache = new Map<string, Map<number, AudioBuffer>>();
+  private samplePackCache = new Map<string, CachedSamplePack>();
   private missingSamplePacks = new Set<string>();
   private samplePackInflight = new Map<string, Promise<boolean>>();
 
@@ -507,7 +524,7 @@ export class AuditionEngine {
 
   private touchSamplePack(
     instrumentId: string
-  ): Map<number, AudioBuffer> | undefined {
+  ): CachedSamplePack | undefined {
     const existing = this.samplePackCache.get(instrumentId);
     if (!existing) return undefined;
     this.samplePackCache.delete(instrumentId);
@@ -517,13 +534,13 @@ export class AuditionEngine {
 
   private setCachedSamplePack(
     instrumentId: string,
-    decodedMap: Map<number, AudioBuffer>
+    pack: CachedSamplePack
   ): void {
     this.missingSamplePacks.delete(instrumentId);
     if (this.samplePackCache.has(instrumentId)) {
       this.samplePackCache.delete(instrumentId);
     }
-    this.samplePackCache.set(instrumentId, decodedMap);
+    this.samplePackCache.set(instrumentId, pack);
     while (this.samplePackCache.size > this.maxCachedSamplePacks) {
       const oldestKey = this.samplePackCache.keys().next().value;
       if (oldestKey === undefined) break;
@@ -537,6 +554,10 @@ export class AuditionEngine {
 
   hasCachedSamplePack(instrumentId: string): boolean {
     return this.samplePackCache.has(instrumentId);
+  }
+
+  getCachedKeyGainDb(instrumentId: string, keyIndex: number): number {
+    return this.samplePackCache.get(instrumentId)?.keyGainDb.get(keyIndex) ?? 0;
   }
 
   /**
@@ -573,6 +594,7 @@ export class AuditionEngine {
         }
         const ctx = this.ensureContext();
         const decodedMap = new Map<number, AudioBuffer>();
+        const keyGainDb = new Map<number, number>();
         const entries = Object.entries(pack.keyWavsBase64);
         await Promise.all(
           entries.map(async ([keyStr, b64]) => {
@@ -589,7 +611,27 @@ export class AuditionEngine {
           })
         );
         if (decodedMap.size > 0) {
-          this.setCachedSamplePack(instrumentId, decodedMap);
+          if (pack.keyGainDb && Object.keys(pack.keyGainDb).length > 0) {
+            for (const [kStr, db] of Object.entries(pack.keyGainDb)) {
+              const kIdx = Number(kStr);
+              if (Number.isFinite(kIdx) && typeof db === "number" && Number.isFinite(db)) {
+                keyGainDb.set(kIdx, Math.max(-12, Math.min(6, db)));
+              }
+            }
+          } else if (
+            pack.keyRawPeakDb &&
+            typeof pack.referencePeakDb === "number" &&
+            Number.isFinite(pack.referencePeakDb)
+          ) {
+            for (const [kStr, rawDb] of Object.entries(pack.keyRawPeakDb)) {
+              const kIdx = Number(kStr);
+              if (Number.isFinite(kIdx) && typeof rawDb === "number" && Number.isFinite(rawDb)) {
+                const delta = Math.max(-12, Math.min(6, rawDb - pack.referencePeakDb));
+                keyGainDb.set(kIdx, delta);
+              }
+            }
+          }
+          this.setCachedSamplePack(instrumentId, { buffers: decodedMap, keyGainDb });
           return true;
         }
         this.samplePackCache.delete(instrumentId);
@@ -976,7 +1018,7 @@ export class AuditionEngine {
     gainLevel: number
   ): void {
     const cachedPack = this.touchSamplePack(instrumentId);
-    const sampleBuf = cachedPack?.get(keyIndex);
+    const sampleBuf = cachedPack?.buffers.get(keyIndex);
 
     if (sampleBuf) {
       const src = ctx.createBufferSource();
@@ -991,9 +1033,12 @@ export class AuditionEngine {
         ? when + holdSec + 0.14
         : when + Math.min(3.5, sampleBuf.duration || 1.2);
 
-      env.gain.setValueAtTime(gainLevel * 1.15, when);
+      const loudnessComp = dbToClampedLinearGain(cachedPack?.keyGainDb.get(keyIndex));
+      const effectiveGain = Math.min(1.5, gainLevel * 1.15 * loudnessComp);
+
+      env.gain.setValueAtTime(effectiveGain, when);
       if (inst?.supportsSustain) {
-        env.gain.setValueAtTime(gainLevel * 1.15, when + holdSec);
+        env.gain.setValueAtTime(effectiveGain, when + holdSec);
         env.gain.linearRampToValueAtTime(0.0001, stopAt);
       }
 

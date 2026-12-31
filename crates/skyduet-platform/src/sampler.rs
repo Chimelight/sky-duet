@@ -1,6 +1,7 @@
 use crate::driver::{
     AudioLoopbackSession, AudioLoopbackSource, KeyOutputDriver, PlatformError, SafeKeyGuard,
 };
+use crate::storage::write_file_atomic;
 use serde::{Deserialize, Serialize};
 use skyduet_core::dsp::{
     detect_pitch_yin_robust, detect_sustain_capability, detect_sustain_capability_ab,
@@ -12,6 +13,34 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Purely observational per-key acoustic metadata recorded BEFORE peak normalization.
+/// NEVER used to trigger extra probe presses or override `InstrumentProfile.supports_sustain` (INV-3).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyAcousticProfile {
+    pub key_index: u8,
+    /// Raw peak amplitude in dBFS (`20 * log10(peak)`, floored at `-96.0`) before normalization.
+    pub raw_peak_db: f32,
+    /// Observational attack duration (ms) from trimmed start to 90% of smoothed peak envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attack_ms: Option<f32>,
+    /// Observational decay time (ms) from peak envelope until envelope falls by 20 dB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decay_20db_ms: Option<f32>,
+    /// Observational mid-window RMS delta (dB) comparing `[450..600ms]` vs `[120..360ms]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sustain_mid_dip_db: Option<f32>,
+}
+
+/// Purely observational instrument-level acoustic summary persisted in `manifest.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstrumentAcousticProfile {
+    /// Reference peak level (median of finite key `raw_peak_db` values, in dBFS).
+    pub reference_peak_db: f32,
+    pub keys: Vec<KeyAcousticProfile>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,6 +55,9 @@ pub struct AutoSampleResult {
     pub sample_dir: String,
     pub sample_files: Vec<String>,
     pub total_bytes: u64,
+    /// Purely observational acoustic profile captured before peak normalization (INV-3 / NG-6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acoustic_profile: Option<InstrumentAcousticProfile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -340,6 +372,7 @@ where
 
     // Step 2: Capture every key at native sample rate with attack-safe pre-roll
     let mut sample_files = Vec::with_capacity(key_labels.len());
+    let mut key_acoustics = Vec::with_capacity(key_labels.len());
     let mut total_bytes = 0u64;
     let mut recorded_sr = probe_sr;
 
@@ -377,15 +410,19 @@ where
             return Err(err);
         }
 
-        let processed = trim_and_normalize_sample_native(&raw_pcm, sr);
+        let (processed, key_profile) =
+            trim_and_normalize_sample_with_profile(&raw_pcm, sr, idx as u8, pre_delay_ms);
+        key_acoustics.push(key_profile);
         let filename = format!("key_{:02}.wav", idx);
         let file_path: PathBuf = inst_dir.join(&filename);
         write_wav_16bit(&file_path, sr, &processed)?;
         total_bytes += fs::metadata(&file_path)?.len();
         sample_files.push(filename);
 
-        if !fast_test_mode {
-            if let Err(err) = sleep_cancellable(220, cancel_ref) {
+        if !fast_test_mode && idx + 1 < key_labels.len() {
+            if let Err(err) =
+                wait_for_inter_key_quiet(session.as_mut(), supports_sustain, cancel_ref)
+            {
                 driver.release_all_pressed();
                 return Err(err);
             }
@@ -405,6 +442,8 @@ where
         message: format!("采音完成（{} 键 · {}Hz）", key_count, recorded_sr),
     });
 
+    let acoustic_profile = build_instrument_acoustic_profile(key_acoustics);
+
     let result = AutoSampleResult {
         instrument_id: instrument_id.to_string(),
         key_count,
@@ -415,14 +454,41 @@ where
         sample_dir: inst_dir.display().to_string(),
         sample_files,
         total_bytes,
+        acoustic_profile,
     };
 
     let manifest_path = inst_dir.join("manifest.json");
     let json = serde_json::to_string_pretty(&result)
         .map_err(|e| PlatformError::AudioLoopback(e.to_string()))?;
-    fs::write(manifest_path, json)?;
+    write_file_atomic(&manifest_path, json.as_bytes())?;
 
     Ok(result)
+}
+
+/// Waits between consecutive key captures so slow-decay / sustain reverb tail decays before
+/// pressing the next key: baseline cooldown plus bounded quiet-floor settling on the live session.
+fn wait_for_inter_key_quiet(
+    session: &mut dyn AudioLoopbackSession,
+    supports_sustain: bool,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<(), PlatformError> {
+    let base_cooldown_ms = if supports_sustain { 550 } else { 450 };
+    sleep_cancellable(base_cooldown_ms, cancel_flag)?;
+
+    const QUIET_PEAK_THRESHOLD: f32 = 0.015; // ~ -36.5 dBFS
+    const PROBE_WINDOW_MS: u64 = 150;
+    const MAX_PROBES: usize = 3;
+
+    for _ in 0..MAX_PROBES {
+        check_sampler_cancelled(cancel_flag)?;
+        let (probe_pcm, _) =
+            session.capture_window_with_action(PROBE_WINDOW_MS, 0, cancel_flag, &mut || Ok(()))?;
+        let peak = probe_pcm.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
+        if peak <= QUIET_PEAK_THRESHOLD {
+            break;
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -506,23 +572,296 @@ fn capture_key_with_hold<D: KeyOutputDriver>(
     })
 }
 
-/// Trims leading silence (3ms pre-roll), applies a 60ms smooth exponential tail fade-out,
-/// peak-normalizes to -1.5 dBFS, and keeps the native sample rate intact (no downsampling).
-pub fn trim_and_normalize_sample_native(raw: &[f32], sr: u32) -> Vec<i16> {
-    if raw.is_empty() {
-        return Vec::new();
+fn linear_to_dbfs(amp: f32) -> f32 {
+    if !amp.is_finite() || amp <= 1e-5 {
+        -96.0
+    } else {
+        (20.0 * amp.log10()).clamp(-96.0, 0.0)
     }
-    let peak = raw.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
+}
+
+fn round_1dp(v: f32) -> f32 {
+    (v * 10.0).round() / 10.0
+}
+
+fn build_instrument_acoustic_profile(
+    keys: Vec<KeyAcousticProfile>,
+) -> Option<InstrumentAcousticProfile> {
+    if keys.is_empty() {
+        return None;
+    }
+    let mut peaks: Vec<f32> = keys
+        .iter()
+        .map(|k| k.raw_peak_db)
+        .filter(|db| db.is_finite() && *db > -90.0)
+        .collect();
+    if peaks.is_empty() {
+        peaks = keys
+            .iter()
+            .map(|k| k.raw_peak_db)
+            .filter(|db| db.is_finite())
+            .collect();
+    }
+    if peaks.is_empty() {
+        return None;
+    }
+    peaks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = peaks.len() / 2;
+    let median = if peaks.len() % 2 == 1 {
+        peaks[mid]
+    } else {
+        0.5 * (peaks[mid - 1] + peaks[mid])
+    };
+    Some(InstrumentAcousticProfile {
+        reference_peak_db: round_1dp(median),
+        keys,
+    })
+}
+
+fn detect_valley_scan_start(raw: &[f32], sr: u32, expected_onset_ms: u64) -> usize {
+    if raw.is_empty() || sr == 0 {
+        return 0;
+    }
+    let ms_to_idx = |ms: u64| -> usize { ((sr as u64).saturating_mul(ms) / 1000) as usize };
+    let head_len = raw.len().min(ms_to_idx(550));
+    if head_len < ms_to_idx(80) {
+        return 0;
+    }
+
+    let win = ms_to_idx(15).max(1);
+    let mut prefix = Vec::with_capacity(head_len + 1);
+    prefix.push(0.0f64);
+    for &s in &raw[..head_len] {
+        prefix.push(prefix.last().copied().unwrap_or(0.0) + (s.abs() as f64));
+    }
+    let half = win / 2;
+    let mut env = vec![0.0f32; head_len];
+    for (i, slot) in env.iter_mut().enumerate() {
+        let lo = i.saturating_sub(half);
+        let hi = (i + half + 1).min(head_len);
+        *slot = ((prefix[hi] - prefix[lo]) / (hi - lo).max(1) as f64) as f32;
+    }
+
+    let global_peak_env = env.iter().copied().fold(0.0f32, f32::max);
+    if global_peak_env <= 1e-4 {
+        return 0;
+    }
+
+    let (onset_floor, search_lo, max_hi) = if expected_onset_ms > 0 {
+        let floor = ms_to_idx(expected_onset_ms.saturating_sub(15)).min(head_len.saturating_sub(1));
+        let lo = ms_to_idx(expected_onset_ms.saturating_sub(25)).min(head_len.saturating_sub(1));
+        let hi = ms_to_idx(expected_onset_ms.saturating_add(300)).min(head_len);
+        (floor, lo, hi)
+    } else if raw.len() > ms_to_idx(1_350) {
+        let lo = ms_to_idx(120).min(head_len.saturating_sub(1));
+        let hi = ms_to_idx(360).min(head_len);
+        (0, lo, hi)
+    } else {
+        return 0;
+    };
+
+    // Locate the real onset main peak first and strictly cap the valley search BEFORE it,
+    // so short percussive attacks + post-attack decay dips/cavity resonances or post-hit
+    // silence can never pull the valley past the true onset peak.
+    let find_argmax = |from: usize, to: usize| -> usize {
+        let mut best_idx = from;
+        let mut best_val = env[from];
+        for (offset, &val) in env[from..to].iter().enumerate() {
+            if val > best_val {
+                best_val = val;
+                best_idx = from + offset;
+            }
+        }
+        best_idx
+    };
+
+    let mut main_peak_idx = find_argmax(onset_floor, head_len);
+
+    // When `expected_onset_ms > 0`, a peak sitting right on the `expected_onset_ms - 15ms`
+    // left boundary is a decaying pre-press bleed tail entering the window. Walk past the
+    // initial downward slope until a genuine post-valley rise begins, then locate the real
+    // onset peak after that valley.
+    if expected_onset_ms > 0
+        && main_peak_idx <= onset_floor.saturating_add(ms_to_idx(5))
+        && env[main_peak_idx] > 0.005
+    {
+        let mut cur_min_idx = main_peak_idx;
+        let mut cur_min_val = env[main_peak_idx];
+        let mut rise_idx: Option<usize> = None;
+        for (offset, &val) in env[main_peak_idx..max_hi].iter().enumerate() {
+            let idx = main_peak_idx + offset;
+            if val < cur_min_val {
+                cur_min_val = val;
+                cur_min_idx = idx;
+            } else if val > cur_min_val * 1.5 + 0.005 {
+                rise_idx = Some(idx);
+                break;
+            }
+        }
+        if rise_idx.is_some() && cur_min_idx < head_len {
+            main_peak_idx = find_argmax(cur_min_idx, head_len);
+        }
+    }
+
+    let search_hi = main_peak_idx.min(max_hi);
+
+    if search_hi > search_lo + 1 {
+        let mut v_idx = search_lo;
+        let mut v_val = env[search_lo];
+        for (offset, &val) in env[search_lo..search_hi].iter().enumerate() {
+            if val < v_val {
+                v_val = val;
+                v_idx = search_lo + offset;
+            }
+        }
+
+        let pre_peak_env = env[..v_idx].iter().copied().fold(0.0f32, f32::max);
+        let post_peak_env = env[main_peak_idx];
+        let has_clear_valley = pre_peak_env > 0.005
+            && post_peak_env >= global_peak_env * 0.25
+            && v_val < post_peak_env * 0.45;
+
+        if has_clear_valley {
+            return v_idx;
+        }
+    }
+
+    // Even without a deep valley, audio strictly before `expected_onset_ms - 15ms` occurred
+    // before the key press and can only be residual bleed from the previous key.
+    if expected_onset_ms >= 30 {
+        let pre_press_floor = ms_to_idx(expected_onset_ms - 15).min(raw.len().saturating_sub(1));
+        let post_peak = raw[pre_press_floor..]
+            .iter()
+            .fold(0.0f32, |acc, &x| acc.max(x.abs()));
+        if post_peak >= 1e-4 {
+            return pre_press_floor;
+        }
+    }
+
+    0
+}
+
+fn measure_observational_features(
+    trimmed: &[f32],
+    sr: u32,
+    key_index: u8,
+    raw_peak: f32,
+) -> KeyAcousticProfile {
+    let raw_peak_db = round_1dp(linear_to_dbfs(raw_peak));
+    if trimmed.is_empty() || sr == 0 || raw_peak <= 1e-4 {
+        return KeyAcousticProfile {
+            key_index,
+            raw_peak_db,
+            attack_ms: None,
+            decay_20db_ms: None,
+            sustain_mid_dip_db: None,
+        };
+    }
+
+    // 10ms RMS frames for purely observational envelope metrics
+    let hop = ((sr as usize) * 10 / 1000).max(1);
+    let mut frame_rms: Vec<f32> = Vec::with_capacity(trimmed.len() / hop + 1);
+    for chunk in trimmed.chunks(hop) {
+        let sq: f64 = chunk.iter().map(|&x| (x as f64) * (x as f64)).sum();
+        frame_rms.push((sq / chunk.len().max(1) as f64).sqrt() as f32);
+    }
+
+    let (peak_frame, peak_rms) = frame_rms
+        .iter()
+        .copied()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .unwrap_or((0, 0.0));
+
+    let attack_ms = if peak_rms > 1e-4 {
+        let target = peak_rms * 0.90;
+        frame_rms[..=peak_frame]
+            .iter()
+            .position(|&r| r >= target)
+            .map(|idx| round_1dp((idx * hop) as f32 * 1000.0 / sr as f32))
+    } else {
+        None
+    };
+
+    let decay_20db_ms = if peak_rms > 1e-4 {
+        let thresh = peak_rms * 0.10; // -20 dB
+        frame_rms[peak_frame..]
+            .iter()
+            .position(|&r| r <= thresh)
+            .map(|rel| round_1dp((rel * hop) as f32 * 1000.0 / sr as f32))
+    } else {
+        None
+    };
+
+    // Observational mid-window RMS delta comparing [450..600ms] vs [120..360ms]
+    let idx_120 = (sr as usize).saturating_mul(120) / 1000;
+    let idx_360 = (sr as usize).saturating_mul(360) / 1000;
+    let idx_450 = (sr as usize).saturating_mul(450) / 1000;
+    let idx_600 = (sr as usize).saturating_mul(600) / 1000;
+    let sustain_mid_dip_db = if trimmed.len() >= idx_600 && idx_360 > idx_120 && idx_600 > idx_450 {
+        let rms_of = |slice: &[f32]| -> f32 {
+            let sq: f64 = slice.iter().map(|&x| (x as f64) * (x as f64)).sum();
+            (sq / slice.len().max(1) as f64).sqrt() as f32
+        };
+        let early = rms_of(&trimmed[idx_120..idx_360]);
+        let mid = rms_of(&trimmed[idx_450..idx_600]);
+        if early > 1e-4 && mid > 1e-5 {
+            Some(round_1dp(20.0 * (mid / early).log10()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    KeyAcousticProfile {
+        key_index,
+        raw_peak_db,
+        attack_ms,
+        decay_20db_ms,
+        sustain_mid_dip_db,
+    }
+}
+
+/// Trims pre-key bleed & leading silence (3ms pre-roll) anchored to `expected_onset_ms` via
+/// energy-valley detection, records purely observational acoustic metadata BEFORE normalization
+/// (`rawPeakDb`, `attackMs`, `decay20dbMs`, `sustainMidDipDb`), applies a 60ms smooth exponential
+/// tail fade-out, and peak-normalizes to -1.5 dBFS at native sample rate.
+pub fn trim_and_normalize_sample_with_profile(
+    raw: &[f32],
+    sr: u32,
+    key_index: u8,
+    expected_onset_ms: u64,
+) -> (Vec<i16>, KeyAcousticProfile) {
+    if raw.is_empty() {
+        return (
+            Vec::new(),
+            KeyAcousticProfile {
+                key_index,
+                raw_peak_db: -96.0,
+                attack_ms: None,
+                decay_20db_ms: None,
+                sustain_mid_dip_db: None,
+            },
+        );
+    }
+
+    let scan_start = detect_valley_scan_start(raw, sr, expected_onset_ms);
+    let active_slice = &raw[scan_start..];
+    let peak = active_slice.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
     let thresh = (peak * 0.05).max(1e-4);
 
-    // Trim leading silence with 3ms pre-roll
+    // Trim leading silence with 3ms pre-roll (never stepping back before scan_start bleed boundary)
     let pre_roll = ((sr as usize) * 3) / 1000;
-    let first_active = raw
+    let rel_active = active_slice
         .iter()
         .position(|&x| x.abs() >= thresh)
-        .unwrap_or(0)
-        .saturating_sub(pre_roll);
+        .unwrap_or(0);
+    let first_active = scan_start + rel_active.saturating_sub(pre_roll);
     let mut trimmed = raw[first_active..].to_vec();
+
+    let trimmed_peak = trimmed.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
+    let profile = measure_observational_features(&trimmed, sr, key_index, trimmed_peak);
 
     // Apply 60ms smooth exponential tail fade-out down to exact 0.0 to avoid click/pop
     let fade_len = (((sr as usize) * 60) / 1000).min(trimmed.len());
@@ -535,11 +874,22 @@ pub fn trim_and_normalize_sample_native(raw: &[f32], sr: u32) -> Vec<i16> {
     }
 
     // Peak normalize to -1.5 dBFS
-    let norm = if peak > 1e-5 { 0.85 / peak } else { 1.0 };
-    trimmed
+    let norm = if trimmed_peak > 1e-5 {
+        0.85 / trimmed_peak
+    } else {
+        1.0
+    };
+    let pcm = trimmed
         .into_iter()
         .map(|s| ((s * norm).clamp(-1.0, 1.0) * 32767.0) as i16)
-        .collect()
+        .collect();
+    (pcm, profile)
+}
+
+/// Trims leading silence (3ms pre-roll) and optional long-sample pre-key bleed, applies a 60ms
+/// smooth exponential tail fade-out, peak-normalizes to -1.5 dBFS, and keeps native sample rate.
+pub fn trim_and_normalize_sample_native(raw: &[f32], sr: u32) -> Vec<i16> {
+    trim_and_normalize_sample_with_profile(raw, sr, 0, 0).0
 }
 
 fn write_wav_16bit(path: &Path, sr: u32, pcm: &[i16]) -> std::io::Result<()> {
@@ -1660,6 +2010,340 @@ mod tests {
             .join("piano_standard")
             .join("manifest.json")
             .exists());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_valley_onset_trimming_strips_prekey_bleed_and_preserves_clean_onset() {
+        let sr = 48_000u32;
+        let ms = |m: usize| (sr as usize * m) / 1000;
+
+        // 1. Pre-press bleed before expected_onset_ms=60ms, valley at 65ms, real onset at 95ms (peak 0.50 -> -6.0 dBFS)
+        let mut with_bleed = vec![0.0f32; ms(1_500)];
+        for (i, slot) in with_bleed[..ms(55)].iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            *slot = 0.30 * (-t * 40.0).exp() * (2.0 * std::f32::consts::PI * 261.63 * t).sin();
+        }
+        for (i, slot) in with_bleed[ms(95)..].iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            *slot = 0.50 * (-t * 1.5).exp() * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+        }
+        let (pcm_bleed, prof_bleed) =
+            trim_and_normalize_sample_with_profile(&with_bleed, sr, 1, 60);
+        // Should trim away the ~92ms bleed prefix -> remaining ~1408ms (~67,584 samples)
+        assert!(
+            pcm_bleed.len() <= ms(1_430) && pcm_bleed.len() >= ms(1_380),
+            "expected ~1408ms after stripping 95ms pre-key bleed, got {} samples",
+            pcm_bleed.len()
+        );
+        // Peak recorded BEFORE normalization must reflect the true 0.50 (-6.0 dBFS) real onset
+        assert!(
+            (prof_bleed.raw_peak_db - (-6.0)).abs() < 0.4,
+            "expected rawPeakDb ~ -6.0 dBFS, got {}",
+            prof_bleed.raw_peak_db
+        );
+
+        // 2. Long (>1.35s) recording with 240ms previous-key bleed in auto mode (expected_onset_ms=0)
+        let mut long_bleed = vec![0.0f32; ms(1_600)];
+        for (i, slot) in long_bleed[..ms(200)].iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            *slot = 0.35 * (-t * 16.0).exp() * (2.0 * std::f32::consts::PI * 330.0 * t).sin();
+        }
+        for (i, slot) in long_bleed[ms(260)..].iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            *slot = 0.80 * (-t * 1.2).exp() * (2.0 * std::f32::consts::PI * 523.25 * t).sin();
+        }
+        let (pcm_long, prof_long) = trim_and_normalize_sample_with_profile(&long_bleed, sr, 2, 0);
+        assert!(
+            pcm_long.len() <= ms(1_360) && pcm_long.len() >= ms(1_310),
+            "expected ~1340ms after stripping 260ms long-sample bleed, got {} samples",
+            pcm_long.len()
+        );
+        assert!(
+            (prof_long.raw_peak_db - (-1.9)).abs() < 0.4,
+            "expected rawPeakDb ~ -1.9 dBFS, got {}",
+            prof_long.raw_peak_db
+        );
+
+        // 3. Clean zero-bleed onset starting at t=0 must NOT be over-trimmed
+        let mut clean = vec![0.0f32; ms(1_500)];
+        for (i, slot) in clean.iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            *slot = 0.25 * (-t * 2.5).exp() * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+        }
+        let (pcm_clean, prof_clean) = trim_and_normalize_sample_with_profile(&clean, sr, 0, 0);
+        assert!(
+            pcm_clean.len() >= ms(1_490),
+            "clean zero-bleed onset must keep full ~1500ms length, got {} samples",
+            pcm_clean.len()
+        );
+        assert!(
+            (prof_clean.raw_peak_db - (-12.0)).abs() < 0.4,
+            "expected rawPeakDb ~ -12.0 dBFS, got {}",
+            prof_clean.raw_peak_db
+        );
+
+        // 4. Short drum attack (75..120ms) + decay dip (125ms) + cavity resonance bump (160ms, >=25% peak)
+        //    must NEVER be mis-trimmed past its true 75ms attack peak.
+        let mut short_drum_cavity = vec![0.0f32; ms(1_500)];
+        for (i, slot) in short_drum_cavity[ms(75)..ms(120)].iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            *slot = 0.80 * (-t * 60.0).exp() * (2.0 * std::f32::consts::PI * 180.0 * t).sin();
+        }
+        // Cavity resonance bump at 150..210ms (~35% of main peak, after a deep dip at 125ms)
+        for (i, slot) in short_drum_cavity[ms(150)..ms(210)].iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            let env_bump = (std::f32::consts::PI * t / 0.06).sin().max(0.0);
+            *slot = 0.28 * env_bump * (2.0 * std::f32::consts::PI * 120.0 * t).sin();
+        }
+        let expected_drum_peak_db = round_1dp(linear_to_dbfs(
+            short_drum_cavity[ms(75)..ms(120)]
+                .iter()
+                .fold(0.0f32, |acc, &x| acc.max(x.abs())),
+        ));
+        let (pcm_drum_cavity, prof_drum_cavity) =
+            trim_and_normalize_sample_with_profile(&short_drum_cavity, sr, 0, 60);
+        // Should start around 72ms -> remaining ~1428ms (if mis-trimmed at 125ms dip, len would be <= 1360ms)
+        assert!(
+            pcm_drum_cavity.len() >= ms(1_410) && pcm_drum_cavity.len() <= ms(1_440),
+            "short drum attack with post-decay cavity resonance must not be mis-trimmed, got {} samples",
+            pcm_drum_cavity.len()
+        );
+        assert!(
+            (prof_drum_cavity.raw_peak_db - expected_drum_peak_db).abs() < 0.2,
+            "expected main drum attack rawPeakDb ~ {} dBFS (not cavity bump), got {}",
+            expected_drum_peak_db,
+            prof_drum_cavity.raw_peak_db
+        );
+
+        // 5. Pre-key bleed extending past expected_onset_ms-15ms (0..55ms), valley at 60ms,
+        //    short drum at 75..120ms, followed by complete silence 120..1500ms:
+        //    valley must land at ~60ms (NOT post-drum silence) so 45..55ms bleed is stripped.
+        let mut bleed_then_short_drum = vec![0.0f32; ms(1_500)];
+        for (i, slot) in bleed_then_short_drum[..ms(55)].iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            *slot = 0.35 * (-t * 15.0).exp() * (2.0 * std::f32::consts::PI * 220.0 * t).sin();
+        }
+        for (i, slot) in bleed_then_short_drum[ms(75)..ms(120)]
+            .iter_mut()
+            .enumerate()
+        {
+            let t = i as f32 / sr as f32;
+            *slot = 0.70 * (-t * 50.0).exp() * (2.0 * std::f32::consts::PI * 160.0 * t).sin();
+        }
+        let expected_short_bleed_peak_db = round_1dp(linear_to_dbfs(
+            bleed_then_short_drum[ms(75)..ms(120)]
+                .iter()
+                .fold(0.0f32, |acc, &x| acc.max(x.abs())),
+        ));
+        let (pcm_short_bleed, prof_short_bleed) =
+            trim_and_normalize_sample_with_profile(&bleed_then_short_drum, sr, 3, 60);
+        // Should trim past the 60ms valley -> start around 72ms -> remaining ~1428ms
+        // (if fallback to 45ms occurred, len would be ~1455ms and include 45..55ms bleed)
+        assert!(
+            pcm_short_bleed.len() <= ms(1_438) && pcm_short_bleed.len() >= ms(1_410),
+            "bleed extending past 45ms before a short drum + silence must be stripped, got {} samples",
+            pcm_short_bleed.len()
+        );
+        assert!(
+            (prof_short_bleed.raw_peak_db - expected_short_bleed_peak_db).abs() < 0.2,
+            "expected short drum rawPeakDb ~ {} dBFS, got {}",
+            expected_short_bleed_peak_db,
+            prof_short_bleed.raw_peak_db
+        );
+
+        // 5b. Loud decaying pre-key bleed louder than the new quiet short drum at 45ms boundary
+        let mut loud_bleed_quiet_drum = vec![0.0f32; ms(1_500)];
+        for (i, slot) in loud_bleed_quiet_drum[..ms(55)].iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            *slot = 0.80 * (-t * 15.0).exp() * (2.0 * std::f32::consts::PI * 220.0 * t).sin();
+        }
+        for (i, slot) in loud_bleed_quiet_drum[ms(75)..ms(120)]
+            .iter_mut()
+            .enumerate()
+        {
+            let t = i as f32 / sr as f32;
+            *slot = 0.35 * (-t * 30.0).exp() * (2.0 * std::f32::consts::PI * 260.0 * t).sin();
+        }
+        let expected_quiet_drum_peak_db = round_1dp(linear_to_dbfs(
+            loud_bleed_quiet_drum[ms(75)..ms(120)]
+                .iter()
+                .fold(0.0f32, |acc, &x| acc.max(x.abs())),
+        ));
+        let (pcm_loud_bleed, prof_loud_bleed) =
+            trim_and_normalize_sample_with_profile(&loud_bleed_quiet_drum, sr, 7, 60);
+        assert!(
+            pcm_loud_bleed.len() <= ms(1_438) && pcm_loud_bleed.len() >= ms(1_410),
+            "loud bleed entering 45ms boundary before quieter drum must be stripped, got {} samples",
+            pcm_loud_bleed.len()
+        );
+        assert!(
+            (prof_loud_bleed.raw_peak_db - expected_quiet_drum_peak_db).abs() < 0.2,
+            "expected quieter drum rawPeakDb ~ {} dBFS (not louder bleed), got {}",
+            expected_quiet_drum_peak_db,
+            prof_loud_bleed.raw_peak_db
+        );
+
+        // 6. Auto mode (expected_onset_ms=0, >1.35s) fast-decay pluck at t=0 + reverb bump at 200ms
+        //    must NOT trim away the true attack at t=0.
+        let mut fast_pluck_reverb = vec![0.0f32; ms(1_600)];
+        for (i, slot) in fast_pluck_reverb[..ms(80)].iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            *slot = 0.80 * (-t * 55.0).exp() * (2.0 * std::f32::consts::PI * 523.25 * t).sin();
+        }
+        for (i, slot) in fast_pluck_reverb[ms(180)..ms(260)].iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            let env_bump = (std::f32::consts::PI * t / 0.08).sin().max(0.0);
+            *slot = 0.28 * env_bump * (2.0 * std::f32::consts::PI * 523.25 * t).sin();
+        }
+        let expected_pluck_peak_db = round_1dp(linear_to_dbfs(
+            fast_pluck_reverb[..ms(80)]
+                .iter()
+                .fold(0.0f32, |acc, &x| acc.max(x.abs())),
+        ));
+        let (pcm_pluck, prof_pluck) =
+            trim_and_normalize_sample_with_profile(&fast_pluck_reverb, sr, 4, 0);
+        assert!(
+            pcm_pluck.len() >= ms(1_590),
+            "fast-decay pluck at t=0 with reverb bump must keep full ~1600ms, got {} samples",
+            pcm_pluck.len()
+        );
+        assert!(
+            (prof_pluck.raw_peak_db - expected_pluck_peak_db).abs() < 0.2,
+            "expected fast pluck rawPeakDb ~ {} dBFS, got {}",
+            expected_pluck_peak_db,
+            prof_pluck.raw_peak_db
+        );
+
+        // 7. sustain_mid_dip_db length guard: strictly None when trimmed < 600ms, Some when >= 600ms
+        let short_500ms: Vec<f32> = (0..ms(500))
+            .map(|i| 0.50 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let (_, prof_500) = trim_and_normalize_sample_with_profile(&short_500ms, sr, 5, 0);
+        assert!(
+            prof_500.sustain_mid_dip_db.is_none(),
+            "500ms clip must yield sustain_mid_dip_db=None, got {:?}",
+            prof_500.sustain_mid_dip_db
+        );
+
+        let long_700ms: Vec<f32> = (0..ms(700))
+            .map(|i| 0.50 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let (_, prof_700) = trim_and_normalize_sample_with_profile(&long_700ms, sr, 6, 0);
+        assert!(
+            prof_700.sustain_mid_dip_db.is_some(),
+            "700ms sustained clip must compute sustain_mid_dip_db=Some(...)"
+        );
+    }
+
+    #[test]
+    fn test_manifest_acoustic_profile_atomic_write_legacy_compat_and_inv3_guard() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "skyduet_acoustic_manifest_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        // 1. Legacy manifest.json without acousticProfile deserializes cleanly (NG-6)
+        let legacy_json = r#"{
+            "instrumentId": "piano_standard",
+            "keyCount": 15,
+            "detectedKeyName": "C",
+            "detectedOctave": 4,
+            "detectedSupportsSustain": false,
+            "sampleRate": 48000,
+            "sampleDir": "samples/piano_standard",
+            "sampleFiles": ["key_00.wav"],
+            "totalBytes": 12345
+        }"#;
+        let legacy_parsed: AutoSampleResult =
+            serde_json::from_str(legacy_json).expect("legacy manifest.json must deserialize");
+        assert!(legacy_parsed.acoustic_profile.is_none());
+
+        // 2. Variable-amplitude mock audio produces accurate per-key rawPeakDb + median referencePeakDb
+        //    AND strictly preserves known_supports_sustain=Some(false) (INV-3)
+        struct VariableGainMockAudio {
+            amps: Vec<f32>,
+            idx: std::sync::atomic::AtomicUsize,
+        }
+        impl AudioLoopbackSource for VariableGainMockAudio {
+            fn list_output_devices(
+                &self,
+            ) -> Result<Vec<crate::driver::AudioDeviceInfo>, PlatformError> {
+                Ok(Vec::new())
+            }
+            fn capture_mono_pcm(
+                &self,
+                _device_id: Option<&str>,
+                duration_ms: u64,
+            ) -> Result<(Vec<f32>, u32), PlatformError> {
+                let k = self.idx.fetch_add(1, Ordering::SeqCst);
+                let amp = self.amps[k % self.amps.len()];
+                let sr = 48_000u32;
+                let len = ((sr as u64 * duration_ms) / 1000) as usize;
+                // Flat sustained tone that would fool a naive sustain detector if INV-3 were violated
+                let pcm: Vec<f32> = (0..len)
+                    .map(|i| {
+                        amp * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr as f32).sin()
+                    })
+                    .collect();
+                Ok((pcm, sr))
+            }
+        }
+
+        let audio = VariableGainMockAudio {
+            // Amplitudes: 0.50 (-6dB), 0.25 (-12dB), 0.125 (-18dB), ...
+            amps: vec![0.50, 0.25, 0.125, 0.25, 0.25, 0.25, 0.25, 0.25],
+            idx: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let keys_8 = preset_8key_default();
+        let driver = SafeKeyGuard::new(CountingKeyDriver::new());
+        let res = run_auto_sampler_with_options(
+            "piano_standard",
+            &keys_8,
+            &driver,
+            &audio,
+            None,
+            &tmp_dir,
+            true,
+            AutoSamplerOptions {
+                known_supports_sustain: Some(false),
+                detect_pitch: false,
+                cancel_flag: None,
+            },
+            |_| {},
+        )
+        .expect("sampling with acoustic profile succeeds");
+
+        // INV-3: flat sustained waveform must NOT override fixed known_supports_sustain=Some(false)
+        assert!(!res.detected_supports_sustain);
+        let profile = res
+            .acoustic_profile
+            .as_ref()
+            .expect("acoustic_profile must be populated");
+        assert_eq!(profile.keys.len(), 8);
+        assert!((profile.reference_peak_db - (-12.0)).abs() < 0.4);
+        assert!((profile.keys[0].raw_peak_db - (-6.0)).abs() < 0.4);
+        assert!((profile.keys[2].raw_peak_db - (-18.1)).abs() < 0.4);
+
+        // Verify manifest.json written atomically with zero leftover .tmp files and round-trips cleanly
+        let manifest_path = tmp_dir.join("piano_standard").join("manifest.json");
+        let parsed: AutoSampleResult =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap())
+                .expect("manifest.json must parse");
+        assert_eq!(parsed.acoustic_profile, res.acoustic_profile);
+        let stray_tmps: Vec<_> = fs::read_dir(tmp_dir.join("piano_standard"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"))
+            .collect();
+        assert!(stray_tmps.is_empty());
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

@@ -61,7 +61,18 @@ export const DEFAULT_DRUM_PAD_LABELS: [
   string,
   string,
   string,
-] = ["底鼓", "军鼓", "鼓边", "低通鼓", "闭镲", "开镲", "中通鼓", "高通鼓"];
+] = ["底鼓", "军鼓", "鼓边/拍手", "低通鼓", "闭镲", "开镲/吊镲", "中通鼓", "高通鼓"];
+
+export const DEFAULT_DRUM_STANDARD_PAD_LABELS: [
+  string,
+  string,
+  string,
+  string,
+  string,
+  string,
+  string,
+  string,
+] = ["底鼓", "中通鼓", "高通鼓", "军鼓/边击", "高音敲击", "闭踩镲", "开镲/碎镲", "铃声重镲"];
 
 export const DRUM_ROLE_PRESETS = [
   "底鼓",
@@ -80,11 +91,12 @@ const ROLE_TO_GM_NOTES: Record<string, number[]> = {
   鼓边: [37, 39],
   低通鼓: [41, 43],
   闭镲: [42, 44],
-  开镲: [46, 49, 51, 55, 57],
+  开镲: [46, 49, 57],
   中通鼓: [45, 47],
-  高通鼓: [48, 50],
+  高通鼓: [48, 50, 51],
 };
 
+/** Aligned 1:1 with `crates/skyduet-core/src/instruments.rs::default_gm_drum_map()`. */
 export const DEFAULT_GM_DRUM_MAP: Record<number, number> = {
   35: 0,
   36: 0,
@@ -98,14 +110,56 @@ export const DEFAULT_GM_DRUM_MAP: Record<number, number> = {
   44: 4,
   46: 5,
   49: 5,
-  51: 5,
-  55: 5,
   57: 5,
   45: 6,
   47: 6,
   48: 7,
   50: 7,
+  51: 7,
 };
+
+/** Aligned 1:1 with `crates/skyduet-core/src/instruments.rs::default_gm_drum_map_drum_standard()`. */
+export const DEFAULT_DRUM_STANDARD_GM_DRUM_MAP: Record<number, number> = {
+  35: 0,
+  36: 0,
+  41: 1,
+  43: 1,
+  45: 1,
+  47: 1,
+  48: 2,
+  50: 2,
+  37: 3,
+  38: 3,
+  40: 3,
+  39: 4,
+  56: 4,
+  42: 5,
+  44: 5,
+  46: 6,
+  55: 6,
+  49: 7,
+  51: 7,
+  53: 7,
+  57: 7,
+};
+
+export function getDefaultDrumPadLabels(
+  instrumentId?: string
+): [string, string, string, string, string, string, string, string] {
+  if (instrumentId?.trim() === "drum_standard") {
+    return [...DEFAULT_DRUM_STANDARD_PAD_LABELS];
+  }
+  return [...DEFAULT_DRUM_PAD_LABELS];
+}
+
+export function getDefaultGmDrumMap(
+  instrumentId?: string
+): Record<number, number> {
+  if (instrumentId?.trim() === "drum_standard") {
+    return { ...DEFAULT_DRUM_STANDARD_GM_DRUM_MAP };
+  }
+  return { ...DEFAULT_GM_DRUM_MAP };
+}
 
 const ROLE_ENGLISH_MATCHERS: Array<{ role: (typeof DRUM_ROLE_PRESETS)[number]; keywords: string[] }> = [
   { role: "底鼓", keywords: ["kick", "bass drum", "bd"] },
@@ -118,15 +172,39 @@ const ROLE_ENGLISH_MATCHERS: Array<{ role: (typeof DRUM_ROLE_PRESETS)[number]; k
   { role: "高通鼓", keywords: ["high tom", "hi tom"] },
 ];
 
+const ROLE_CHINESE_ALIASES: Array<{ role: (typeof DRUM_ROLE_PRESETS)[number]; keywords: string[] }> = [
+  { role: "鼓边", keywords: ["边击", "拍手", "高音敲击"] },
+  { role: "闭镲", keywords: ["闭踩镲"] },
+  { role: "开镲", keywords: ["碎镲", "吊镲", "重镲"] },
+];
+
 export function deriveGmDrumMapFromPadLabels(
-  padLabels: readonly string[]
+  padLabels: readonly string[],
+  instrumentId?: string
 ): Record<number, number> {
+  if (
+    instrumentId?.trim() === "drum_standard" &&
+    padLabels.length === DEFAULT_DRUM_STANDARD_PAD_LABELS.length &&
+    padLabels.every((lbl, idx) => lbl.trim() === DEFAULT_DRUM_STANDARD_PAD_LABELS[idx])
+  ) {
+    return { ...DEFAULT_DRUM_STANDARD_GM_DRUM_MAP };
+  }
+
   const roleToPad = new Map<string, number>();
   padLabels.forEach((rawLabel, idx) => {
     const label = rawLabel.trim();
     const lower = label.toLowerCase();
     for (const role of DRUM_ROLE_PRESETS) {
       if ((label === role || label.includes(role)) && !roleToPad.has(role)) {
+        roleToPad.set(role, idx);
+        return;
+      }
+    }
+    for (const { role, keywords } of ROLE_CHINESE_ALIASES) {
+      if (
+        !roleToPad.has(role) &&
+        keywords.some((kw) => label === kw || label.includes(kw))
+      ) {
         roleToPad.set(role, idx);
         return;
       }
@@ -380,11 +458,30 @@ export interface KeyTestDoneEvent {
   message: string;
 }
 
+export interface KeyAcousticProfile {
+  keyIndex: number;
+  rawPeakDb: number;
+  attackMs?: number;
+  decay20dbMs?: number;
+  sustainMidDipDb?: number;
+}
+
+export interface InstrumentAcousticProfile {
+  referencePeakDb: number;
+  keys: KeyAcousticProfile[];
+}
+
 export interface InstrumentSamplePackResponse {
   instrumentId: string;
   sampleRate: number;
   /** key index (0..14 or 0..7) -> base64 WAV bytes */
   keyWavsBase64: Record<number, string>;
+  /** Optional per-key relative loudness compensation in dB (`0 dB` fallback when absent). */
+  keyGainDb?: Record<number, number>;
+  /** Optional per-key raw peak amplitude in dBFS recorded before normalization. */
+  keyRawPeakDb?: Record<number, number>;
+  /** Optional median raw peak amplitude in dBFS across sampled keys. */
+  referencePeakDb?: number;
 }
 
 export interface AudioDeviceInfo {
@@ -407,9 +504,11 @@ export interface AutoSampleResult {
   detectedKeyName?: string;
   detectedOctave?: number;
   detectedSupportsSustain: boolean;
+  sampleRate?: number;
   sampleDir: string;
   sampleFiles: string[];
   totalBytes: number;
+  acousticProfile?: InstrumentAcousticProfile;
 }
 
 export type OverlayBannerTone = "info" | "success" | "danger";

@@ -1,4 +1,4 @@
-use crate::instruments::default_gm_drum_map;
+use crate::instruments::default_gm_drum_map_for_instrument;
 use crate::model::{
     AccidentalPolicy, DrumSimplifyLevel, InstrumentProfile, MappedEvent, MappingMode,
     MelodyToDrumStrategy, SkyDuetProject, SourceKind, SourceNote, Track, TrackMappingReport,
@@ -497,7 +497,7 @@ fn map_gm_drum_8key(track: &Track, instrument: &InstrumentProfile, bpm: f64) -> 
         .mapping
         .drum_map
         .clone()
-        .unwrap_or_else(default_gm_drum_map);
+        .unwrap_or_else(|| default_gm_drum_map_for_instrument(&instrument.id));
     let simplify = track
         .mapping
         .drum_simplify_level
@@ -1034,5 +1034,73 @@ mod tests {
             "Ab1 (MIDI 32) must map to lowest key 0 instead of being shifted up +1 octave"
         );
         assert_eq!(locked_report.events.last().unwrap().key_index, 7);
+    }
+
+    #[test]
+    fn test_map_gm_drum_8key_uses_calibrated_drum_standard_map_and_preserves_fortune() {
+        let reg = crate::instruments::InstrumentRegistry::load_embedded().unwrap();
+        let drum_std = reg.get("drum_standard").unwrap();
+        let drum_fortune = reg.get("drum_fortune").unwrap();
+        let tuning = TuningConfig {
+            target_key: 0,
+            accidental_policy: AccidentalPolicy::NearestDiatonic,
+        };
+        let notes = vec![
+            SourceNote {
+                time_ms: 0,
+                duration_ms: 40,
+                midi: None,
+                gm_drum: Some(36), // Kick
+                velocity: 100,
+            },
+            SourceNote {
+                time_ms: 250,
+                duration_ms: 40,
+                midi: None,
+                gm_drum: Some(38), // Snare
+                velocity: 100,
+            },
+            SourceNote {
+                time_ms: 500,
+                duration_ms: 40,
+                midi: None,
+                gm_drum: Some(42), // Closed Hi-Hat
+                velocity: 100,
+            },
+            SourceNote {
+                time_ms: 750,
+                duration_ms: 40,
+                midi: None,
+                gm_drum: Some(49), // Crash
+                velocity: 100,
+            },
+        ];
+        let track = Track {
+            id: "drum_1".to_string(),
+            name: "Drums".to_string(),
+            source_kind: SourceKind::GmPercussion,
+            role: TrackRole::Percussion,
+            record_order: 1,
+            is_anchor_track: false,
+            muted: false,
+            mapping: TrackMapping {
+                mode: MappingMode::GmDrum8Key,
+                target_instrument_id: "drum_standard".to_string(),
+                octave_shift: 0,
+                lock_octave_shift: false,
+                drum_simplify_level: Some(DrumSimplifyLevel::Full),
+                drum_map: None,
+                melody_to_drum_strategy: None,
+            },
+            source_notes: notes,
+        };
+
+        let std_report = map_track(&track, drum_std, &tuning, 120.0, 35);
+        let std_keys: Vec<u8> = std_report.events.iter().map(|e| e.key_index).collect();
+        assert_eq!(std_keys, vec![0, 3, 5, 7]);
+
+        let fortune_report = map_track(&track, drum_fortune, &tuning, 120.0, 35);
+        let fortune_keys: Vec<u8> = fortune_report.events.iter().map(|e| e.key_index).collect();
+        assert_eq!(fortune_keys, vec![0, 1, 4, 5]);
     }
 }

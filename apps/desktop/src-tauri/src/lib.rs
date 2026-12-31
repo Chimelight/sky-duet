@@ -74,12 +74,22 @@ pub struct KeyTestDoneEvent {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct InstrumentSamplePackResponse {
     pub instrument_id: String,
     pub sample_rate: u32,
     pub key_wavs_base64: BTreeMap<u8, String>,
+    /// Optional per-key loudness compensation (dB) derived from `manifest.json` `rawPeakDb`
+    /// relative to the instrument's median peak (`0 dB` fallback when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_gain_db: Option<BTreeMap<u8, f32>>,
+    /// Optional per-key raw peak amplitude in dBFS from `manifest.json` (purely observational).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_raw_peak_db: Option<BTreeMap<u8, f32>>,
+    /// Optional reference (median) raw peak amplitude in dBFS from `manifest.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_peak_db: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -448,10 +458,42 @@ fn load_instrument_sample_pack_from_dir(
         return Ok(None);
     }
 
+    // Read optional `manifest.json` acoustic profile for relative loudness restoration (NG-6:
+    // missing/legacy manifest or missing acousticProfile smoothly falls back to 0 dB).
+    let (key_gain_db, key_raw_peak_db, reference_peak_db) =
+        fs::read_to_string(inst_dir.join("manifest.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<skyduet_platform::AutoSampleResult>(&raw).ok())
+            .and_then(|manifest| manifest.acoustic_profile)
+            .filter(|prof| prof.reference_peak_db.is_finite())
+            .map(|prof| {
+                let mut gains = BTreeMap::new();
+                let mut raw_peaks = BTreeMap::new();
+                for key in prof.keys {
+                    if !key.raw_peak_db.is_finite() || !key_wavs_base64.contains_key(&key.key_index)
+                    {
+                        continue;
+                    }
+                    let delta = (key.raw_peak_db - prof.reference_peak_db).clamp(-12.0, 6.0);
+                    let rounded_delta = (delta * 10.0).round() / 10.0;
+                    gains.insert(key.key_index, rounded_delta);
+                    raw_peaks.insert(key.key_index, key.raw_peak_db);
+                }
+                if gains.is_empty() {
+                    (None, None, None)
+                } else {
+                    (Some(gains), Some(raw_peaks), Some(prof.reference_peak_db))
+                }
+            })
+            .unwrap_or((None, None, None));
+
     Ok(Some(InstrumentSamplePackResponse {
         instrument_id: safe_id,
         sample_rate: detected_sr.unwrap_or(48_000),
         key_wavs_base64,
+        key_gain_db,
+        key_raw_peak_db,
+        reference_peak_db,
     }))
 }
 
@@ -4678,10 +4720,49 @@ mod tests {
         assert_eq!(pack.instrument_id, "ocarina");
         assert_eq!(pack.sample_rate, 48_000);
         assert_eq!(pack.key_wavs_base64.len(), 2);
+        // Legacy / missing manifest.json smoothly falls back to None (0 dB gain compensation)
+        assert!(pack.key_gain_db.is_none());
+        assert!(pack.key_raw_peak_db.is_none());
+        assert!(pack.reference_peak_db.is_none());
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(pack.key_wavs_base64.get(&0).unwrap())
             .unwrap();
         assert_eq!(decoded, wav);
+
+        // Write manifest.json with acousticProfile -> pack exposes clamped relative gain dB
+        let manifest_with_profile = serde_json::json!({
+            "instrumentId": "ocarina",
+            "keyCount": 15,
+            "detectedKeyName": "C",
+            "detectedOctave": 4,
+            "detectedSupportsSustain": false,
+            "sampleRate": 48000,
+            "sampleDir": "samples/ocarina",
+            "sampleFiles": ["key_00.wav", "key_14.wav"],
+            "totalBytes": 96,
+            "acousticProfile": {
+                "referencePeakDb": -12.0,
+                "keys": [
+                    { "keyIndex": 0, "rawPeakDb": -9.0 },
+                    { "keyIndex": 14, "rawPeakDb": -30.0 }
+                ]
+            }
+        });
+        fs::write(
+            inst_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest_with_profile).unwrap(),
+        )
+        .unwrap();
+        let pack_with_profile = load_instrument_sample_pack_from_dir(&dir, "ocarina")
+            .unwrap()
+            .expect("pack with manifest must load");
+        assert_eq!(pack_with_profile.reference_peak_db, Some(-12.0));
+        let gains = pack_with_profile
+            .key_gain_db
+            .as_ref()
+            .expect("key_gain_db must be populated");
+        assert_eq!(gains.get(&0), Some(&3.0));
+        assert_eq!(gains.get(&14), Some(&-12.0)); // clamped from -18 dB to -12 dB
 
         assert!(load_instrument_sample_pack_from_dir(&dir, "unsampled_inst")
             .unwrap()
@@ -5150,6 +5231,7 @@ mod tests {
                     sample_dir: dir.join("user_samples").join(id).display().to_string(),
                     sample_files: vec!["key_00.wav".to_string()],
                     total_bytes: 1024,
+                    acoustic_profile: None,
                 }
             };
 
@@ -6545,6 +6627,16 @@ mod tests {
                 .to_string(),
             sample_files: vec!["key_00.wav".to_string()],
             total_bytes: 2048,
+            acoustic_profile: Some(skyduet_platform::InstrumentAcousticProfile {
+                reference_peak_db: -11.5,
+                keys: vec![skyduet_platform::KeyAcousticProfile {
+                    key_index: 0,
+                    raw_peak_db: -11.5,
+                    attack_ms: Some(15.0),
+                    decay_20db_ms: Some(420.0),
+                    sustain_mid_dip_db: Some(-1.2),
+                }],
+            }),
         };
         let (final_id, eff_sustain, custom_updated) =
             apply_auto_sampler_outcome(&state, "custom_persist_lyre", &sample_res).unwrap();

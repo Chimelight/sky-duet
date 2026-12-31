@@ -1,6 +1,8 @@
 use crate::driver::PlatformError;
 use serde::{Deserialize, Serialize};
-use skyduet_core::instruments::{default_gm_drum_map, InstrumentRegistry};
+use skyduet_core::instruments::{
+    default_gm_drum_map, default_gm_drum_map_for_instrument, InstrumentRegistry,
+};
 use skyduet_core::model::{PlayMode, SkyDuetProject, KEY_NAMES};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -880,7 +882,33 @@ pub fn default_drum_pad_labels() -> [String; 8] {
     .map(String::from)
 }
 
+pub fn default_drum_pad_labels_for_instrument(instrument_id: &str) -> [String; 8] {
+    match canonicalize_drum_id(instrument_id) {
+        "drum_standard" => [
+            "底鼓",
+            "中通鼓",
+            "高通鼓",
+            "军鼓/边击",
+            "高音敲击",
+            "闭踩镲",
+            "开镲/碎镲",
+            "铃声重镲",
+        ]
+        .map(String::from),
+        _ => default_drum_pad_labels(),
+    }
+}
+
 pub fn default_drum_profile(instrument_id: &str) -> DrumInstrumentProfile {
+    let canonical = canonicalize_drum_id(instrument_id);
+    DrumInstrumentProfile {
+        instrument_id: instrument_id.to_string(),
+        pad_labels: default_drum_pad_labels_for_instrument(canonical),
+        gm_drum_map: default_gm_drum_map_for_instrument(canonical),
+    }
+}
+
+fn legacy_generic_drum_profile(instrument_id: &str) -> DrumInstrumentProfile {
     DrumInstrumentProfile {
         instrument_id: instrument_id.to_string(),
         pad_labels: default_drum_pad_labels(),
@@ -939,6 +967,13 @@ impl DrumProfileStore {
                     if canonical != k {
                         legacy_entries.push((canonical, v));
                     } else {
+                        // Smoothly upgrade an untouched old generic `drum_standard` profile saved
+                        // before calibration, while preserving any user-customized mapping (NG-6).
+                        if canonical == "drum_standard"
+                            && v == legacy_generic_drum_profile("drum_standard")
+                        {
+                            continue;
+                        }
                         canonical_from_disk.insert(canonical.clone(), v.clone());
                         map.insert(canonical, v);
                     }
@@ -2160,5 +2195,44 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_drum_profile_store_calibrates_drum_standard_and_preserves_customizations() {
+        // 1. Fresh store seeds calibrated drum_standard while keeping drum_fortune unchanged
+        let dir1 = unique_tmp_dir("drum_standard_calibrated");
+        let store1 = DrumProfileStore::new(&dir1);
+        let seeded = store1.load_profiles().unwrap();
+        assert_eq!(seeded["drum_standard"].gm_drum_map.get(&36), Some(&0));
+        assert_eq!(seeded["drum_standard"].gm_drum_map.get(&38), Some(&3));
+        assert_eq!(seeded["drum_standard"].gm_drum_map.get(&42), Some(&5));
+        assert_eq!(seeded["drum_standard"].gm_drum_map.get(&49), Some(&7));
+        assert_eq!(seeded["drum_standard"].pad_labels[3], "军鼓/边击");
+        assert_eq!(seeded["drum_fortune"].gm_drum_map, default_gm_drum_map());
+
+        // 2. Untouched old generic drum_standard on disk upgrades to calibrated map,
+        //    while user-customized drum_standard is preserved untouched (NG-6)
+        let mut old_disk = BTreeMap::new();
+        old_disk.insert(
+            "drum_standard".to_string(),
+            legacy_generic_drum_profile("drum_standard"),
+        );
+        fs::write(
+            dir1.join("drum_profiles.json"),
+            serde_json::to_string_pretty(&old_disk).unwrap(),
+        )
+        .unwrap();
+        let upgraded = store1.load_profiles().unwrap();
+        assert_eq!(upgraded["drum_standard"].gm_drum_map.get(&38), Some(&3));
+
+        let mut custom_std = default_drum_profile("drum_standard");
+        custom_std.gm_drum_map.insert(38, 6);
+        custom_std.pad_labels[6] = "自定义军鼓".to_string();
+        store1.save_profile(custom_std).unwrap();
+        let reloaded = DrumProfileStore::new(&dir1).load_profiles().unwrap();
+        assert_eq!(reloaded["drum_standard"].gm_drum_map.get(&38), Some(&6));
+        assert_eq!(reloaded["drum_standard"].pad_labels[6], "自定义军鼓");
+
+        let _ = fs::remove_dir_all(&dir1);
     }
 }
