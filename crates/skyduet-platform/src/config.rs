@@ -4,6 +4,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_toggle_click_through_hotkey() -> String {
+    "Alt+L".to_string()
+}
+
 pub fn normalize_keybind_preset_name(name: &str) -> String {
     match name.trim() {
         "steam_default" | "standard_right_hand" => "steam_default".to_string(),
@@ -94,6 +98,8 @@ pub enum KeyAdaptMode {
 pub struct HotkeyConfig {
     pub calibrate_key: String,
     pub toggle_overlay: String,
+    #[serde(default = "default_toggle_click_through_hotkey")]
+    pub toggle_click_through: String,
     pub play_or_arm: String,
     pub emergency_stop: String,
     pub prev_track: String,
@@ -126,6 +132,7 @@ impl Default for AppSettings {
             hotkeys: HotkeyConfig {
                 calibrate_key: "F7".to_string(),
                 toggle_overlay: "F8".to_string(),
+                toggle_click_through: default_toggle_click_through_hotkey(),
                 play_or_arm: "F9".to_string(),
                 emergency_stop: "F10".to_string(),
                 prev_track: "Alt+[".to_string(),
@@ -361,5 +368,31 @@ mod tests {
             !reserialized.contains("toggleGuide"),
             "reserialized settings should not emit removed toggleGuide field"
         );
+    }
+
+    #[test]
+    fn test_legacy_settings_without_toggle_click_through_defaults_to_alt_l() {
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.hotkeys.toggle_click_through, "Alt+L");
+
+        // Simulate a legacy settings.json missing `hotkeys.toggleClickThrough`
+        let mut legacy_val = serde_json::to_value(&defaults).expect("serialize defaults");
+        legacy_val
+            .get_mut("hotkeys")
+            .and_then(|v| v.as_object_mut())
+            .expect("hotkeys object")
+            .remove("toggleClickThrough");
+
+        let legacy_json = serde_json::to_string(&legacy_val).expect("stringify legacy json");
+        assert!(!legacy_json.contains("toggleClickThrough"));
+
+        let parsed: AppSettings = serde_json::from_str(&legacy_json)
+            .expect("legacy settings.json without toggleClickThrough must deserialize cleanly");
+        assert_eq!(parsed.hotkeys.toggle_click_through, "Alt+L");
+        assert_eq!(parsed.hotkeys, defaults.hotkeys);
+
+        // Verify camelCase wire field name on serialization roundtrip
+        let wire = serde_json::to_string(&parsed).expect("serialize parsed");
+        assert!(wire.contains("\"toggleClickThrough\":\"Alt+L\""));
     }
 }

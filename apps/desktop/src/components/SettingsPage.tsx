@@ -800,6 +800,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               key: settings.hotkeys.toggleOverlay,
             },
             {
+              action: "toggle_click_through",
+              label: t("settings.hotkeys.toggleClickThrough"),
+              key: settings.hotkeys.toggleClickThrough,
+            },
+            {
               action: "play_or_arm",
               label: t("settings.hotkeys.playOrArm"),
               key: settings.hotkeys.playOrArm,

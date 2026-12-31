@@ -85,6 +85,7 @@ const OVERLAY_SETTINGS: AppSettings = {
   hotkeys: {
     calibrateKey: "F7",
     toggleOverlay: "F8",
+    toggleClickThrough: "Alt+L",
     playOrArm: "F9",
     emergencyStop: "F10",
     prevTrack: "Alt+[",

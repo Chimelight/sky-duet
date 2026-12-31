@@ -18,6 +18,7 @@ export type PlaybackState = "idle" | "calibrating" | "armed" | "playing" | "paus
 export type HotkeyAction =
   | "calibrate_key"
   | "toggle_overlay"
+  | "toggle_click_through"
   | "recover_overlay"
   | "play_or_arm"
   | "emergency_stop"
@@ -424,6 +425,7 @@ export interface AppSettings {
   hotkeys: {
     calibrateKey: string;
     toggleOverlay: string;
+    toggleClickThrough: string;
     playOrArm: string;
     emergencyStop: string;
     prevTrack: string;

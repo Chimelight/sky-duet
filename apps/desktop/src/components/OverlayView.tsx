@@ -135,7 +135,10 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 }) => {
   const { lang, t, instrumentName } = useI18n();
   const [expanded, setExpanded] = useState(true);
-  const [clickThroughLocked, setClickThroughLocked] = useState(false);
+  const [manualLocked, setManualLocked] = useState(false);
+  const [autoLocked, setAutoLocked] = useState(false);
+  const effectiveClickThrough = manualLocked || autoLocked;
+  const clickThroughHotkey = settings.hotkeys.toggleClickThrough || "Alt+L";
   const [selectedTrackId, setSelectedTrackId] = useState<string>("");
   const [recordedIds, setRecordedIds] = useState<Set<string>>(new Set());
   const [useAudioSync, setUseAudioSync] = useState(true);
@@ -148,6 +151,9 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     useState<SamplerProgressEvent | null>(null);
 
   const isMountedRef = useRef(true);
+  const isOverlayVisibleRef = useRef(true);
+  const autoLockSessionEpochRef = useRef(0);
+  const prevSnapshotStateRef = useRef<PlaybackSnapshot["state"]>(snapshot.state);
   const noticeTimerRef = useRef<number | null>(null);
   const samplerClearTimerRef = useRef<number | null>(null);
   const structuredBannerSeqRef = useRef(0);
@@ -382,8 +388,11 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 
       const uVisibility = await onOverlayVisibility((visible) => {
         if (cancelled) return;
+        isOverlayVisibleRef.current = visible;
         if (!visible) {
-          setClickThroughLocked(false);
+          autoLockSessionEpochRef.current += 1;
+          setManualLocked(false);
+          setAutoLocked(false);
         }
       });
       if (cancelled) {
@@ -401,17 +410,29 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 
   const effectiveCustomIcons = customInstrumentIcons ?? EMPTY_CUSTOM_ICONS;
 
-  // Only enable OS click-through when explicitly locked by user or Armed overdub mode
+  // Auto-release temporary overdub click-through when returning to idle without touching manualLocked
+  useEffect(() => {
+    const prev = prevSnapshotStateRef.current;
+    prevSnapshotStateRef.current = snapshot.state;
+    const wasActive =
+      prev === "armed" || prev === "playing" || prev === "paused";
+    if (wasActive && snapshot.state === "idle") {
+      autoLockSessionEpochRef.current += 1;
+      setAutoLocked(false);
+    }
+  }, [snapshot.state]);
+
+  // Only enable OS click-through when manually locked or temporarily auto-locked for overdub sync
   useEffect(() => {
     if (!isStandaloneWindow) return;
-    void setOverlayClickThrough(clickThroughLocked).catch(() => {});
-  }, [clickThroughLocked, isStandaloneWindow]);
+    void setOverlayClickThrough(effectiveClickThrough).catch(() => {});
+  }, [effectiveClickThrough, isStandaloneWindow]);
 
   // Dynamically resize native overlay window to match visible content tightly
   useEffect(() => {
     if (!isStandaloneWindow) return;
     const hasBanner = Boolean(bannerNotice || samplerProgress);
-    const hasLockHint = clickThroughLocked;
+    const hasLockHint = effectiveClickThrough;
 
     const width = expanded ? 436 : 408;
     let height = expanded ? 336 : 68;
@@ -427,7 +448,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   }, [
     isStandaloneWindow,
     expanded,
-    clickThroughLocked,
+    effectiveClickThrough,
     bannerNotice,
     samplerProgress,
   ]);
@@ -516,14 +537,21 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
         Boolean(activeTrack) &&
         !activeTrack?.isAnchorTrack &&
         useAudioSync;
+      const lockEpochBefore = autoLockSessionEpochRef.current;
       await onStartTrack({
         trackId: activeSelectionId,
         speed,
         armedAudioSync: isDuetOverdub,
       });
       if (isDuetOverdub) {
-        setExpanded(false);
-        setClickThroughLocked(true);
+        if (
+          isMountedRef.current &&
+          isOverlayVisibleRef.current &&
+          autoLockSessionEpochRef.current === lockEpochBefore &&
+          !latestRef.current.manualLocked
+        ) {
+          setAutoLocked(true);
+        }
         flashNotice(
           t("overlay.notice.armed", { track: activeSelectionName }),
           "info"
@@ -559,6 +587,8 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   const handleEmergencyStop = async () => {
     try {
       await onEmergencyStop();
+      autoLockSessionEpochRef.current += 1;
+      setAutoLocked(false);
       flashNotice(t("overlay.notice.stoppedManual"), "success");
     } catch (err) {
       const errText = formatError(err);
@@ -591,7 +621,8 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   const latestRef = useRef({
     selectableItems,
     activeSelectionId,
-    clickThroughLocked,
+    manualLocked,
+    autoLocked,
     handleCalibrate,
     handlePrimaryAction,
     onRefreshSnapshot,
@@ -601,7 +632,8 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   latestRef.current = {
     selectableItems,
     activeSelectionId,
-    clickThroughLocked,
+    manualLocked,
+    autoLocked,
     handleCalibrate,
     handlePrimaryAction,
     onRefreshSnapshot,
@@ -621,21 +653,31 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
           void cur.handleCalibrate();
           break;
         case "recover_overlay":
-          setClickThroughLocked(false);
+          isOverlayVisibleRef.current = true;
+          autoLockSessionEpochRef.current += 1;
+          setManualLocked(false);
+          setAutoLocked(false);
           setExpanded(true);
           break;
         case "toggle_overlay":
-          if (cur.clickThroughLocked) {
-            setClickThroughLocked(false);
-            setExpanded(true);
+          setExpanded((v) => !v);
+          break;
+        case "toggle_click_through":
+          if (!isOverlayVisibleRef.current) break;
+          if (cur.manualLocked || cur.autoLocked) {
+            autoLockSessionEpochRef.current += 1;
+            setManualLocked(false);
+            setAutoLocked(false);
           } else {
-            setExpanded((v) => !v);
+            setManualLocked(true);
           }
           break;
         case "play_or_arm":
           void cur.handlePrimaryAction();
           break;
         case "emergency_stop":
+          autoLockSessionEpochRef.current += 1;
+          setAutoLocked(false);
           cur.flashNotice(cur.t("overlay.notice.emergencyStop"), "danger");
           if (cur.onRefreshSnapshot) {
             void cur.onRefreshSnapshot();
@@ -693,7 +735,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   };
 
   const isArmed = snapshot.state === "armed";
-  const canDragWindow = isStandaloneWindow && !clickThroughLocked;
+  const canDragWindow = isStandaloneWindow && !effectiveClickThrough;
 
   const handleDragMouseDown = useCallback(
     (e: React.MouseEvent<HTMLElement>) => {
@@ -820,27 +862,44 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 
             <span className="w-px h-4 bg-white/15 mx-1" aria-hidden="true" />
 
-            <button
-              type="button"
-              onClick={() => setClickThroughLocked((v) => !v)}
-              className={`p-1.5 rounded-md cursor-pointer transition ${
-                clickThroughLocked
-                  ? "bg-amber-500/25 text-amber-300 border border-amber-400/40"
-                  : "hover:bg-white/10 text-slate-300"
-              }`}
-              title={
-                clickThroughLocked
-                  ? t("overlay.unlockTooltip")
-                  : t("overlay.lockTooltip")
-              }
-              data-testid="overlay-lock-btn"
-            >
-              {clickThroughLocked ? (
-                <Lock className="w-3.5 h-3.5" />
-              ) : (
+            {effectiveClickThrough ? (
+              <span
+                role="status"
+                aria-label={
+                  manualLocked
+                    ? t("overlay.lockedManualBadgeTitle", {
+                        hotkey: clickThroughHotkey,
+                      })
+                    : t("overlay.lockedAutoBadgeTitle", {
+                        hotkey: clickThroughHotkey,
+                      })
+                }
+                title={
+                  manualLocked
+                    ? t("overlay.lockedManualBadgeTitle", {
+                        hotkey: clickThroughHotkey,
+                      })
+                    : t("overlay.lockedAutoBadgeTitle", {
+                        hotkey: clickThroughHotkey,
+                      })
+                }
+                className="p-1.5 rounded-md bg-amber-500/25 text-amber-300 border border-amber-400/40 select-none pointer-events-none"
+                data-testid="overlay-lock-badge"
+                data-lock-source={manualLocked ? "manual" : "auto"}
+              >
+                <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setManualLocked(true)}
+                className="p-1.5 rounded-md hover:bg-white/10 text-slate-300 cursor-pointer transition"
+                title={t("overlay.lockTooltip", { hotkey: clickThroughHotkey })}
+                data-testid="overlay-lock-btn"
+              >
                 <Unlock className="w-3.5 h-3.5" />
-              )}
-            </button>
+              </button>
+            )}
 
             <span className="w-px h-4 bg-white/15 mx-0.5" aria-hidden="true" />
 
@@ -1183,14 +1242,19 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       )}
 
       {/* Ultra-thin Click-Through Lock Hint */}
-      {clickThroughLocked && (
+      {effectiveClickThrough && (
         <div
           data-testid="overlay-lock-hint"
+          data-lock-source={manualLocked ? "manual" : "auto"}
           className="mt-1 px-2.5 py-0.5 rounded bg-slate-950/85 border border-amber-400/40 text-amber-200 text-[10px] text-center font-mono-num"
         >
-          {t("overlay.clickThroughHint", {
-            hotkey: settings.hotkeys.toggleOverlay,
-          })}
+          {manualLocked
+            ? t("overlay.clickThroughHintManual", {
+                hotkey: clickThroughHotkey,
+              })
+            : t("overlay.clickThroughHintAuto", {
+                hotkey: clickThroughHotkey,
+              })}
         </div>
       )}
     </div>
