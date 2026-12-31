@@ -1,7 +1,7 @@
 use crate::model::{
-    AccidentalPolicy, DrumSimplifyLevel, DuetClip, MappingMode, PlayMode, ProjectMeta,
-    SkyDuetProject, SourceKind, SourceNote, Track, TrackMapping, TrackRole, TuningConfig,
-    MAJOR_SCALE_OFFSETS_15, SCHEMA_VERSION,
+    AccidentalPolicy, DrumSimplifyLevel, DuetClip, MappingMode, ProjectMeta, SkyDuetProject,
+    SourceKind, SourceNote, Track, TrackMapping, TrackRole, TuningConfig, MAJOR_SCALE_OFFSETS_15,
+    SCHEMA_VERSION,
 };
 use midly::{MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
 use serde::Deserialize;
@@ -224,11 +224,6 @@ impl ScoreImporter for MidiImporter {
                 artist: None,
                 arrangement_label: None,
             },
-            play_mode: if track_count > 1 {
-                PlayMode::Duet
-            } else {
-                PlayMode::Solo
-            },
             tuning: TuningConfig {
                 target_key: 0,
                 accidental_policy: AccidentalPolicy::NearestDiatonic,
@@ -449,7 +444,6 @@ impl ScoreImporter for SkyJsonImporter {
                 artist: None,
                 arrangement_label: None,
             },
-            play_mode: PlayMode::Solo,
             tuning: TuningConfig {
                 target_key,
                 accidental_policy: AccidentalPolicy::NearestDiatonic,

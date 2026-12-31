@@ -39,7 +39,6 @@ function makeContrabassAnalysis(options: {
         bpm: 120,
         durationMs: 4000,
       },
-      playMode: "duet",
       tuning: {
         targetKey: 8,
         accidentalPolicy: "nearest_diatonic",

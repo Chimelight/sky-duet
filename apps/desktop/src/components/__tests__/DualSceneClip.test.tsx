@@ -108,7 +108,6 @@ describe("Dual-scene Shared Memory / Harmony Hall clip & >3-track guidance (Issu
 
     const initial = makeMockProject({
       schemaVersion: "1.2",
-      playMode: "duet",
       meta: {
         title: "长曲双场景测试",
         sourceType: "midi",
@@ -198,34 +197,36 @@ describe("Dual-scene Shared Memory / Harmony Hall clip & >3-track guidance (Issu
       endMs: 45_000,
     });
 
-    // Legacy v1.1 Solo without sceneMode -> derives full_song
-    const legacySolo = makeMockProject({
-      schemaVersion: "1.1",
-      playMode: "solo",
+    // Single-track project without sceneMode -> derives full_song
+    const singleTrackDefault = makeMockProject({
+      schemaVersion: "1.2",
       duetClip: {
         maxLimitMs: 60_000,
         leadBufferMs: 2_000,
         tailBufferMs: 3_000,
         startMs: 0,
         endMs: 55_000,
+        sceneMode: undefined,
       },
+      tracks: [makeTrack("t1", "主旋律", 1, true)],
     });
-    expect(getEffectiveSceneMode(legacySolo)).toBe("full_song");
+    expect(getEffectiveSceneMode(singleTrackDefault)).toBe("full_song");
 
-    // Legacy v1.1 Duet without sceneMode -> derives custom preserving 60s
-    const legacyDuet = makeMockProject({
-      schemaVersion: "1.1",
-      playMode: "duet",
+    // Multi-track project without sceneMode (60s window) -> derives custom preserving 60s
+    const multiTrackCustom = makeMockProject({
+      schemaVersion: "1.2",
       duetClip: {
         maxLimitMs: 60_000,
         leadBufferMs: 2_000,
         tailBufferMs: 3_000,
         startMs: 20_000,
         endMs: 75_000,
+        sceneMode: undefined,
       },
+      tracks: [makeTrack("t1", "主旋律", 1, true), makeTrack("t2", "伴奏", 2)],
     });
-    expect(getEffectiveSceneMode(legacyDuet)).toBe("custom");
-    renderStudio(legacyDuet, vi.fn().mockResolvedValue(true));
+    expect(getEffectiveSceneMode(multiTrackCustom)).toBe("custom");
+    renderStudio(multiTrackCustom, vi.fn().mockResolvedValue(true));
     expect(screen.getByTestId("studio-clip-scene-badge")).toHaveTextContent(
       "自定义 60s"
     );
@@ -240,7 +241,6 @@ describe("Dual-scene Shared Memory / Harmony Hall clip & >3-track guidance (Issu
 
     const fiveTrackProj = makeMockProject({
       schemaVersion: "1.2",
-      playMode: "duet",
       duetClip: {
         maxLimitMs: 120_000,
         leadBufferMs: 2_000,
@@ -289,7 +289,6 @@ describe("Dual-scene Shared Memory / Harmony Hall clip & >3-track guidance (Issu
 
     const fullSongFiveTrack = {
       ...fiveTrackProj,
-      playMode: "solo" as const,
       duetClip: { ...fiveTrackProj.duetClip, sceneMode: "full_song" as const },
     };
     renderStudio(fullSongFiveTrack, vi.fn().mockResolvedValue(true), "zh-CN");
@@ -298,7 +297,7 @@ describe("Dual-scene Shared Memory / Harmony Hall clip & >3-track guidance (Issu
     ).not.toBeInTheDocument();
   });
 
-  it("handles custom_30s, first-time Harmony Hall entry, tail expansion, and sceneMode/playMode mismatch slider edits", async () => {
+  it("handles custom_30s, first-time Harmony Hall entry, tail expansion, and shared_memory slider edits", async () => {
     vi.useFakeTimers();
     try {
       let latestProject: SkyDuetProject | null = null;
@@ -310,7 +309,6 @@ describe("Dual-scene Shared Memory / Harmony Hall clip & >3-track guidance (Issu
       // Start near song tail in 30s custom clip (150s..175s on 180s song) with no Harmony Hall slot yet
       const tailCustom = makeMockProject({
         schemaVersion: "1.2",
-        playMode: "duet",
         meta: {
           title: "曲尾扩展测试",
           sourceType: "midi",
@@ -351,15 +349,13 @@ describe("Dual-scene Shared Memory / Harmony Hall clip & >3-track guidance (Issu
       ).toBe(25_000);
       unmount();
 
-      // 3. Externally edited v1.2 file with sceneMode="shared_memory" but stale playMode="solo":
-      //    clip slider must STILL work because StudioPage is driven by getEffectiveSceneMode()!
+      // 3. Shared Memory clip slider edits update startMs/endMs and persist into sharedMemoryClip slot
       onUpdateProject.mockClear();
       latestProject = null;
-      const mismatchedProj = makeMockProject({
+      const sharedMemProj = makeMockProject({
         schemaVersion: "1.2",
-        playMode: "solo",
         meta: {
-          title: "外部编辑失配测试",
+          title: "留影起点拖动测试",
           sourceType: "midi",
           bpm: 120,
           durationMs: 180_000,
@@ -376,7 +372,7 @@ describe("Dual-scene Shared Memory / Harmony Hall clip & >3-track guidance (Issu
         tracks: [makeTrack("t1", "主旋律", 1, true), makeTrack("t2", "伴奏", 2)],
       });
 
-      renderStudio(mismatchedProj, onUpdateProject);
+      renderStudio(sharedMemProj, onUpdateProject);
       const slider = screen.getByTestId("studio-clip-start-slider");
       fireEvent.change(slider, { target: { value: "20000" } });
       await vi.advanceTimersByTimeAsync(250);

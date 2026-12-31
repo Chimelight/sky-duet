@@ -40,10 +40,12 @@ const SAMPLE_PROJECTS: SavedProjectMeta[] = [
   {
     id: "proj_alpha",
     title: "晨岛初遇",
+    songId: "proj_alpha",
+    songTitle: "晨岛初遇",
+    primaryInstruments: ["piano_standard"],
     sourceType: "midi",
     durationMs: 42_000,
     trackCount: 2,
-    playMode: "duet",
     bestKeyName: "F",
     favorite: false,
     updatedAtMs: 1_700_000_000_000,
@@ -51,10 +53,12 @@ const SAMPLE_PROJECTS: SavedProjectMeta[] = [
   {
     id: "proj_beta",
     title: "雨林小调",
+    songId: "proj_beta",
+    songTitle: "雨林小调",
+    primaryInstruments: ["piano_standard"],
     sourceType: "audio",
     durationMs: 65_000,
     trackCount: 3,
-    playMode: "solo",
     bestKeyName: "C",
     favorite: true,
     updatedAtMs: 1_700_000_100_000,
@@ -64,14 +68,13 @@ const SAMPLE_PROJECTS: SavedProjectMeta[] = [
 function makeAnalysis(title: string): ProjectAnalysisResponse {
   return {
     project: {
-      schemaVersion: "1.0.0",
+      schemaVersion: "1.2",
       meta: {
         title,
         sourceType: "midi",
         bpm: 120,
         durationMs: 42_000,
       },
-      playMode: "duet",
       tuning: {
         targetKey: 5,
         accidentalPolicy: "nearest_diatonic",
@@ -103,6 +106,28 @@ function makeAnalysis(title: string): ProjectAnalysisResponse {
               durationMs: 500,
               midi: 60,
               velocity: 100,
+            },
+          ],
+        },
+        {
+          id: "track_2",
+          name: "伴奏和声",
+          sourceKind: "pitched",
+          role: "harmony",
+          recordOrder: 2,
+          isAnchorTrack: false,
+          muted: false,
+          mapping: {
+            mode: "melody_15key",
+            targetInstrumentId: "piano_standard",
+            octaveShift: 0,
+          },
+          sourceNotes: [
+            {
+              timeMs: 500,
+              durationMs: 500,
+              midi: 64,
+              velocity: 92,
             },
           ],
         },
@@ -416,7 +441,7 @@ describe("Project Rename UI (GitHub Issue #28)", () => {
       ).toBeInTheDocument();
 
       // Filter search so proj_alpha is no longer visible
-      const searchInput = screen.getByPlaceholderText("搜索曲名...");
+      const searchInput = screen.getByPlaceholderText(/搜索曲名/);
       fireEvent.change(searchInput, { target: { value: "雨林" } });
       expect(
         screen.queryByTestId("library-rename-input-proj_alpha")

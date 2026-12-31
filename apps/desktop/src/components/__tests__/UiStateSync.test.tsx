@@ -14,11 +14,12 @@ import { auditionEngine } from "../../lib/auditionEngine";
 import {
   SOLO_MIXDOWN_TRACK_ID,
   type AppSettings,
+  type ClipSceneMode,
   type CustomRealmSpot,
   type DrumInstrumentProfile,
   type InstrumentProfile,
-  type PlayMode,
   type ProjectAnalysisResponse,
+  type SavedProjectMeta,
   type SkyDuetProject,
   type TrackMappingReport,
 } from "../../types";
@@ -35,8 +36,10 @@ import {
 const bridgeMocks = vi.hoisted(() => ({
   isTauri: true,
   projectUpdatedListeners: new Set<
-    (analysis: ProjectAnalysisResponse) => void
+    (analysis: ProjectAnalysisResponse | null) => void
   >(),
+  projectsUpdatedListeners: new Set<(projects: SavedProjectMeta[]) => void>(),
+  setOverlayWindowSize: vi.fn(),
   listInstruments: vi.fn(),
   listSampledInstruments: vi.fn(),
   getSettings: vi.fn(),
@@ -49,6 +52,7 @@ const bridgeMocks = vi.hoisted(() => ({
   duplicateTrack: vi.fn(),
   mergeTracks: vi.fn(),
   renameSavedProject: vi.fn(),
+  renameSong: vi.fn(),
   saveDrumProfile: vi.fn(),
   saveCustomRealmSpots: vi.fn(),
   registerCustomInstrument: vi.fn(),
@@ -120,8 +124,11 @@ vi.mock("../../lib/bridge", () => ({
   duplicateTrack: (...args: unknown[]) => bridgeMocks.duplicateTrack(...args),
   mergeTracks: (...args: unknown[]) => bridgeMocks.mergeTracks(...args),
   toggleProjectFavorite: vi.fn(),
+  toggleSongFavorite: vi.fn(),
   renameSavedProject: (...args: unknown[]) =>
     bridgeMocks.renameSavedProject(...args),
+  renameSong: (...args: unknown[]) => bridgeMocks.renameSong(...args),
+  updateArrangementMeta: vi.fn(),
   deleteSavedProject: vi.fn(),
   reloadActiveProjectFromDisk: vi.fn(),
   exportActiveProjectJson: vi.fn(),
@@ -142,7 +149,8 @@ vi.mock("../../lib/bridge", () => ({
   emergencyStop: vi.fn().mockResolvedValue(undefined),
   setOverlayVisibility: vi.fn().mockResolvedValue(undefined),
   setOverlayClickThrough: vi.fn().mockResolvedValue(undefined),
-  setOverlayWindowSize: vi.fn().mockResolvedValue(undefined),
+  setOverlayWindowSize: (...args: unknown[]) =>
+    bridgeMocks.setOverlayWindowSize(...args),
   startCurrentWindowDragging: vi.fn().mockResolvedValue(undefined),
   recoverOverlayWindow: vi.fn().mockResolvedValue(undefined),
   checkForUpdates: vi.fn().mockResolvedValue({ hasUpdate: false }),
@@ -151,10 +159,20 @@ vi.mock("../../lib/bridge", () => ({
   prepareDiagnosticIssueDraft: vi.fn(),
   submitDiagnosticIssue: vi.fn(),
   openExternalUrl: vi.fn(),
+  onProjectsUpdated: vi
+    .fn()
+    .mockImplementation(
+      async (cb: (projects: SavedProjectMeta[]) => void) => {
+        bridgeMocks.projectsUpdatedListeners.add(cb);
+        return () => {
+          bridgeMocks.projectsUpdatedListeners.delete(cb);
+        };
+      }
+    ),
   onProjectUpdated: vi
     .fn()
     .mockImplementation(
-      async (cb: (analysis: ProjectAnalysisResponse) => void) => {
+      async (cb: (analysis: ProjectAnalysisResponse | null) => void) => {
         bridgeMocks.projectUpdatedListeners.add(cb);
         return () => {
           bridgeMocks.projectUpdatedListeners.delete(cb);
@@ -230,7 +248,7 @@ function makeReport(
 
 function makeProjectAnalysis(options?: {
   title?: string;
-  playMode?: PlayMode;
+  sceneMode?: ClipSceneMode;
   targetKey?: number;
   durationMs?: number;
   clipStartMs?: number;
@@ -243,7 +261,7 @@ function makeProjectAnalysis(options?: {
   }>;
 }): ProjectAnalysisResponse {
   const title = options?.title ?? "测试曲目 A";
-  const playMode = options?.playMode ?? "duet";
+  const sceneMode = options?.sceneMode ?? "shared_memory";
   const targetKey = options?.targetKey ?? 0;
   const durationMs = options?.durationMs ?? 120_000;
   const clipStartMs = options?.clipStartMs ?? 0;
@@ -275,14 +293,13 @@ function makeProjectAnalysis(options?: {
 
   return {
     project: {
-      schemaVersion: "1.1.0",
+      schemaVersion: "1.2",
       meta: {
         title,
         sourceType: "midi",
         bpm: 120,
         durationMs,
       },
-      playMode,
       tuning: {
         targetKey,
         accidentalPolicy: "nearest_diatonic",
@@ -293,6 +310,7 @@ function makeProjectAnalysis(options?: {
         tailBufferMs: 2_000,
         startMs: clipStartMs,
         endMs: clipEndMs,
+        sceneMode,
       },
       tracks,
     },
@@ -331,6 +349,8 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
   beforeEach(() => {
     bridgeMocks.isTauri = true;
     bridgeMocks.projectUpdatedListeners.clear();
+    bridgeMocks.projectsUpdatedListeners.clear();
+    bridgeMocks.setOverlayWindowSize.mockReset().mockResolvedValue(undefined);
     bridgeMocks.listInstruments.mockReset().mockResolvedValue(SAMPLE_INSTRUMENTS);
     bridgeMocks.listSampledInstruments.mockReset().mockResolvedValue([]);
     bridgeMocks.getSettings.mockReset().mockResolvedValue(SAMPLE_SETTINGS);
@@ -343,6 +363,7 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
     bridgeMocks.duplicateTrack.mockReset();
     bridgeMocks.mergeTracks.mockReset();
     bridgeMocks.renameSavedProject.mockReset();
+    bridgeMocks.renameSong.mockReset();
     bridgeMocks.saveDrumProfile.mockReset();
     bridgeMocks.saveCustomRealmSpots.mockReset();
     bridgeMocks.registerCustomInstrument.mockReset();
@@ -564,19 +585,19 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
     it("OverlayView resets selectedTrackId to default solo mixdown on project switch even with identical track IDs, while preserving selection on mid-session rename", () => {
       const projA = makeProjectAnalysis({
         title: "工程 A",
-        playMode: "solo",
+        sceneMode: "full_song",
       });
       const projARenamed = makeProjectAnalysis({
         title: "工程 A（已重命名）",
-        playMode: "solo",
+        sceneMode: "full_song",
       });
       const projB = makeProjectAnalysis({
         title: "工程 B",
-        playMode: "solo",
+        sceneMode: "full_song",
       });
       const projBDuet = makeProjectAnalysis({
         title: "工程 C（合奏）",
-        playMode: "duet",
+        sceneMode: "shared_memory",
       });
 
       const baseProps = {
@@ -685,7 +706,7 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
       fireEvent.click(screen.getByTestId("overlay-track-track_2"));
       const projCDeletedTrack2 = makeProjectAnalysis({
         title: "工程 C（合奏）",
-        playMode: "duet",
+        sceneMode: "shared_memory",
         tracks: [{ id: "track_1", name: "主旋律", instrumentId: "piano_standard" }],
       });
       rerender(
@@ -706,7 +727,7 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
     it("StudioPage prunes soloTrackId and checkedMergeIds on track deletion and resets them on project switch", () => {
       const threeTrackProj = makeProjectAnalysis({
         title: "三轨工程 A",
-        playMode: "duet",
+        sceneMode: "shared_memory",
         tracks: [
           { id: "track_1", name: "旋律轨", instrumentId: "piano_standard" },
           { id: "track_2", name: "和声轨", instrumentId: "harp_standard" },
@@ -755,7 +776,7 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
       // Delete track_2 within proj_a -> soloTrackId pruned, checkedMergeIds pruned to [track_3] (merge btn disappears)
       const afterDeleteProj = makeProjectAnalysis({
         title: "三轨工程 A",
-        playMode: "duet",
+        sceneMode: "shared_memory",
         tracks: [
           { id: "track_1", name: "旋律轨", instrumentId: "piano_standard" },
           { id: "track_3", name: "低音轨", instrumentId: "piano_standard" },
@@ -793,7 +814,7 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
 
       const projB = makeProjectAnalysis({
         title: "两轨工程 B",
-        playMode: "duet",
+        sceneMode: "shared_memory",
         tracks: [
           { id: "track_1", name: "B-旋律", instrumentId: "piano_standard" },
           { id: "track_3", name: "B-伴奏", instrumentId: "harp_standard" },
@@ -827,7 +848,7 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
 
       const soloAnalysis = makeProjectAnalysis({
         title: "公共独奏曲",
-        playMode: "solo",
+        sceneMode: "full_song",
         tracks: [
           { id: "track_1", name: "主旋律", instrumentId: "piano_standard" },
           { id: "track_2", name: "竖琴伴奏", instrumentId: "harp_standard" },
@@ -889,7 +910,7 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
       // Mute track_1 -> solo_mixdown muted, track_1 muted, track_2 audible
       const mutedTrack1Analysis = makeProjectAnalysis({
         title: "公共独奏曲",
-        playMode: "solo",
+        sceneMode: "full_song",
         tracks: [
           {
             id: "track_1",
@@ -920,7 +941,7 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
     it("App handleUpdateProject discards out-of-order stale analyzeProject responses and stale errors", async () => {
       const initialAnalysis = makeProjectAnalysis({
         title: "竞态测试曲",
-        playMode: "duet",
+        sceneMode: "shared_memory",
         targetKey: 0,
       });
       bridgeMocks.getActiveAnalysis.mockResolvedValue(initialAnalysis);
@@ -953,7 +974,7 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
         secondReq.resolve(
           makeProjectAnalysis({
             title: "竞态测试曲",
-            playMode: "duet",
+            sceneMode: "shared_memory",
             targetKey: 5,
           })
         );
@@ -969,7 +990,7 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
         firstReq.resolve(
           makeProjectAnalysis({
             title: "竞态测试曲",
-            playMode: "duet",
+            sceneMode: "shared_memory",
             targetKey: 2,
           })
         );
@@ -992,7 +1013,7 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
         fourthReq.resolve(
           makeProjectAnalysis({
             title: "竞态测试曲",
-            playMode: "duet",
+            sceneMode: "shared_memory",
             targetKey: 9,
           })
         );
@@ -1015,7 +1036,7 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
     it("App ignores stale skyduet://project-updated broadcast while a newer handleUpdateProject is in flight, and accepts external broadcasts when idle", async () => {
       const initialAnalysis = makeProjectAnalysis({
         title: "广播竞态测试曲",
-        playMode: "duet",
+        sceneMode: "shared_memory",
         targetKey: 0,
       });
       bridgeMocks.getActiveAnalysis.mockResolvedValue(initialAnalysis);
@@ -1049,7 +1070,7 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
         secondReq.resolve(
           makeProjectAnalysis({
             title: "广播竞态测试曲",
-            playMode: "duet",
+            sceneMode: "shared_memory",
             targetKey: 5,
           })
         );
@@ -1063,7 +1084,7 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
       act(() => {
         const staleAnalysis = makeProjectAnalysis({
           title: "广播竞态测试曲",
-          playMode: "duet",
+          sceneMode: "shared_memory",
           targetKey: 2,
         });
         for (const cb of bridgeMocks.projectUpdatedListeners) {
@@ -1077,7 +1098,7 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
         firstReq.resolve(
           makeProjectAnalysis({
             title: "广播竞态测试曲",
-            playMode: "duet",
+            sceneMode: "shared_memory",
             targetKey: 2,
           })
         );
@@ -1089,7 +1110,7 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
       act(() => {
         const externalAnalysis = makeProjectAnalysis({
           title: "广播竞态测试曲",
-          playMode: "duet",
+          sceneMode: "shared_memory",
           targetKey: 7,
         });
         for (const cb of bridgeMocks.projectUpdatedListeners) {
@@ -1107,7 +1128,7 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
         .mockResolvedValueOnce(true);
       const analysis = makeProjectAnalysis({
         title: "音轨命名测试",
-        playMode: "duet",
+        sceneMode: "shared_memory",
       });
 
       render(
@@ -1185,21 +1206,21 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
         .mockResolvedValueOnce(false);
       const analysisA = makeProjectAnalysis({
         title: "留影滑块测试 A",
-        playMode: "duet",
+        sceneMode: "shared_memory",
         durationMs: 120_000,
         clipStartMs: 0,
         clipEndMs: 56_000,
       });
       const analysisASolo = makeProjectAnalysis({
         title: "留影滑块测试 A",
-        playMode: "solo",
+        sceneMode: "full_song",
         durationMs: 120_000,
         clipStartMs: 0,
         clipEndMs: 56_000,
       });
       const analysisB = makeProjectAnalysis({
         title: "留影滑块测试 B",
-        playMode: "duet",
+        sceneMode: "shared_memory",
         durationMs: 120_000,
         clipStartMs: 0,
         clipEndMs: 56_000,
@@ -1404,7 +1425,7 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
         {
           id: "proj_a",
           title: "慢速工程 A",
-          playMode: "duet",
+          sceneMode: "shared_memory",
           trackCount: 2,
           durationMs: 120_000,
           favorite: false,
@@ -1413,7 +1434,7 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
         {
           id: "proj_b",
           title: "快速工程 B",
-          playMode: "duet",
+          sceneMode: "shared_memory",
           trackCount: 2,
           durationMs: 120_000,
           favorite: false,
@@ -1471,7 +1492,7 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
     it("App discards stale out-of-order onSplitTrack, onDuplicateTrack, and onMergeTracks responses", async () => {
       const baseProj = makeProjectAnalysis({
         title: "轨操作竞态工程",
-        playMode: "duet",
+        sceneMode: "shared_memory",
         tracks: [
           { id: "track_1", name: "主旋律", instrumentId: "piano_standard" },
           { id: "track_2", name: "伴奏轨", instrumentId: "harp_standard" },
@@ -1774,20 +1795,28 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
         {
           id: "proj_active",
           title: "当前活跃工程",
-          playMode: "duet",
+          songId: "proj_active",
+          songTitle: "当前活跃工程",
+          primaryInstruments: ["piano_standard", "harp_standard"],
+          sourceType: "midi",
           trackCount: 2,
           durationMs: 120_000,
+          bestKeyName: "C",
           favorite: false,
-          updatedAt: 2000,
+          updatedAtMs: 2000,
         },
         {
           id: "proj_inactive",
           title: "非活跃工程",
-          playMode: "duet",
+          songId: "proj_inactive",
+          songTitle: "非活跃工程",
+          primaryInstruments: ["piano_standard", "harp_standard"],
+          sourceType: "midi",
           trackCount: 2,
           durationMs: 120_000,
+          bestKeyName: "C",
           favorite: false,
-          updatedAt: 1000,
+          updatedAtMs: 1000,
         },
       ]);
       bridgeMocks.getActiveAnalysis
@@ -1798,20 +1827,10 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
         .mockResolvedValueOnce("/mock/proj_external.skyduet");
 
       const renameDeferred = createDeferred<{
-        projects: Array<{
-          id: string;
-          title: string;
-          playMode: PlayMode;
-          trackCount: number;
-          durationMs: number;
-          favorite: boolean;
-          updatedAt: number;
-        }>;
+        projects: SavedProjectMeta[];
         activeAnalysis: ProjectAnalysisResponse | null;
       }>();
-      bridgeMocks.renameSavedProject.mockReturnValueOnce(
-        renameDeferred.promise
-      );
+      bridgeMocks.renameSong.mockReturnValueOnce(renameDeferred.promise);
 
       render(<App />);
       await waitFor(() => {
@@ -1821,13 +1840,13 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
       const inactiveCard = (await screen.findByText("非活跃工程")).closest(
         ".rounded-lg"
       ) as HTMLElement;
-      fireEvent.click(within(inactiveCard).getByTitle("重命名曲目"));
+      fireEvent.click(within(inactiveCard).getByTitle("重命名歌曲"));
       const renameInput = within(inactiveCard).getByPlaceholderText(
         "输入曲目名称..."
       );
       fireEvent.change(renameInput, { target: { value: "非活跃工程（已改名）" } });
       fireEvent.keyDown(renameInput, { key: "Enter" });
-      expect(bridgeMocks.renameSavedProject).toHaveBeenCalledWith(
+      expect(bridgeMocks.renameSong).toHaveBeenCalledWith(
         "proj_inactive",
         "非活跃工程（已改名）"
       );
@@ -1846,20 +1865,28 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
             {
               id: "proj_active",
               title: "当前活跃工程",
-              playMode: "duet",
+              songId: "proj_active",
+              songTitle: "当前活跃工程",
+              primaryInstruments: ["piano_standard", "harp_standard"],
+              sourceType: "midi",
               trackCount: 2,
               durationMs: 120_000,
+              bestKeyName: "C",
               favorite: false,
-              updatedAt: 2000,
+              updatedAtMs: 2000,
             },
             {
               id: "proj_inactive",
               title: "非活跃工程（已改名）",
-              playMode: "duet",
+              songId: "proj_inactive",
+              songTitle: "非活跃工程（已改名）",
+              primaryInstruments: ["piano_standard", "harp_standard"],
+              sourceType: "midi",
               trackCount: 2,
               durationMs: 120_000,
+              bestKeyName: "C",
               favorite: false,
-              updatedAt: 3000,
+              updatedAtMs: 3000,
             },
           ],
           activeAnalysis: null,
@@ -1887,7 +1914,7 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
 
       const anonProjA = makeProjectAnalysis({
         title: "匿名工程 A",
-        playMode: "duet",
+        sceneMode: "shared_memory",
         durationMs: 120_000,
         clipStartMs: 0,
         clipEndMs: 56_000,
@@ -1899,7 +1926,7 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
       // Identical sourceType, durationMs, bpm — ONLY track IDs differ!
       const anonProjB = makeProjectAnalysis({
         title: "匿名工程 B",
-        playMode: "duet",
+        sceneMode: "shared_memory",
         durationMs: 120_000,
         clipStartMs: 0,
         clipEndMs: 56_000,
@@ -1975,6 +2002,111 @@ describe("Wave 2 UI state synchronization & race guards (GitHub Issue #56)", () 
       expect(nameInput).toHaveValue("B轨1");
       expect(nameInput).not.toHaveAttribute("aria-invalid");
       expect(nameInput).not.toHaveAttribute("data-save-failed");
+    });
+
+    it("standalone Overlay refreshes sibling arrangement switcher via skyduet://projects-updated and clears active project on null skyduet://project-updated (#77)", async () => {
+      const originalSearch = window.location.search;
+      try {
+        const activeProj = makeProjectAnalysis({
+          title: "起风了",
+          sceneMode: "shared_memory",
+        });
+        activeProj.project.meta.songId = "song_wind";
+        activeProj.project.meta.songTitle = "起风了";
+        activeProj.project.meta.arrangementLabel = "3人留影 120s";
+
+        const singleMeta: SavedProjectMeta = {
+          id: "ver_1",
+          title: "起风了",
+          songId: "song_wind",
+          songTitle: "起风了",
+          arrangementLabel: "3人留影 120s",
+          primaryInstruments: ["piano_standard"],
+          sourceType: "midi",
+          durationMs: 120_000,
+          trackCount: 2,
+          bestKeyName: "C",
+          favorite: false,
+          updatedAtMs: 2000,
+        };
+        const siblingMeta: SavedProjectMeta = {
+          id: "ver_2",
+          title: "起风了",
+          songId: "song_wind",
+          songTitle: "起风了",
+          arrangementLabel: "音乐厅 60s",
+          primaryInstruments: ["harp_standard"],
+          sourceType: "midi",
+          durationMs: 120_000,
+          trackCount: 2,
+          bestKeyName: "C",
+          favorite: false,
+          updatedAtMs: 1000,
+        };
+
+        bridgeMocks.getActiveAnalysis.mockResolvedValue(activeProj);
+        bridgeMocks.getActiveProjectPath.mockResolvedValue(
+          "/mock/projects/ver_1.skyduet"
+        );
+        bridgeMocks.listSavedProjects.mockResolvedValue([singleMeta]);
+
+        window.history.replaceState({}, "", "/?window=overlay");
+        render(<App />);
+
+        // Initially only 1 version -> switcher hidden, height 354
+        await screen.findByText("起风了");
+        await waitFor(() => {
+          expect(bridgeMocks.projectsUpdatedListeners.size).toBeGreaterThan(0);
+        });
+        expect(
+          screen.queryByTestId("overlay-arrangement-switcher")
+        ).not.toBeInTheDocument();
+
+        // Main window groups sibling ver_2 into song_wind -> pushes skyduet://projects-updated
+        act(() => {
+          for (const cb of bridgeMocks.projectsUpdatedListeners) {
+            cb([singleMeta, siblingMeta]);
+          }
+        });
+
+        expect(
+          await screen.findByTestId("overlay-arrangement-switcher")
+        ).toBeInTheDocument();
+        expect(
+          screen.getByTestId("overlay-arrangement-ver_2")
+        ).toHaveTextContent("音乐厅 60s");
+        await waitFor(() => {
+          expect(bridgeMocks.setOverlayWindowSize).toHaveBeenLastCalledWith(
+            436,
+            404
+          );
+        });
+
+        // Main window deletes sibling ver_2 -> switcher disappears immediately
+        act(() => {
+          for (const cb of bridgeMocks.projectsUpdatedListeners) {
+            cb([singleMeta]);
+          }
+        });
+        await waitFor(() => {
+          expect(
+            screen.queryByTestId("overlay-arrangement-switcher")
+          ).not.toBeInTheDocument();
+        });
+
+        // Main window deletes active ver_1 -> pushes null on skyduet://project-updated -> Overlay clears
+        act(() => {
+          for (const cb of bridgeMocks.projectsUpdatedListeners) {
+            cb([]);
+          }
+          for (const cb of bridgeMocks.projectUpdatedListeners) {
+            cb(null);
+          }
+        });
+        expect(await screen.findByText("未加载曲目")).toBeInTheDocument();
+      } finally {
+        window.history.replaceState({}, "", `/${originalSearch}`);
+      }
     });
   });
 });

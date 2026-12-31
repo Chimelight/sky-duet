@@ -44,6 +44,7 @@ import {
   type MappingMode,
   type MelodyToDrumStrategy,
   type ProjectAnalysisResponse,
+  type SavedProjectMeta,
   type SkyDuetProject,
   type Track,
 } from "../types";
@@ -63,6 +64,8 @@ const HIGHLIGHT_SLIDER_DEBOUNCE_MS = 180;
 interface StudioPageProps {
   analysis: ProjectAnalysisResponse | null;
   activeProjectId?: string | null;
+  activeSongId?: string | null;
+  siblingArrangements?: SavedProjectMeta[];
   instruments: InstrumentProfile[];
   customInstrumentIcons: Record<string, string>;
   sampledIds: Set<string>;
@@ -70,6 +73,8 @@ interface StudioPageProps {
   developerMode?: boolean;
   onUpdateProject: (project: SkyDuetProject) => Promise<boolean>;
   onRenameProject?: (projectId: string, newTitle: string) => Promise<boolean>;
+  onRenameSong?: (songId: string, newTitle: string) => Promise<boolean>;
+  onSwitchArrangement?: (projectId: string) => Promise<void>;
   onSplitTrack: (trackId: string) => Promise<void>;
   onDuplicateTrack: (trackId: string) => Promise<void>;
   onMergeTracks: (trackIds: string[]) => Promise<void>;
@@ -177,6 +182,8 @@ MiniPianoRollSvg.displayName = "MiniPianoRollSvg";
 export const StudioPage: React.FC<StudioPageProps> = ({
   analysis,
   activeProjectId = null,
+  activeSongId = null,
+  siblingArrangements = [],
   instruments,
   customInstrumentIcons,
   sampledIds,
@@ -184,6 +191,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   developerMode = false,
   onUpdateProject,
   onRenameProject,
+  onRenameSong,
+  onSwitchArrangement,
   onSplitTrack,
   onDuplicateTrack,
   onMergeTracks,
@@ -212,6 +221,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const [draftTitle, setDraftTitle] = useState("");
   const [renameError, setRenameError] = useState<string | null>(null);
   const [renamingTitle, setRenamingTitle] = useState(false);
+  const [switchingArrangement, setSwitchingArrangement] = useState(false);
   const [trackNameDraft, setTrackNameDraft] = useState("");
   const [trackNameSaveFailed, setTrackNameSaveFailed] = useState(false);
   const [draftClipStartMs, setDraftClipStartMs] = useState<number | null>(null);
@@ -402,7 +412,6 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       activeProjectId ?? "",
       project.meta.sourceType,
       String(project.meta.durationMs),
-      project.playMode,
       sceneMode,
       String(project.tuning.targetKey),
       String(project.duetClip.startMs),
@@ -789,12 +798,16 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     }
   };
 
-  const canRename = Boolean(activeProjectId && onRenameProject);
+  const effectiveSongTitle =
+    project.meta.songTitle?.trim() || project.meta.title;
+  const canRename = Boolean(
+    (activeSongId && onRenameSong) || (activeProjectId && onRenameProject)
+  );
 
   const startStudioRename = () => {
     if (!canRename || renamingTitle) return;
     setEditingTitle(true);
-    setDraftTitle(project.meta.title);
+    setDraftTitle(effectiveSongTitle);
     setRenameError(null);
   };
 
@@ -806,13 +819,13 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   };
 
   const submitStudioRename = async () => {
-    if (!activeProjectId || !onRenameProject || renamingTitle) return;
+    if (!canRename || renamingTitle) return;
     const trimmed = draftTitle.trim();
     if (!trimmed) {
       setRenameError(t("studio.rename.emptyError"));
       return;
     }
-    if (trimmed === project.meta.title) {
+    if (trimmed === effectiveSongTitle) {
       setEditingTitle(false);
       setDraftTitle("");
       setRenameError(null);
@@ -822,7 +835,12 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     setRenameError(null);
     setRenamingTitle(true);
     try {
-      const ok = await onRenameProject(submittedProjectId, trimmed);
+      const ok =
+        activeSongId && onRenameSong
+          ? await onRenameSong(activeSongId, trimmed)
+          : activeProjectId && onRenameProject
+            ? await onRenameProject(activeProjectId, trimmed)
+            : false;
       if (activeProjectIdRef.current !== submittedProjectId) return;
       if (ok) {
         setEditingTitle(false);
@@ -834,6 +852,26 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     } finally {
       if (activeProjectIdRef.current === submittedProjectId) {
         setRenamingTitle(false);
+      }
+    }
+  };
+
+  const handleSwitchArrangement = async (targetProjectId: string) => {
+    if (
+      !onSwitchArrangement ||
+      switchingArrangement ||
+      targetProjectId === activeProjectId
+    ) {
+      return;
+    }
+    cancelClipDebounce();
+    setDraftClipStartMs(null);
+    setSwitchingArrangement(true);
+    try {
+      await onSwitchArrangement(targetProjectId);
+    } finally {
+      if (mountedRef.current) {
+        setSwitchingArrangement(false);
       }
     }
   };
@@ -915,9 +953,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               <h2
                 className="font-semibold text-sm truncate"
                 data-testid="studio-project-title"
-                title={project.meta.title}
+                title={effectiveSongTitle}
               >
-                {project.meta.title}
+                {effectiveSongTitle}
               </h2>
               {canRename && (
                 <button
@@ -931,6 +969,36 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                 </button>
               )}
             </>
+          )}
+          {siblingArrangements.length > 1 && onSwitchArrangement ? (
+            <div
+              data-testid="studio-arrangement-switcher"
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-xs shrink-0"
+            >
+              <span className="text-[11px] text-[var(--text-muted)]">
+                {t("studio.arrangement.switcherLabel")}
+              </span>
+              <select
+                value={activeProjectId ?? ""}
+                disabled={switchingArrangement}
+                data-testid="studio-arrangement-select"
+                onChange={(e) => void handleSwitchArrangement(e.target.value)}
+                className="bg-transparent text-xs font-medium text-[var(--accent-primary)] outline-none cursor-pointer disabled:opacity-50 max-w-[160px]"
+              >
+                {siblingArrangements.map((arr) => (
+                  <option key={arr.id} value={arr.id}>
+                    {arr.arrangementLabel?.trim() ||
+                      t("studio.arrangement.defaultLabel")}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : (
+            project.meta.arrangementLabel?.trim() && (
+              <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--accent-primary)]/12 text-[var(--accent-primary)] font-medium shrink-0">
+                {project.meta.arrangementLabel.trim()}
+              </span>
+            )
           )}
           <span className="text-xs text-[var(--text-muted)] font-mono-num shrink-0 ml-1">
             {project.meta.bpm} BPM · {formatTimeMs(project.meta.durationMs)}
@@ -977,14 +1045,12 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                 d.duetClip.leadBufferMs + d.duetClip.tailBufferMs;
 
               if (target === "full_song") {
-                d.playMode = "solo";
                 d.duetClip.sceneMode = "full_song";
                 d.duetClip.startMs = 0;
                 d.duetClip.endMs = d.meta.durationMs;
                 return;
               }
 
-              d.playMode = "duet";
               if (target === "shared_memory") {
                 d.duetClip.sceneMode = "shared_memory";
                 d.duetClip.maxLimitMs = SHARED_MEMORY_LIMIT_MS;

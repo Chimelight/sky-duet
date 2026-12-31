@@ -11,6 +11,7 @@ import {
 import {
   SOLO_MIXDOWN_TRACK_ID,
   type AppSettings,
+  type ArrangementMetaUpdate,
   type AudioDeviceInfo,
   type CustomRealmSpot,
   type DrumInstrumentProfile,
@@ -65,6 +66,7 @@ import {
   onOverlayVisibility,
   onPlaybackSnapshot,
   onProjectUpdated,
+  onProjectsUpdated,
   onSamplerProgress,
   onSettingsUpdated,
   onUpdateProgress,
@@ -77,6 +79,7 @@ import {
   registerCustomInstrument,
   reloadActiveProjectFromDisk,
   renameSavedProject,
+  renameSong,
   runAutoSampler,
   saveCustomInstrumentIcon,
   saveCustomRealmSpots,
@@ -88,10 +91,16 @@ import {
   startPlayback,
   togglePause,
   toggleProjectFavorite,
+  toggleSongFavorite,
+  updateArrangementMeta,
   updateInstrumentSustain,
 } from "./lib/bridge";
 import { auditionEngine } from "./lib/auditionEngine";
 import { isPlaybackSnapshotEqual } from "./lib/playbackSnapshot";
+import {
+  getSiblingArrangements,
+  resolveActiveSongId,
+} from "./lib/songLibrary";
 import { I18nProvider, useI18n } from "./lib/i18n";
 import { LibraryPage } from "./components/LibraryPage";
 import { StudioPage } from "./components/StudioPage";
@@ -263,7 +272,25 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     },
     []
   );
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [activeProjectId, setActiveProjectIdState] = useState<string | null>(
+    null
+  );
+  const activeProjectIdRef = useRef<string | null>(null);
+  const setActiveProjectId = useCallback(
+    (next: string | null | ((prev: string | null) => string | null)) => {
+      if (typeof next === "function") {
+        setActiveProjectIdState((prev) => {
+          const resolved = next(prev);
+          activeProjectIdRef.current = resolved;
+          return resolved;
+        });
+      } else {
+        activeProjectIdRef.current = next;
+        setActiveProjectIdState(next);
+      }
+    },
+    []
+  );
   const [snapshot, setSnapshot] = useState<PlaybackSnapshot>(INITIAL_SNAPSHOT);
   const [overlayVisible, setOverlayVisible] = useState<boolean>(isOverlayWindow);
   const [showPreviewOverlay, setShowPreviewOverlay] = useState(false);
@@ -546,6 +573,12 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           setSettings(normalizeSettings(cfg));
           if (active) setActiveAnalysis(active);
           setActiveProjectId(extractProjectIdFromPath(activePath));
+          // Fetch saved project index independently so Overlay can offer same-song version switching
+          void listSavedProjects()
+            .then((projects) => {
+              if (!cancelled) setSavedProjects(projects);
+            })
+            .catch(() => {});
         } else {
           const [
             insts,
@@ -654,10 +687,16 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         deferredExternalSyncRef.current = false;
         const broadcastSeq = ++projectUpdateReqSeqRef.current;
         setActiveAnalysis(analysis);
+        if (analysis === null) {
+          setActiveProjectId(null);
+          void refreshSavedProjects();
+          return;
+        }
         if (isOverlayWindow) {
           void listInstruments()
             .then(setInstruments)
             .catch(() => {});
+          void refreshSavedProjects();
           void syncActiveProjectId(broadcastSeq);
         } else {
           void refreshSavedProjects();
@@ -668,6 +707,17 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         uProj();
       } else {
         unlisteners.push(uProj);
+      }
+
+      const uProjects = await onProjectsUpdated((projects) => {
+        if (!cancelled) {
+          setSavedProjects(projects);
+        }
+      });
+      if (cancelled) {
+        uProjects();
+      } else {
+        unlisteners.push(uProjects);
       }
 
       const uSettings = await onSettingsUpdated((cfg) => {
@@ -1063,6 +1113,31 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     }
   };
 
+  const handleSwitchArrangement = async (projectId: string) => {
+    const reqSeq = beginProjectUpdate();
+    let appliedActiveAnalysis = false;
+    try {
+      const res = await loadSavedProject(projectId);
+      if (reqSeq === projectUpdateReqSeqRef.current) {
+        setActiveAnalysis(res);
+        setActiveProjectId(projectId);
+        appliedActiveAnalysis = true;
+      }
+      finishProjectUpdate(reqSeq, appliedActiveAnalysis);
+    } catch (e) {
+      const isLatest = reqSeq === projectUpdateReqSeqRef.current;
+      finishProjectUpdate(reqSeq, false);
+      if (isLatest) {
+        showToast(
+          t("toast.switchArrangementFailed", { error: formatError(e) })
+        );
+      }
+      throw e;
+    }
+    if (!appliedActiveAnalysis) return;
+    await refreshSavedProjects();
+  };
+
   const handleToggleFavorite = async (projectId: string) => {
     try {
       const updated = await toggleProjectFavorite(projectId);
@@ -1072,14 +1147,98 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     }
   };
 
+  const handleToggleSongFavorite = async (songId: string) => {
+    try {
+      const updated = await toggleSongFavorite(songId);
+      setSavedProjects(updated);
+    } catch (e) {
+      showToast(t("toast.favoriteFailed", { error: formatError(e) }));
+    }
+  };
+
   const handleDeleteProject = async (projectId: string) => {
+    const reqSeq = beginProjectUpdate();
+    let appliedActiveChange = false;
     try {
       const remaining = await deleteSavedProject(projectId);
       setSavedProjects(remaining);
-      setActiveProjectId((cur) => (cur === projectId ? null : cur));
+      if (
+        reqSeq === projectUpdateReqSeqRef.current &&
+        activeProjectIdRef.current === projectId
+      ) {
+        setActiveProjectId(null);
+        setActiveAnalysis(null);
+        appliedActiveChange = true;
+      }
+      finishProjectUpdate(reqSeq, appliedActiveChange);
       showToast(t("toast.projectDeleted"));
     } catch (e) {
+      finishProjectUpdate(reqSeq, false);
       showToast(t("toast.deleteProjectFailed", { error: formatError(e) }));
+    }
+  };
+
+  const handleRenameSong = async (
+    songId: string,
+    newSongTitle: string
+  ): Promise<boolean> => {
+    if (!isTauriRuntime()) {
+      showToast(t("toast.tauriRequiredRename"));
+      return false;
+    }
+    const trimmed = newSongTitle.trim();
+    if (!trimmed) {
+      return false;
+    }
+    const reqSeq = beginProjectUpdate();
+    let appliedActiveAnalysis = false;
+    try {
+      const resp = await renameSong(songId, trimmed);
+      if (reqSeq === projectUpdateReqSeqRef.current) {
+        setSavedProjects(resp.projects);
+        if (resp.activeAnalysis) {
+          setActiveAnalysis(resp.activeAnalysis);
+          appliedActiveAnalysis = true;
+        }
+      }
+      finishProjectUpdate(reqSeq, appliedActiveAnalysis);
+      const savedTitle =
+        resp.projects.find((p) => p.songId === songId)?.songTitle ?? trimmed;
+      showToast(t("toast.songRenamed", { title: savedTitle }));
+      return true;
+    } catch (e) {
+      finishProjectUpdate(reqSeq, false);
+      showToast(t("toast.renameSongFailed", { error: formatError(e) }));
+      return false;
+    }
+  };
+
+  const handleUpdateArrangementMeta = async (
+    projectId: string,
+    update: ArrangementMetaUpdate
+  ): Promise<boolean> => {
+    if (!isTauriRuntime()) {
+      showToast(t("toast.tauriRequiredCore"));
+      return false;
+    }
+    const reqSeq = beginProjectUpdate();
+    let appliedActiveAnalysis = false;
+    try {
+      const resp = await updateArrangementMeta(projectId, update);
+      if (reqSeq === projectUpdateReqSeqRef.current) {
+        setSavedProjects(resp.projects);
+        if (resp.activeAnalysis) {
+          setActiveAnalysis(resp.activeAnalysis);
+          appliedActiveAnalysis = true;
+        }
+      }
+      finishProjectUpdate(reqSeq, appliedActiveAnalysis);
+      showToast(t("toast.arrangementMetaUpdated"));
+      return true;
+    } catch (e) {
+      finishProjectUpdate(reqSeq, false);
+      showToast(t("toast.arrangementMetaFailed", { error: formatError(e) }));
+      return false;
     }
   };
 
@@ -1695,17 +1854,15 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     armedAudioSync: boolean;
   }) => {
     if (!activeAnalysis) return;
-    const isSolo = activeAnalysis.project.playMode === "solo";
+    const isMultiTrack = activeAnalysis.project.tracks.length > 1;
     const hasSoloMixdown =
-      isSolo &&
-      activeAnalysis.project.tracks.length > 1 &&
-      Boolean(activeAnalysis.soloMixdownReport);
-    const report =
-      isSolo && params.trackId === SOLO_MIXDOWN_TRACK_ID
-        ? hasSoloMixdown
-          ? activeAnalysis.soloMixdownReport
-          : activeAnalysis.mappedTracks[0]
-        : activeAnalysis.mappedTracks.find((r) => r.trackId === params.trackId);
+      isMultiTrack && Boolean(activeAnalysis.soloMixdownReport);
+    const isSoloMixdownSelected = params.trackId === SOLO_MIXDOWN_TRACK_ID;
+    const report = isSoloMixdownSelected
+      ? hasSoloMixdown
+        ? activeAnalysis.soloMixdownReport
+        : activeAnalysis.mappedTracks[0]
+      : activeAnalysis.mappedTracks.find((r) => r.trackId === params.trackId);
     if (!report) return;
 
     const anchorReport = activeAnalysis.mappedTracks.find(
@@ -1717,12 +1874,33 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     await startPlayback({
       report,
       speed: params.speed,
-      armedAudioSync: isSolo ? false : params.armedAudioSync,
+      armedAudioSync:
+        isMultiTrack && !isSoloMixdownSelected ? params.armedAudioSync : false,
       anchorFirstKey,
       anchorTimeMs: activeAnalysis.anchorTimeMs,
       anchorInstrumentId,
     });
   };
+
+  const activeSongId = useMemo(
+    () =>
+      resolveActiveSongId(
+        savedProjects,
+        activeProjectId,
+        activeAnalysis?.project
+      ),
+    [savedProjects, activeProjectId, activeAnalysis?.project]
+  );
+
+  const siblingArrangements = useMemo(
+    () =>
+      getSiblingArrangements(
+        savedProjects,
+        activeProjectId,
+        activeAnalysis?.project
+      ),
+    [savedProjects, activeProjectId, activeAnalysis?.project]
+  );
 
   const applyStandaloneOverlayVisibility = async (nextVisible: boolean) => {
     if (overlayVisibilityInFlightRef.current) return;
@@ -1764,12 +1942,14 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         <OverlayView
           analysis={activeAnalysis}
           activeProjectId={activeProjectId}
+          siblingArrangements={siblingArrangements}
           instruments={instruments}
           customInstrumentIcons={customInstrumentIcons}
           settings={settings}
           snapshot={snapshot}
           isStandaloneWindow={true}
           enableGlobalHotkeys={true}
+          onSwitchArrangement={handleSwitchArrangement}
           onCloseOverlay={() => {
             void (async () => {
               try {
@@ -1955,6 +2135,8 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         {tab === "library" && (
           <LibraryPage
             projects={savedProjects}
+            instruments={instruments}
+            customInstrumentIcons={customInstrumentIcons}
             loading={loading}
             isRunningAsAdmin={runningAsAdmin}
             onImportFile={handleImportFile}
@@ -1965,7 +2147,10 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             onOpenStudio={handleOpenSavedProject}
             onLaunchOverlay={handleLaunchSavedProjectOverlay}
             onToggleFavorite={handleToggleFavorite}
+            onToggleSongFavorite={handleToggleSongFavorite}
             onRenameProject={handleRenameProject}
+            onRenameSong={handleRenameSong}
+            onUpdateArrangementMeta={handleUpdateArrangementMeta}
             onDeleteProject={handleDeleteProject}
           />
         )}
@@ -1974,6 +2159,8 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           <StudioPage
             analysis={activeAnalysis}
             activeProjectId={activeProjectId}
+            activeSongId={activeSongId}
+            siblingArrangements={siblingArrangements}
             instruments={instruments}
             customInstrumentIcons={customInstrumentIcons}
             sampledIds={sampledIds}
@@ -1981,6 +2168,10 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             developerMode={Boolean(settings.developerMode)}
             onUpdateProject={handleUpdateProject}
             onRenameProject={handleRenameProject}
+            onRenameSong={handleRenameSong}
+            onSwitchArrangement={async (projectId) => {
+              await handleSwitchArrangement(projectId).catch(() => {});
+            }}
             onSplitTrack={async (trackId) => {
               const current = activeAnalysisRef.current;
               if (!current) return;
@@ -2146,6 +2337,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             <OverlayView
               analysis={activeAnalysis}
               activeProjectId={activeProjectId}
+              siblingArrangements={siblingArrangements}
               instruments={instruments}
               customInstrumentIcons={customInstrumentIcons}
               settings={settings}
@@ -2154,6 +2346,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
               enableGlobalHotkeys={
                 !isTauriRuntime() && !standaloneOverlayOpen
               }
+              onSwitchArrangement={handleSwitchArrangement}
               onCloseOverlay={() => {
                 setShowPreviewOverlay(false);
                 setStandaloneOverlayOpen(false);

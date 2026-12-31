@@ -104,7 +104,6 @@ const SAMPLE_ANALYSIS: ProjectAnalysisResponse = {
       bpm: 120,
       durationMs: 30_000,
     },
-    playMode: "duet",
     tuning: {
       targetKey: 5,
       accidentalPolicy: "nearest_diatonic",

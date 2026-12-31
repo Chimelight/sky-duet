@@ -97,7 +97,10 @@ vi.mock("../../lib/bridge", () => ({
   duplicateTrack: vi.fn(),
   mergeTracks: vi.fn(),
   toggleProjectFavorite: vi.fn(),
+  toggleSongFavorite: vi.fn(),
   renameSavedProject: vi.fn(),
+  renameSong: vi.fn(),
+  updateArrangementMeta: vi.fn(),
   deleteSavedProject: vi.fn(),
   reloadActiveProjectFromDisk: vi.fn(),
   exportActiveProjectJson: vi.fn(),
@@ -129,6 +132,7 @@ vi.mock("../../lib/bridge", () => ({
   prepareDiagnosticIssueDraft: vi.fn(),
   openExternalUrl: vi.fn(),
   onProjectUpdated: vi.fn().mockResolvedValue(() => {}),
+  onProjectsUpdated: vi.fn().mockResolvedValue(() => {}),
   onSettingsUpdated: vi.fn().mockResolvedValue(() => {}),
   onInstrumentsUpdated: vi.fn().mockResolvedValue(() => {}),
   onInstrumentIconsUpdated: vi.fn().mockResolvedValue(() => {}),
@@ -644,7 +648,6 @@ describe("Overlay click-through dual-lock & hotkey decoupling (GitHub Issue #96)
 
   const DUET_ANALYSIS = makeMockAnalysis({
     project: makeMockProject({
-      playMode: "duet",
       meta: {
         title: "合奏双锁测试曲",
         sourceType: "midi",

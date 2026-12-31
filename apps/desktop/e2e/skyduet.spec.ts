@@ -147,24 +147,26 @@ async function installMockTauriRuntime(
 
     const buildDemoAnalysis = (projectOverride?: Record<string, unknown>) => {
       const baseProject = projectOverride ?? {
-        schemaVersion: "1.0",
+        schemaVersion: "1.2",
         meta: {
           title: "SkyDuet F 大调三轨演示曲",
           sourceType: "midi",
           bpm: 120,
           durationMs: 30_000,
+          songId: "demo_f_major",
+          songTitle: "SkyDuet F 大调三轨演示曲",
         },
-        playMode: "duet",
         tuning: {
           targetKey: 5,
           accidentalPolicy: "nearest_diatonic",
         },
         duetClip: {
-          maxLimitMs: 60_000,
+          maxLimitMs: 120_000,
           leadBufferMs: 1000,
           tailBufferMs: 1000,
           startMs: 0,
           endMs: 30_000,
+          sceneMode: "shared_memory",
         },
         tracks: [
           {
@@ -416,7 +418,14 @@ async function installMockTauriRuntime(
               string,
               unknown
             >;
-            (baseProj.meta as { title: string }).title = "管理员原生导入曲目";
+            const baseMeta = baseProj.meta as {
+              title: string;
+              songId?: string;
+              songTitle?: string;
+            };
+            baseMeta.title = "管理员原生导入曲目";
+            baseMeta.songId = "native_imported_1";
+            baseMeta.songTitle = "管理员原生导入曲目";
             activeProjectId = "native_imported_1";
             activeAnalysis = buildDemoAnalysis(baseProj);
             savedProjectSnapshots.set(
@@ -427,10 +436,12 @@ async function installMockTauriRuntime(
               {
                 id: activeProjectId,
                 title: "管理员原生导入曲目",
+                songId: activeProjectId,
+                songTitle: "管理员原生导入曲目",
+                primaryInstruments: ["piano_standard", "drum_standard"],
                 sourceType: "midi",
                 durationMs: 30_000,
                 trackCount: 2,
-                playMode: "duet",
                 bestKeyName: "F",
                 favorite: false,
                 updatedAtMs: Date.now(),
@@ -454,10 +465,12 @@ async function installMockTauriRuntime(
               {
                 id: "demo_f_major",
                 title: "SkyDuet F 大调三轨演示曲",
+                songId: "demo_f_major",
+                songTitle: "SkyDuet F 大调三轨演示曲",
+                primaryInstruments: ["piano_standard", "drum_standard"],
                 sourceType: "midi",
                 durationMs: 30_000,
                 trackCount: 2,
-                playMode: "duet",
                 bestKeyName: "F",
                 favorite: false,
                 updatedAtMs: Date.now(),
@@ -480,11 +493,125 @@ async function installMockTauriRuntime(
               ? JSON.parse(JSON.stringify(snapshot))
               : JSON.parse(JSON.stringify(buildDemoAnalysis().project));
             if (meta && typeof meta.title === "string") {
-              (proj as { meta: { title: string } }).meta.title = meta.title;
+              const pMeta = (
+                proj as {
+                  meta: {
+                    title: string;
+                    songId?: string;
+                    songTitle?: string;
+                    arrangementLabel?: string;
+                  };
+                }
+              ).meta;
+              pMeta.title = meta.title;
+              if (typeof meta.songId === "string") pMeta.songId = meta.songId;
+              if (typeof meta.songTitle === "string")
+                pMeta.songTitle = meta.songTitle;
+              if (typeof meta.arrangementLabel === "string") {
+                pMeta.arrangementLabel = meta.arrangementLabel;
+              } else {
+                delete pMeta.arrangementLabel;
+              }
             }
             activeProjectId = projectId;
             activeAnalysis = buildDemoAnalysis(proj);
             return activeAnalysis;
+          }
+          case "rename_song": {
+            const songId = String(args.songId ?? "");
+            const rawTitle = String(args.newSongTitle ?? "");
+            const normalized = rawTitle
+              .replace(/[\u0000-\u001f\u007f]/g, " ")
+              .trim();
+            if (!normalized) {
+              throw new Error("Project title cannot be empty");
+            }
+            if (normalized.length > 120) {
+              throw new Error("Project title exceeds 120 characters");
+            }
+            const matching = savedProjects.filter(
+              (p) => (p.songId || p.id) === songId
+            );
+            if (matching.length === 0) {
+              throw new Error(`Song not found: ${songId}`);
+            }
+            const now = Date.now();
+            let updatedActive: ReturnType<typeof buildDemoAnalysis> | null =
+              null;
+            for (const target of matching) {
+              const pid = String(target.id);
+              target.title = normalized;
+              target.songTitle = normalized;
+              target.updatedAtMs = now;
+              const existingSnap = savedProjectSnapshots.get(pid);
+              const updatedProj = existingSnap
+                ? JSON.parse(JSON.stringify(existingSnap))
+                : JSON.parse(JSON.stringify(buildDemoAnalysis().project));
+              (
+                updatedProj as {
+                  meta: { title: string; songTitle?: string };
+                }
+              ).meta.title = normalized;
+              (
+                updatedProj as {
+                  meta: { title: string; songTitle?: string };
+                }
+              ).meta.songTitle = normalized;
+              savedProjectSnapshots.set(pid, updatedProj);
+              if (activeProjectId === pid) {
+                activeAnalysis = buildDemoAnalysis(
+                  JSON.parse(JSON.stringify(updatedProj))
+                );
+                updatedActive = activeAnalysis;
+                emitEvent("skyduet://project-updated", activeAnalysis);
+              }
+            }
+            return {
+              projects: JSON.parse(JSON.stringify(savedProjects)),
+              activeAnalysis: updatedActive,
+            };
+          }
+          case "toggle_song_favorite": {
+            const songId = String(args.songId ?? "");
+            const matching = savedProjects.filter(
+              (p) => (p.songId || p.id) === songId
+            );
+            const anyFav = matching.some((p) => Boolean(p.favorite));
+            for (const item of matching) {
+              item.favorite = !anyFav;
+            }
+            return JSON.parse(JSON.stringify(savedProjects));
+          }
+          case "update_arrangement_meta": {
+            const projectId = String(args.projectId ?? "");
+            const update = (args.update ?? {}) as Record<string, unknown>;
+            const target = savedProjects.find((p) => p.id === projectId);
+            if (!target) {
+              throw new Error(`Project not found: ${projectId}`);
+            }
+            if (typeof update.songId === "string" && update.songId.trim()) {
+              target.songId = update.songId.trim();
+              const existingSibling = savedProjects.find(
+                (p) => p.id !== projectId && p.songId === target.songId
+              );
+              if (existingSibling && typeof existingSibling.songTitle === "string") {
+                target.songTitle = existingSibling.songTitle;
+                target.title = existingSibling.songTitle;
+              }
+            }
+            if ("arrangementLabel" in update) {
+              const rawLbl =
+                typeof update.arrangementLabel === "string"
+                  ? update.arrangementLabel.trim()
+                  : "";
+              target.arrangementLabel = rawLbl || undefined;
+            }
+            target.updatedAtMs = Date.now();
+            return {
+              projects: JSON.parse(JSON.stringify(savedProjects)),
+              activeAnalysis:
+                activeProjectId === projectId ? activeAnalysis : null,
+            };
           }
           case "rename_saved_project": {
             const projectId = String(args.projectId ?? "");
@@ -1390,12 +1517,12 @@ test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-13)", () => {
       page.getByTestId("library-rename-error-demo_f_major")
     ).toContainText("曲目名称不能为空");
 
-    const ipcCountAfterBlank = await page.evaluate(
-      () =>
-        (
-          window as unknown as { __MOCK_IPC_COUNTS__: Record<string, number> }
-        ).__MOCK_IPC_COUNTS__["rename_saved_project"] ?? 0
-    );
+    const ipcCountAfterBlank = await page.evaluate(() => {
+      const counts = (
+        window as unknown as { __MOCK_IPC_COUNTS__: Record<string, number> }
+      ).__MOCK_IPC_COUNTS__;
+      return (counts["rename_saved_project"] ?? 0) + (counts["rename_song"] ?? 0);
+    });
     expect(ipcCountAfterBlank).toBe(0);
 
     // 2. Rename from Library card via Enter
@@ -1485,6 +1612,69 @@ test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-13)", () => {
     expect(ipcCounts["pick_and_save_custom_instrument_icon"]).toBe(1);
     expect(ipcCounts["pick_custom_instrument_icon_file"]).toBe(1);
     expect(ipcCounts["save_custom_instrument_icon"]).toBe(1);
+
+    assertZeroErrors(errors);
+  });
+
+  test("E2E-15 (#77): song-aggregated library groups arrangements into one card and switches versions in Studio", async ({
+    page,
+  }) => {
+    const errors = attachZeroErrorGuards(page);
+    await installMockTauriRuntime(page);
+
+    await page.goto("/");
+
+    // 1. Seed two separate projects: Demo + Native Imported
+    await page.getByRole("button", { name: "加载 F 大调三轨演示曲" }).click();
+    await expect(page.getByTestId("studio-project-title")).toHaveText(
+      "SkyDuet F 大调三轨演示曲"
+    );
+
+    await page.locator("nav").getByRole("button", { name: "曲库" }).click();
+    await page.getByRole("button", { name: "导入曲谱 / 工程" }).click();
+    await expect(page.getByTestId("studio-project-title")).toHaveText(
+      "管理员原生导入曲目"
+    );
+
+    await page.locator("nav").getByRole("button", { name: "曲库" }).click();
+    await expect(page.getByRole("button", { name: "全部 (2)" })).toBeVisible();
+    // Old solo/duet split filter tabs must no longer exist
+    await expect(page.getByRole("button", { name: "留影合奏" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "公共独奏" })).toHaveCount(0);
+
+    // 2. Group native_imported_1 into demo_f_major with arrangement label "音乐厅 60s"
+    await page.getByTestId("library-arrange-meta-btn-native_imported_1").click();
+    await page
+      .getByTestId("library-arrange-label-input-native_imported_1")
+      .fill("音乐厅 60s");
+    await page
+      .getByTestId("library-arrange-song-select-native_imported_1")
+      .selectOption("demo_f_major");
+    await page
+      .getByTestId("library-arrange-meta-save-native_imported_1")
+      .click();
+
+    // 3. Library now aggregates into 1 Song card with 2 switchable versions
+    await expect(page.getByRole("button", { name: "全部 (1)" })).toBeVisible();
+    await expect(
+      page.getByTestId("library-version-count-demo_f_major")
+    ).toContainText("2 个版本");
+    await expect(
+      page.getByTestId("library-version-pill-native_imported_1")
+    ).toContainText("音乐厅 60s");
+    await expect(
+      page.getByTestId("library-version-pill-demo_f_major")
+    ).toContainText("默认编配");
+
+    // 4. Open Studio and switch arrangement via Studio header version selector
+    await page.getByRole("button", { name: "进入编配台" }).click();
+    await expect(page.getByTestId("studio-arrangement-switcher")).toBeVisible();
+    await page
+      .getByTestId("studio-arrangement-select")
+      .selectOption("demo_f_major");
+    await expect(page.getByTestId("studio-arrangement-select")).toHaveValue(
+      "demo_f_major"
+    );
 
     assertZeroErrors(errors);
   });

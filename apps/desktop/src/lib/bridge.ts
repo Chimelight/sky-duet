@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AppSettings,
+  ArrangementMetaUpdate,
   AudioDeviceInfo,
   AutoSampleResult,
   CalibrationResponse,
@@ -348,6 +349,12 @@ export async function toggleProjectFavorite(
   return invokeWithTimeout("toggle_project_favorite", { projectId });
 }
 
+export async function toggleSongFavorite(
+  songId: string
+): Promise<SavedProjectMeta[]> {
+  return invokeWithTimeout("toggle_song_favorite", { songId });
+}
+
 export async function renameSavedProject(
   projectId: string,
   newTitle: string
@@ -355,6 +362,26 @@ export async function renameSavedProject(
   return invokeWithTimeout<RenameProjectResponse>("rename_saved_project", {
     projectId,
     newTitle,
+  });
+}
+
+export async function renameSong(
+  songId: string,
+  newSongTitle: string
+): Promise<RenameProjectResponse> {
+  return invokeWithTimeout<RenameProjectResponse>("rename_song", {
+    songId,
+    newSongTitle,
+  });
+}
+
+export async function updateArrangementMeta(
+  projectId: string,
+  update: ArrangementMetaUpdate
+): Promise<RenameProjectResponse> {
+  return invokeWithTimeout<RenameProjectResponse>("update_arrangement_meta", {
+    projectId,
+    update,
   });
 }
 
@@ -614,14 +641,32 @@ export async function onHotkey(
 }
 
 export async function onProjectUpdated(
-  handler: (analysis: ProjectAnalysisResponse) => void
+  handler: (analysis: ProjectAnalysisResponse | null) => void
 ): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   try {
-    return await listen<ProjectAnalysisResponse>(
+    return await listen<ProjectAnalysisResponse | null>(
       "skyduet://project-updated",
       (event) => {
-        handler(event.payload);
+        handler(event.payload ?? null);
+      }
+    );
+  } catch {
+    return () => {};
+  }
+}
+
+export async function onProjectsUpdated(
+  handler: (projects: SavedProjectMeta[]) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    return await listen<SavedProjectMeta[]>(
+      "skyduet://projects-updated",
+      (event) => {
+        if (Array.isArray(event.payload)) {
+          handler(event.payload);
+        }
       }
     );
   } catch {

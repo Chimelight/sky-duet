@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use skyduet_core::instruments::{
     default_gm_drum_map, default_gm_drum_map_for_instrument, InstrumentRegistry,
 };
-use skyduet_core::model::{PlayMode, SkyDuetProject, KEY_NAMES};
+use skyduet_core::model::{SkyDuetProject, KEY_NAMES};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -14,6 +14,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
 pub const MAX_PROJECT_TITLE_CHARS: usize = 120;
+pub const MAX_ARRANGEMENT_LABEL_CHARS: usize = 60;
+pub const MAX_SAFE_ID_CHARS: usize = 128;
 static PROJECT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -228,6 +230,7 @@ fn is_windows_reserved_device_name(name: &str) -> bool {
 
 fn validate_project_id(raw: &str) -> Result<&str, PlatformError> {
     if raw.is_empty()
+        || raw.len() > MAX_SAFE_ID_CHARS
         || is_windows_reserved_device_name(raw)
         || !raw
             .chars()
@@ -239,6 +242,48 @@ fn validate_project_id(raw: &str) -> Result<&str, PlatformError> {
         )));
     }
     Ok(raw)
+}
+
+pub fn validate_song_id(raw: &str) -> Result<&str, PlatformError> {
+    if raw.is_empty()
+        || raw.len() > MAX_SAFE_ID_CHARS
+        || is_windows_reserved_device_name(raw)
+        || !raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(PlatformError::Storage(format!(
+            "invalid song_id '{}': only non-reserved ASCII alphanumeric, '_' and '-' are allowed",
+            raw
+        )));
+    }
+    Ok(raw)
+}
+
+fn normalize_optional_label(
+    raw: Option<&str>,
+    max_chars: usize,
+    field_name: &str,
+) -> Result<Option<String>, PlatformError> {
+    let Some(text) = raw else {
+        return Ok(None);
+    };
+    let normalized: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let char_count = trimmed.chars().count();
+    if char_count > max_chars {
+        return Err(PlatformError::Storage(format!(
+            "{} cannot exceed {} characters (got {})",
+            field_name, max_chars, char_count
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 /// Validates whether a non-ASCII / non-standard `.skyduet` filename stem found on disk is safe
@@ -377,16 +422,49 @@ impl AppLogger {
     }
 }
 
-/// Summary metadata for a locally persisted `.skyduet` project.
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+/// Return payload for `ProjectStore::rename_song`: updated member `(project_id, project)` pairs
+/// plus the refreshed full library index.
+pub type SongRenameResult = (Vec<(String, SkyDuetProject)>, Vec<SavedProjectMeta>);
+
+/// Patch payload for updating an arrangement's song grouping (`song_id`) or version label.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ArrangementMetaUpdate {
+    #[serde(default)]
+    pub song_id: Option<String>,
+    #[serde(default)]
+    pub song_title: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub arrangement_label: Option<Option<String>>,
+}
+
+/// Summary metadata for a locally persisted `.skyduet` project (Schema v1.2, zero `playMode`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedProjectMeta {
     pub id: String,
     pub title: String,
+    #[serde(default)]
+    pub song_id: String,
+    #[serde(default)]
+    pub song_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrangement_label: Option<String>,
+    #[serde(default)]
+    pub primary_instruments: Vec<String>,
     pub source_type: String,
     pub duration_ms: u64,
     pub track_count: usize,
-    pub play_mode: PlayMode,
     pub best_key_name: String,
     pub favorite: bool,
     pub updated_at_ms: u64,
@@ -458,17 +536,80 @@ impl ProjectStore {
         Some(canonical)
     }
 
-    fn read_index_unlocked(&self) -> ProjectIndexFile {
-        fs::read_to_string(self.index_path())
+    fn read_index_with_legacy_flag_unlocked(&self) -> (ProjectIndexFile, bool) {
+        let Ok(raw) = fs::read_to_string(self.index_path()) else {
+            return (ProjectIndexFile::default(), false);
+        };
+        let had_legacy_play_mode = serde_json::from_str::<serde_json::Value>(&raw)
             .ok()
-            .and_then(|raw| serde_json::from_str::<ProjectIndexFile>(&raw).ok())
-            .unwrap_or_default()
+            .and_then(|v| v.get("projects")?.as_array().cloned())
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|item| item.as_object().is_some_and(|o| o.contains_key("playMode")))
+            });
+        let parsed = serde_json::from_str::<ProjectIndexFile>(&raw).unwrap_or_default();
+        (parsed, had_legacy_play_mode)
+    }
+
+    fn read_index_unlocked(&self) -> ProjectIndexFile {
+        self.read_index_with_legacy_flag_unlocked().0
     }
 
     fn write_index_unlocked(&self, index: &ProjectIndexFile) -> Result<(), PlatformError> {
         let json = serde_json::to_string_pretty(index)?;
         write_file_atomic(&self.index_path(), json.as_bytes())?;
         Ok(())
+    }
+
+    fn resolve_song_id_for_project(safe_id: &str, project: &SkyDuetProject) -> String {
+        project
+            .meta
+            .song_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| validate_song_id(s).is_ok())
+            .map(String::from)
+            .unwrap_or_else(|| safe_id.to_string())
+    }
+
+    fn build_saved_meta(
+        safe_id: &str,
+        project: &SkyDuetProject,
+        best_key_name: &str,
+        favorite: bool,
+        updated_at_ms: u64,
+    ) -> SavedProjectMeta {
+        let song_id = Self::resolve_song_id_for_project(safe_id, project);
+        let song_title = project.meta.effective_song_title().to_string();
+        let artist = project
+            .meta
+            .artist
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let arrangement_label = project
+            .meta
+            .arrangement_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        SavedProjectMeta {
+            id: safe_id.to_string(),
+            title: project.meta.title.clone(),
+            song_id,
+            song_title,
+            artist,
+            arrangement_label,
+            primary_instruments: project.primary_instruments(),
+            source_type: project.meta.source_type.clone(),
+            duration_ms: project.meta.duration_ms,
+            track_count: project.tracks.len(),
+            best_key_name: best_key_name.to_string(),
+            favorite,
+            updated_at_ms,
+        }
     }
 
     fn sort_metas(list: &mut [SavedProjectMeta]) {
@@ -494,13 +635,19 @@ impl ProjectStore {
             }
         };
 
+        let mut project_to_write = project.clone();
+        let resolved_song_id = Self::resolve_song_id_for_project(&safe_id, &project_to_write);
+        if project_to_write.meta.song_id.as_deref() != Some(resolved_song_id.as_str()) {
+            project_to_write.meta.song_id = Some(resolved_song_id.clone());
+        }
+
         let _guard = self
             .lock
             .lock()
             .map_err(|e| PlatformError::Storage(e.to_string()))?;
         fs::create_dir_all(&self.projects_dir)?;
 
-        let proj_json = serde_json::to_string_pretty(project)?;
+        let proj_json = serde_json::to_string_pretty(&project_to_write)?;
         write_file_atomic(&self.raw_project_file_path(&safe_id), proj_json.as_bytes())?;
 
         let mut index = self.read_index_unlocked();
@@ -509,19 +656,20 @@ impl ProjectStore {
             .iter()
             .find(|m| m.id == safe_id)
             .map(|m| m.favorite)
-            .unwrap_or(false);
+            .unwrap_or_else(|| {
+                index
+                    .projects
+                    .iter()
+                    .any(|m| Self::effective_meta_song_id(m) == resolved_song_id && m.favorite)
+            });
 
-        let meta = SavedProjectMeta {
-            id: safe_id.clone(),
-            title: project.meta.title.clone(),
-            source_type: project.meta.source_type.clone(),
-            duration_ms: project.meta.duration_ms,
-            track_count: project.tracks.len(),
-            play_mode: project.play_mode,
-            best_key_name: best_key_name.to_string(),
-            favorite: existing_favorite,
-            updated_at_ms: now_epoch_ms(),
-        };
+        let meta = Self::build_saved_meta(
+            &safe_id,
+            &project_to_write,
+            best_key_name,
+            existing_favorite,
+            now_epoch_ms(),
+        );
 
         if let Some(slot) = index.projects.iter_mut().find(|m| m.id == safe_id) {
             *slot = meta.clone();
@@ -541,7 +689,7 @@ impl ProjectStore {
                 .lock
                 .lock()
                 .map_err(|e| PlatformError::Storage(e.to_string()))?;
-            let mut index = self.read_index_unlocked();
+            let (mut index, had_legacy_play_mode) = self.read_index_with_legacy_flag_unlocked();
             let before_len = index.projects.len();
             let mut stale_favorites: std::collections::HashMap<String, bool> =
                 std::collections::HashMap::new();
@@ -556,7 +704,43 @@ impl ProjectStore {
                 }
                 self.raw_project_file_path(&m.id).is_file()
             });
-            let mut dirty = index.projects.len() != before_len;
+            let mut dirty = had_legacy_play_mode || index.projects.len() != before_len;
+
+            // Backfill legacy v1.0/v1.1 index entries lacking songId / songTitle / primaryInstruments
+            // from their on-disk `.skyduet` files (keeping arrangementLabel=None for legacy singles).
+            for entry in &mut index.projects {
+                let needs_backfill = had_legacy_play_mode
+                    || entry.song_id.trim().is_empty()
+                    || entry.song_title.trim().is_empty()
+                    || validate_song_id(entry.song_id.trim()).is_err();
+                if !needs_backfill {
+                    continue;
+                }
+                let path = self.raw_project_file_path(&entry.id);
+                if let Ok(raw) = fs::read_to_string(&path) {
+                    if let Ok(project) = serde_json::from_str::<SkyDuetProject>(&raw) {
+                        let rebuilt = Self::build_saved_meta(
+                            &entry.id,
+                            &project,
+                            &entry.best_key_name,
+                            entry.favorite,
+                            entry.updated_at_ms,
+                        );
+                        *entry = rebuilt;
+                        dirty = true;
+                        continue;
+                    }
+                }
+                if entry.song_id.trim().is_empty()
+                    || validate_song_id(entry.song_id.trim()).is_err()
+                {
+                    entry.song_id = entry.id.clone();
+                }
+                if entry.song_title.trim().is_empty() {
+                    entry.song_title = entry.title.clone();
+                }
+                dirty = true;
+            }
 
             // Reconcile orphaned `<id>.skyduet` files (and safely migrate valid non-ASCII
             // `.skyduet` filenames to canonical ASCII IDs while preserving original titles).
@@ -608,17 +792,13 @@ impl ProjectStore {
                             .copied()
                             .unwrap_or("C")
                             .to_string();
-                        index.projects.push(SavedProjectMeta {
-                            id: stem.to_string(),
-                            title: project.meta.title,
-                            source_type: project.meta.source_type,
-                            duration_ms: project.meta.duration_ms,
-                            track_count: project.tracks.len(),
-                            play_mode: project.play_mode,
-                            best_key_name: key_name,
-                            favorite: false,
+                        index.projects.push(Self::build_saved_meta(
+                            stem,
+                            &project,
+                            &key_name,
+                            false,
                             updated_at_ms,
-                        });
+                        ));
                         indexed_ids.insert(stem.to_string());
                         dirty = true;
                         continue;
@@ -660,6 +840,10 @@ impl ProjectStore {
                     }
 
                     let new_id = self.allocate_unique_project_id_unlocked(&indexed_ids);
+                    let resolved_song_id = Self::resolve_song_id_for_project(&new_id, &project);
+                    if project.meta.song_id.as_deref() != Some(resolved_song_id.as_str()) {
+                        project.meta.song_id = Some(resolved_song_id);
+                    }
                     let new_path = self.raw_project_file_path(&new_id);
                     let serialized = match serde_json::to_string_pretty(&project) {
                         Ok(json) => json,
@@ -707,17 +891,13 @@ impl ProjectStore {
                         "ProjectStore: 已将非 ASCII 工程文件 '{}.skyduet' 安全规范化迁移为 '{}.skyduet'（保留原始标题 '{}'）",
                         stem, new_id, project.meta.title
                     ));
-                    index.projects.push(SavedProjectMeta {
-                        id: new_id.clone(),
-                        title: project.meta.title,
-                        source_type: project.meta.source_type,
-                        duration_ms: project.meta.duration_ms,
-                        track_count: project.tracks.len(),
-                        play_mode: project.play_mode,
-                        best_key_name: key_name,
-                        favorite: restored_favorite,
+                    index.projects.push(Self::build_saved_meta(
+                        &new_id,
+                        &project,
+                        &key_name,
+                        restored_favorite,
                         updated_at_ms,
-                    });
+                    ));
                     indexed_ids.insert(new_id);
                     dirty = true;
                 }
@@ -771,6 +951,53 @@ impl ProjectStore {
         Ok(index.projects)
     }
 
+    fn effective_meta_song_id(meta: &SavedProjectMeta) -> &str {
+        let trimmed = meta.song_id.trim();
+        if trimmed.is_empty() {
+            meta.id.as_str()
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn toggle_song_favorite(
+        &self,
+        song_id: &str,
+    ) -> Result<Vec<SavedProjectMeta>, PlatformError> {
+        let safe_song_id = validate_song_id(song_id)?;
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|e| PlatformError::Storage(e.to_string()))?;
+        let mut index = self.read_index_unlocked();
+        let any_found = index
+            .projects
+            .iter()
+            .any(|m| Self::effective_meta_song_id(m) == safe_song_id);
+        if !any_found {
+            return Err(PlatformError::Storage(format!(
+                "song '{}' not found",
+                safe_song_id
+            )));
+        }
+        let any_favorite = index
+            .projects
+            .iter()
+            .any(|m| Self::effective_meta_song_id(m) == safe_song_id && m.favorite);
+        let next_favorite = !any_favorite;
+        for entry in &mut index.projects {
+            if Self::effective_meta_song_id(entry) == safe_song_id {
+                entry.favorite = next_favorite;
+                if entry.song_id.trim().is_empty() {
+                    entry.song_id = safe_song_id.to_string();
+                }
+            }
+        }
+        Self::sort_metas(&mut index.projects);
+        self.write_index_unlocked(&index)?;
+        Ok(index.projects)
+    }
+
     pub fn toggle_favorite(
         &self,
         project_id: &str,
@@ -781,15 +1008,228 @@ impl ProjectStore {
             .lock()
             .map_err(|e| PlatformError::Storage(e.to_string()))?;
         let mut index = self.read_index_unlocked();
-        let entry = index
+        let target_song_id = index
             .projects
-            .iter_mut()
+            .iter()
             .find(|m| m.id == safe_id)
+            .map(|m| Self::effective_meta_song_id(m).to_string())
             .ok_or_else(|| PlatformError::Storage(format!("project '{}' not found", safe_id)))?;
-        entry.favorite = !entry.favorite;
+        let any_favorite = index
+            .projects
+            .iter()
+            .any(|m| Self::effective_meta_song_id(m) == target_song_id && m.favorite);
+        let next_favorite = !any_favorite;
+        for entry in &mut index.projects {
+            if Self::effective_meta_song_id(entry) == target_song_id {
+                entry.favorite = next_favorite;
+            }
+        }
         Self::sort_metas(&mut index.projects);
         self.write_index_unlocked(&index)?;
         Ok(index.projects)
+    }
+
+    pub fn rename_song(
+        &self,
+        song_id: &str,
+        new_song_title: &str,
+    ) -> Result<SongRenameResult, PlatformError> {
+        let safe_song_id = validate_song_id(song_id)?;
+        let normalized_title = normalize_project_title(new_song_title)?;
+
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|e| PlatformError::Storage(e.to_string()))?;
+
+        let mut index = self.read_index_unlocked();
+        let matching_ids: Vec<String> = index
+            .projects
+            .iter()
+            .filter(|m| Self::effective_meta_song_id(m) == safe_song_id)
+            .map(|m| m.id.clone())
+            .collect();
+
+        if matching_ids.is_empty() {
+            return Err(PlatformError::Storage(format!(
+                "song '{}' not found",
+                safe_song_id
+            )));
+        }
+
+        // Phase 1: load and validate all member `.skyduet` files (retaining original raw bytes for rollback).
+        let mut prepared: Vec<(String, PathBuf, String, SkyDuetProject, String)> =
+            Vec::with_capacity(matching_ids.len());
+        for pid in &matching_ids {
+            let safe_pid = validate_project_id(pid)?;
+            let path = self.raw_project_file_path(safe_pid);
+            let raw = fs::read_to_string(&path).map_err(|e| {
+                PlatformError::Storage(format!("failed to read project '{}': {}", safe_pid, e))
+            })?;
+            let mut project = serde_json::from_str::<SkyDuetProject>(&raw)?;
+            project.meta.song_id = Some(safe_song_id.to_string());
+            project.meta.song_title = Some(normalized_title.clone());
+            project.meta.title = normalized_title.clone();
+            let proj_json = serde_json::to_string_pretty(&project)?;
+            prepared.push((safe_pid.to_string(), path, raw, project, proj_json));
+        }
+
+        // Phase 2: atomically write updated `.skyduet` files; best-effort rollback prior writes on error.
+        let mut updated_projects = Vec::with_capacity(prepared.len());
+        let mut written_backups: Vec<(PathBuf, String)> = Vec::with_capacity(prepared.len());
+        for (pid, path, original_raw, project, proj_json) in prepared {
+            if let Err(err) = write_file_atomic(&path, proj_json.as_bytes()) {
+                for (prev_path, prev_raw) in written_backups.into_iter().rev() {
+                    let _ = write_file_atomic(&prev_path, prev_raw.as_bytes());
+                }
+                return Err(PlatformError::Io(err));
+            }
+            written_backups.push((path, original_raw));
+            updated_projects.push((pid, project));
+        }
+
+        let now = now_epoch_ms();
+        for slot in &mut index.projects {
+            if Self::effective_meta_song_id(slot) == safe_song_id {
+                slot.song_id = safe_song_id.to_string();
+                slot.song_title = normalized_title.clone();
+                slot.title = normalized_title.clone();
+                slot.updated_at_ms = now;
+            }
+        }
+
+        Self::sort_metas(&mut index.projects);
+        if let Err(err) = self.write_index_unlocked(&index) {
+            for (prev_path, prev_raw) in written_backups.into_iter().rev() {
+                let _ = write_file_atomic(&prev_path, prev_raw.as_bytes());
+            }
+            return Err(err);
+        }
+        Ok((updated_projects, index.projects))
+    }
+
+    pub fn update_arrangement_meta(
+        &self,
+        project_id: &str,
+        update: ArrangementMetaUpdate,
+    ) -> Result<(SkyDuetProject, SavedProjectMeta, Vec<SavedProjectMeta>), PlatformError> {
+        let safe_id = validate_project_id(project_id)?;
+        let validated_target_song_id = match update.song_id.as_deref() {
+            Some(raw) => Some(validate_song_id(raw.trim())?.to_string()),
+            None => None,
+        };
+        let normalized_song_title = match update.song_title.as_deref() {
+            Some(raw) => Some(normalize_project_title(raw)?),
+            None => None,
+        };
+        let normalized_label_patch = match update.arrangement_label {
+            Some(inner) => Some(normalize_optional_label(
+                inner.as_deref(),
+                MAX_ARRANGEMENT_LABEL_CHARS,
+                "arrangementLabel",
+            )?),
+            None => None,
+        };
+
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|e| PlatformError::Storage(e.to_string()))?;
+
+        let path = self.raw_project_file_path(safe_id);
+        if !path.is_file() {
+            return Err(PlatformError::Storage(format!(
+                "project '{}' not found",
+                safe_id
+            )));
+        }
+
+        let raw = fs::read_to_string(&path).map_err(|e| {
+            PlatformError::Storage(format!("failed to read project '{}': {}", safe_id, e))
+        })?;
+        let mut project = serde_json::from_str::<SkyDuetProject>(&raw)?;
+        let mut index = self.read_index_unlocked();
+
+        let existing_song_id = Self::resolve_song_id_for_project(safe_id, &project);
+        let next_song_id = validated_target_song_id
+            .clone()
+            .unwrap_or_else(|| existing_song_id.clone());
+
+        project.meta.song_id = Some(next_song_id.clone());
+
+        if let Some(explicit_title) = normalized_song_title {
+            project.meta.song_title = Some(explicit_title.clone());
+            project.meta.title = explicit_title;
+        } else if validated_target_song_id.is_some() && next_song_id != existing_song_id {
+            // When moving into an existing song group, adopt that song's title so the card stays unified.
+            if let Some(target_title) = index
+                .projects
+                .iter()
+                .find(|m| m.id != safe_id && Self::effective_meta_song_id(m) == next_song_id)
+                .map(|m| {
+                    if m.song_title.trim().is_empty() {
+                        m.title.clone()
+                    } else {
+                        m.song_title.clone()
+                    }
+                })
+            {
+                project.meta.song_title = Some(target_title.clone());
+                project.meta.title = target_title;
+            }
+        }
+
+        if let Some(next_label) = normalized_label_patch {
+            project.meta.arrangement_label = next_label;
+        }
+
+        let proj_json = serde_json::to_string_pretty(&project)?;
+        write_file_atomic(&path, proj_json.as_bytes())?;
+
+        let now = now_epoch_ms();
+        let key_name = index
+            .projects
+            .iter()
+            .find(|m| m.id == safe_id)
+            .map(|m| m.best_key_name.clone())
+            .unwrap_or_else(|| {
+                KEY_NAMES
+                    .get((project.tuning.target_key as usize) % KEY_NAMES.len())
+                    .copied()
+                    .unwrap_or("C")
+                    .to_string()
+            });
+        let inherited_favorite = index
+            .projects
+            .iter()
+            .find(|m| m.id == safe_id)
+            .map(|m| m.favorite)
+            .unwrap_or(false)
+            || index.projects.iter().any(|m| {
+                m.id != safe_id && Self::effective_meta_song_id(m) == next_song_id && m.favorite
+            });
+
+        let updated_meta =
+            Self::build_saved_meta(safe_id, &project, &key_name, inherited_favorite, now);
+
+        if let Some(slot) = index.projects.iter_mut().find(|m| m.id == safe_id) {
+            *slot = updated_meta.clone();
+        } else {
+            index.projects.push(updated_meta.clone());
+        }
+
+        // If this arrangement was starred and moved into another song group, keep song-level favorite consistent.
+        if inherited_favorite {
+            for slot in &mut index.projects {
+                if Self::effective_meta_song_id(slot) == next_song_id {
+                    slot.favorite = true;
+                }
+            }
+        }
+
+        Self::sort_metas(&mut index.projects);
+        self.write_index_unlocked(&index)?;
+        Ok((project, updated_meta, index.projects))
     }
 
     pub fn rename_project(
@@ -817,15 +1257,31 @@ impl ProjectStore {
             PlatformError::Storage(format!("failed to read project '{}': {}", safe_id, e))
         })?;
         let mut project = serde_json::from_str::<SkyDuetProject>(&raw)?;
+        let resolved_song_id = Self::resolve_song_id_for_project(safe_id, &project);
+        let mut index = self.read_index_unlocked();
+        let has_siblings = index
+            .projects
+            .iter()
+            .any(|m| m.id != safe_id && Self::effective_meta_song_id(m) == resolved_song_id);
+
+        project.meta.song_id = Some(resolved_song_id.clone());
         project.meta.title = normalized_title.clone();
+        if !has_siblings {
+            project.meta.song_title = Some(normalized_title.clone());
+        }
 
         let proj_json = serde_json::to_string_pretty(&project)?;
         write_file_atomic(&path, proj_json.as_bytes())?;
 
-        let mut index = self.read_index_unlocked();
         let now = now_epoch_ms();
         let updated_meta = if let Some(slot) = index.projects.iter_mut().find(|m| m.id == safe_id) {
-            slot.title = normalized_title;
+            slot.title = normalized_title.clone();
+            if !has_siblings {
+                slot.song_title = normalized_title;
+            }
+            if slot.song_id.trim().is_empty() {
+                slot.song_id = resolved_song_id;
+            }
             slot.updated_at_ms = now;
             slot.clone()
         } else {
@@ -834,17 +1290,7 @@ impl ProjectStore {
                 .copied()
                 .unwrap_or("C")
                 .to_string();
-            let meta = SavedProjectMeta {
-                id: safe_id.to_string(),
-                title: normalized_title,
-                source_type: project.meta.source_type.clone(),
-                duration_ms: project.meta.duration_ms,
-                track_count: project.tracks.len(),
-                play_mode: project.play_mode,
-                best_key_name: key_name,
-                favorite: false,
-                updated_at_ms: now,
-            };
+            let meta = Self::build_saved_meta(safe_id, &project, &key_name, false, now);
             index.projects.push(meta.clone());
             meta
         };
@@ -1400,7 +1846,6 @@ mod tests {
                 artist: None,
                 arrangement_label: None,
             },
-            play_mode: PlayMode::Duet,
             tuning: TuningConfig {
                 target_key: 5,
                 accidental_policy: AccidentalPolicy::NearestDiatonic,
@@ -2175,10 +2620,14 @@ mod tests {
             projects: vec![SavedProjectMeta {
                 id: legacy_stem.to_string(),
                 title: chinese_project.meta.title.clone(),
+                song_id: String::new(),
+                song_title: String::new(),
+                artist: None,
+                arrangement_label: None,
+                primary_instruments: Vec::new(),
                 source_type: "midi".to_string(),
                 duration_ms: 42_000,
                 track_count: 0,
-                play_mode: PlayMode::Duet,
                 best_key_name: "F".to_string(),
                 favorite: true,
                 updated_at_ms: 1_700_000_000_000,
@@ -2334,5 +2783,278 @@ mod tests {
         assert_eq!(reloaded["drum_standard"].pad_labels[6], "自定义军鼓");
 
         let _ = fs::remove_dir_all(&dir1);
+    }
+
+    #[test]
+    fn test_legacy_v1_1_index_and_skyduet_migration_persists_across_restart_issue_77() {
+        use skyduet_core::model::ClipSceneMode;
+
+        let dir = unique_tmp_dir("legacy_v1_1_song_migration");
+        let store = ProjectStore::new(&dir);
+
+        // Seed legacy v1.1 solo & duet `.skyduet` files (with legacy playMode, no sceneMode/songId)
+        let legacy_solo_json = r#"{
+            "schemaVersion": "1.1",
+            "meta": { "title": "旧版独奏曲", "sourceType": "sky_json", "bpm": 110.0, "durationMs": 150000 },
+            "playMode": "solo",
+            "tuning": { "targetKey": 0, "accidentalPolicy": "nearest_diatonic" },
+            "duetClip": { "maxLimitMs": 60000, "leadBufferMs": 2000, "tailBufferMs": 3000, "startMs": 0, "endMs": 55000 },
+            "tracks": [
+                {
+                    "id": "t1", "name": "Melody", "sourceKind": "pitched", "role": "melody",
+                    "recordOrder": 1, "isAnchorTrack": true, "muted": false,
+                    "mapping": { "mode": "melody_15key", "targetInstrumentId": "violin_triumph", "octaveShift": 0 },
+                    "sourceNotes": []
+                }
+            ]
+        }"#;
+        let legacy_duet_json = r#"{
+            "schemaVersion": "1.1",
+            "meta": { "title": "旧版合奏曲", "sourceType": "midi", "bpm": 120.0, "durationMs": 180000 },
+            "playMode": "duet",
+            "tuning": { "targetKey": 5, "accidentalPolicy": "nearest_diatonic" },
+            "duetClip": { "maxLimitMs": 60000, "leadBufferMs": 2000, "tailBufferMs": 3000, "startMs": 24000, "endMs": 79000 },
+            "tracks": [
+                {
+                    "id": "t1", "name": "Lead", "sourceKind": "pitched", "role": "melody",
+                    "recordOrder": 1, "isAnchorTrack": true, "muted": false,
+                    "mapping": { "mode": "melody_15key", "targetInstrumentId": "piano_standard", "octaveShift": 0 },
+                    "sourceNotes": []
+                },
+                {
+                    "id": "t2", "name": "MutedTrack", "sourceKind": "pitched", "role": "harmony",
+                    "recordOrder": 2, "isAnchorTrack": false, "muted": true,
+                    "mapping": { "mode": "melody_15key", "targetInstrumentId": "horn", "octaveShift": 0 },
+                    "sourceNotes": []
+                },
+                {
+                    "id": "t3", "name": "Bass", "sourceKind": "pitched", "role": "bass",
+                    "recordOrder": 3, "isAnchorTrack": false, "muted": false,
+                    "mapping": { "mode": "melody_15key", "targetInstrumentId": "cello", "octaveShift": 0 },
+                    "sourceNotes": []
+                }
+            ]
+        }"#;
+        fs::write(store.raw_project_file_path("legacy_solo"), legacy_solo_json).unwrap();
+        fs::write(store.raw_project_file_path("legacy_duet"), legacy_duet_json).unwrap();
+
+        // Seed legacy v1.1 index.json containing playMode and lacking songId/songTitle/primaryInstruments
+        let legacy_index_json = r#"{
+            "projects": [
+                {
+                    "id": "legacy_solo",
+                    "title": "旧版独奏曲",
+                    "sourceType": "sky_json",
+                    "durationMs": 150000,
+                    "trackCount": 1,
+                    "playMode": "solo",
+                    "bestKeyName": "C",
+                    "favorite": true,
+                    "updatedAtMs": 1700000001000
+                },
+                {
+                    "id": "legacy_duet",
+                    "title": "旧版合奏曲",
+                    "sourceType": "midi",
+                    "durationMs": 180000,
+                    "trackCount": 3,
+                    "playMode": "duet",
+                    "bestKeyName": "F",
+                    "favorite": false,
+                    "updatedAtMs": 1700000002000
+                }
+            ]
+        }"#;
+        fs::write(store.index_path(), legacy_index_json).unwrap();
+
+        // First read migrates & persists clean v1.2 index.json
+        let listed = store.list_projects().expect("legacy index list succeeds");
+        assert_eq!(listed.len(), 2);
+        let solo_meta = listed.iter().find(|m| m.id == "legacy_solo").unwrap();
+        assert_eq!(solo_meta.song_id, "legacy_solo");
+        assert_eq!(solo_meta.song_title, "旧版独奏曲");
+        assert_eq!(solo_meta.arrangement_label, None);
+        assert_eq!(solo_meta.primary_instruments, vec!["violin_triumph"]);
+        assert!(solo_meta.favorite);
+
+        let duet_meta = listed.iter().find(|m| m.id == "legacy_duet").unwrap();
+        assert_eq!(duet_meta.song_id, "legacy_duet");
+        assert_eq!(duet_meta.song_title, "旧版合奏曲");
+        assert_eq!(duet_meta.arrangement_label, None);
+        assert_eq!(
+            duet_meta.primary_instruments,
+            vec!["piano_standard", "cello"]
+        );
+
+        // Persisted index.json must have zero playMode and survive a full restart
+        let persisted_index_raw = fs::read_to_string(store.index_path()).unwrap();
+        assert!(
+            !persisted_index_raw.contains("playMode"),
+            "Migrated index.json must not contain legacy playMode: {}",
+            persisted_index_raw
+        );
+        let restarted = ProjectStore::new(&dir).list_projects().unwrap();
+        assert_eq!(restarted, listed);
+
+        // Edge read-time migration on `.skyduet` files preserves solo -> FullSong & duet -> Custom (60s)
+        let loaded_solo = store.load_project("legacy_solo").unwrap();
+        assert_eq!(loaded_solo.effective_scene_mode(), ClipSceneMode::FullSong);
+        let loaded_duet = store.load_project("legacy_duet").unwrap();
+        assert_eq!(loaded_duet.effective_scene_mode(), ClipSceneMode::Custom);
+        assert_eq!(loaded_duet.duet_clip.max_limit_ms, 60_000);
+        assert_eq!(loaded_duet.duet_clip.start_ms, 24_000);
+        assert_eq!(loaded_duet.duet_clip.end_ms, 79_000);
+
+        // Saving emits pure v1.2 `.skyduet` with zero playMode
+        store
+            .save_project(Some("legacy_duet"), &loaded_duet, "F")
+            .unwrap();
+        let saved_raw = fs::read_to_string(store.raw_project_file_path("legacy_duet")).unwrap();
+        assert!(!saved_raw.contains("playMode"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_song_aggregation_grouping_rename_favorite_and_single_delete_issue_77() {
+        let dir = unique_tmp_dir("song_aggregation_lifecycle");
+        let store = ProjectStore::new(&dir);
+
+        let p1 = make_sample_project("起风了（合奏）");
+        let p2 = make_sample_project("起风了（独奏）");
+        let m1 = store.save_project(Some("arr_duet"), &p1, "F").unwrap();
+        let m2 = store.save_project(Some("arr_solo"), &p2, "C").unwrap();
+        assert_eq!(m1.song_id, "arr_duet");
+        assert_eq!(m2.song_id, "arr_solo");
+
+        // Invalid song_id (path traversal & Windows reserved name) must be rejected
+        assert!(store
+            .update_arrangement_meta(
+                "arr_solo",
+                ArrangementMetaUpdate {
+                    song_id: Some("../escape".to_string()),
+                    ..Default::default()
+                }
+            )
+            .is_err());
+        assert!(store
+            .update_arrangement_meta(
+                "arr_solo",
+                ArrangementMetaUpdate {
+                    song_id: Some("CON".to_string()),
+                    ..Default::default()
+                }
+            )
+            .is_err());
+
+        // Group arr_solo into arr_duet's song and give both explicit arrangement labels
+        let (_, meta_duet_labeled, _) = store
+            .update_arrangement_meta(
+                "arr_duet",
+                ArrangementMetaUpdate {
+                    arrangement_label: Some(Some("3人留影 120s".to_string())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            meta_duet_labeled.arrangement_label.as_deref(),
+            Some("3人留影 120s")
+        );
+
+        let (proj_solo_grouped, meta_solo_grouped, all_after_group) = store
+            .update_arrangement_meta(
+                "arr_solo",
+                ArrangementMetaUpdate {
+                    song_id: Some("arr_duet".to_string()),
+                    arrangement_label: Some(Some("独奏完整版".to_string())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(meta_solo_grouped.song_id, "arr_duet");
+        assert_eq!(meta_solo_grouped.song_title, "起风了（合奏）");
+        assert_eq!(
+            meta_solo_grouped.arrangement_label.as_deref(),
+            Some("独奏完整版")
+        );
+        assert_eq!(proj_solo_grouped.meta.song_id.as_deref(), Some("arr_duet"));
+        assert!(all_after_group.iter().all(|m| m.song_id == "arr_duet"));
+
+        // Song-level rename updates BOTH arrangements on disk and in index, preserving labels
+        let (renamed_projs, after_rename) = store.rename_song("arr_duet", "起风了").unwrap();
+        assert_eq!(renamed_projs.len(), 2);
+        assert!(after_rename
+            .iter()
+            .all(|m| m.song_title == "起风了" && m.title == "起风了"));
+        assert_eq!(
+            store
+                .load_project("arr_duet")
+                .unwrap()
+                .meta
+                .arrangement_label
+                .as_deref(),
+            Some("3人留影 120s")
+        );
+        assert_eq!(
+            store
+                .load_project("arr_solo")
+                .unwrap()
+                .meta
+                .arrangement_label
+                .as_deref(),
+            Some("独奏完整版")
+        );
+
+        // Song-level favorite toggles ALL arrangements together
+        let starred = store.toggle_song_favorite("arr_duet").unwrap();
+        assert!(starred.iter().all(|m| m.favorite));
+        let unstarred = store.toggle_song_favorite("arr_duet").unwrap();
+        assert!(unstarred.iter().all(|m| !m.favorite));
+
+        // Clearing arrangement_label via Some(Some("  ")) resets to None cleanly
+        let (_, cleared_meta, _) = store
+            .update_arrangement_meta(
+                "arr_solo",
+                ArrangementMetaUpdate {
+                    arrangement_label: Some(Some("   ".to_string())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(cleared_meta.arrangement_label, None);
+
+        // Grouping a starred arrangement into an unstarred song propagates favorite=true to all siblings
+        let p3 = make_sample_project("星光独奏");
+        store.save_project(Some("arr_starred"), &p3, "G").unwrap();
+        store.toggle_song_favorite("arr_starred").unwrap();
+        let (_, _, after_star_merge) = store
+            .update_arrangement_meta(
+                "arr_starred",
+                ArrangementMetaUpdate {
+                    song_id: Some("arr_duet".to_string()),
+                    arrangement_label: Some(Some("星光版".to_string())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(after_star_merge.len(), 3);
+        assert!(
+            after_star_merge
+                .iter()
+                .all(|m| m.song_id == "arr_duet" && m.favorite),
+            "Merging a starred arrangement into an unstarred song must propagate favorite=true to all siblings"
+        );
+        // Clean up arr_starred before single-delete checks
+        store.delete_project("arr_starred").unwrap();
+
+        // Deleting a single arrangement leaves its sibling intact; deleting last removes song
+        let after_del_one = store.delete_project("arr_solo").unwrap();
+        assert_eq!(after_del_one.len(), 1);
+        assert_eq!(after_del_one[0].id, "arr_duet");
+        let after_del_last = store.delete_project("arr_duet").unwrap();
+        assert!(after_del_last.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -544,7 +544,8 @@ mod tests {
         assert_eq!(parsed_solo.effective_scene_mode(), ClipSceneMode::FullSong);
         assert_eq!(parsed_solo.duet_clip.max_limit_ms, 60_000);
 
-        // Reserved ProjectMeta fields omit when None and roundtrip cleanly when Some
+        // Reserved ProjectMeta fields omit when None and roundtrip cleanly when Some;
+        // newly serialized v1.2 JSON MUST NOT emit legacy `"playMode"`.
         let mut with_meta = parsed_duet;
         with_meta.meta.song_id = Some("song_aurora_01".to_string());
         with_meta.meta.song_title = Some("Aurora".to_string());
@@ -553,8 +554,58 @@ mod tests {
         let wire = serde_json::to_string(&with_meta).unwrap();
         assert!(wire.contains("\"songId\":\"song_aurora_01\""));
         assert!(wire.contains("\"arrangementLabel\":\"三轨合奏\""));
+        assert!(
+            !wire.contains("playMode"),
+            "Serialized v1.2 JSON must not emit legacy playMode: {}",
+            wire
+        );
         let back: crate::model::SkyDuetProject = serde_json::from_str(&wire).unwrap();
         assert_eq!(back.meta, with_meta.meta);
+        assert_eq!(back.effective_scene_mode(), ClipSceneMode::Custom);
+
+        // Edge migration ignores stale playMode when explicit v1.2 sceneMode is already present
+        let mismatched_v1_2 = r#"{
+            "schemaVersion": "1.2",
+            "meta": { "title": "Explicit Scene", "sourceType": "midi", "bpm": 120.0, "durationMs": 180000 },
+            "playMode": "solo",
+            "tuning": { "targetKey": 0, "accidentalPolicy": "nearest_diatonic" },
+            "duetClip": {
+                "maxLimitMs": 120000, "leadBufferMs": 2000, "tailBufferMs": 3000,
+                "startMs": 10000, "endMs": 125000, "sceneMode": "shared_memory"
+            },
+            "tracks": []
+        }"#;
+        let parsed_explicit: crate::model::SkyDuetProject =
+            serde_json::from_str(mismatched_v1_2).expect("explicit sceneMode must deserialize");
+        assert_eq!(
+            parsed_explicit.effective_scene_mode(),
+            ClipSceneMode::SharedMemory
+        );
+        let wire_explicit = serde_json::to_string(&parsed_explicit).unwrap();
+        assert!(!wire_explicit.contains("playMode"));
+
+        // primary_instruments collects up to 3 distinct unmuted instrument IDs in track order
+        let mut demo_for_insts = MidiImporter
+            .import_bytes("Demo", &make_test_midi_bytes())
+            .unwrap();
+        for (idx, inst_id) in ["piano_standard", "harp", "piano_standard", "cello"]
+            .into_iter()
+            .enumerate()
+        {
+            if idx < demo_for_insts.tracks.len() {
+                demo_for_insts.tracks[idx].mapping.target_instrument_id = inst_id.to_string();
+            } else {
+                let mut cloned = demo_for_insts.tracks[0].clone();
+                cloned.id = format!("extra_{}", idx);
+                cloned.mapping.target_instrument_id = inst_id.to_string();
+                demo_for_insts.tracks.push(cloned);
+            }
+        }
+        demo_for_insts.tracks[1].muted = true; // harp muted -> skipped
+        assert_eq!(
+            demo_for_insts.primary_instruments(),
+            vec!["piano_standard".to_string(), "cello".to_string()]
+        );
     }
 
     #[test]

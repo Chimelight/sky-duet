@@ -16,6 +16,7 @@ import {
   KEY_NAMES,
   SOLO_MIXDOWN_TRACK_ID,
   formatTimeMs,
+  getEffectiveSceneMode,
   type AppSettings,
   type CalibrationResponse,
   type InstrumentProfile,
@@ -24,6 +25,7 @@ import {
   type PlaybackSnapshot,
   type ProjectAnalysisResponse,
   type SamplerProgressEvent,
+  type SavedProjectMeta,
 } from "../types";
 import {
   formatIpcError,
@@ -51,6 +53,7 @@ import { InstrumentIcon } from "./InstrumentIcon";
 interface OverlayViewProps {
   analysis: ProjectAnalysisResponse | null;
   activeProjectId?: string | null;
+  siblingArrangements?: SavedProjectMeta[];
   instruments: InstrumentProfile[];
   customInstrumentIcons?: Record<string, string>;
   settings: AppSettings;
@@ -58,6 +61,7 @@ interface OverlayViewProps {
   isStandaloneWindow: boolean;
   enableGlobalHotkeys: boolean;
   onCloseOverlay: () => void;
+  onSwitchArrangement?: (projectId: string) => Promise<void>;
   onCalibrateKey: () => Promise<CalibrationResponse>;
   onStartTrack: (params: {
     trackId: string;
@@ -122,6 +126,7 @@ function isTerminalSamplerProgress(ev: SamplerProgressEvent): boolean {
 export const OverlayView: React.FC<OverlayViewProps> = ({
   analysis,
   activeProjectId = null,
+  siblingArrangements = [],
   instruments,
   customInstrumentIcons,
   settings,
@@ -129,6 +134,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   isStandaloneWindow,
   enableGlobalHotkeys,
   onCloseOverlay,
+  onSwitchArrangement,
   onCalibrateKey,
   onStartTrack,
   onTogglePause,
@@ -147,6 +153,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   const [useAudioSync, setUseAudioSync] = useState(true);
   const [speed, setSpeed] = useState(1.0);
   const [calibrating, setCalibrating] = useState(false);
+  const [switchingArrangement, setSwitchingArrangement] = useState(false);
   const [bannerNotice, setBannerNotice] = useState<BannerNoticeState | null>(
     null
   );
@@ -234,9 +241,12 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
 
   const project = analysis?.project ?? null;
   const tracks = project?.tracks ?? [];
-  const isSoloMode = project?.playMode === "solo";
+  const isMultiTrack = tracks.length > 1;
+  const effectiveSceneMode = project
+    ? getEffectiveSceneMode(project)
+    : "full_song";
   const hasSoloMixdownOption =
-    isSoloMode && tracks.length > 1 && Boolean(analysis?.soloMixdownReport);
+    isMultiTrack && Boolean(analysis?.soloMixdownReport);
   const isSoloMixdownSelected =
     hasSoloMixdownOption &&
     (selectedTrackId === SOLO_MIXDOWN_TRACK_ID ||
@@ -279,7 +289,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     return items;
   }, [hasSoloMixdownOption, tracks, t]);
 
-  // Keep selected track valid whenever project or playMode updates from Main Window.
+  // Keep selected track valid whenever project or scene mode updates from Main Window.
   // Use a title-independent project signature so renaming mid-session never wipes selectedTrackId/recordedIds.
   useEffect(() => {
     if (tracks.length === 0) {
@@ -290,9 +300,10 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       }
       return;
     }
-    const defaultTrackId = hasSoloMixdownOption
-      ? SOLO_MIXDOWN_TRACK_ID
-      : tracks[0].id;
+    const defaultTrackId =
+      effectiveSceneMode === "full_song" && hasSoloMixdownOption
+        ? SOLO_MIXDOWN_TRACK_ID
+        : tracks[0].id;
     const projectKey =
       activeProjectId ??
       (project
@@ -326,7 +337,14 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       if (!changed) return prev;
       return new Set(Array.from(prev).filter((id) => trackIdSet.has(id)));
     });
-  }, [tracks, selectedTrackId, project, activeProjectId, hasSoloMixdownOption]);
+  }, [
+    tracks,
+    selectedTrackId,
+    project,
+    activeProjectId,
+    effectiveSceneMode,
+    hasSoloMixdownOption,
+  ]);
 
   // Subscribe to sampler progress and non-focus-stealing overlay banners
   useEffect(() => {
@@ -437,6 +455,9 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   const showSamplerProgress =
     samplerProgress !== null &&
     !(hasSamplerResultBanner && isTerminalSamplerProgress(samplerProgress));
+  const hasArrangementSwitcher = Boolean(
+    siblingArrangements.length > 1 && onSwitchArrangement
+  );
 
   // Dynamically resize native overlay window to match visible content tightly
   useEffect(() => {
@@ -445,7 +466,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     const hasLockHint = effectiveClickThrough;
 
     const width = expanded ? 436 : 408;
-    let height = expanded ? 354 : 68;
+    let height = expanded ? (hasArrangementSwitcher ? 404 : 354) : 68;
     if (hasBanner) height += showSamplerProgress ? 34 : 48;
     if (hasLockHint) height += 24;
 
@@ -461,6 +482,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     effectiveClickThrough,
     bannerNotice,
     showSamplerProgress,
+    hasArrangementSwitcher,
   ]);
 
   const statusColor =
@@ -543,7 +565,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
         return;
       }
       const isDuetOverdub =
-        project?.playMode === "duet" &&
+        isMultiTrack &&
         Boolean(activeTrack) &&
         !activeTrack?.isAnchorTrack &&
         useAudioSync;
@@ -572,7 +594,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
           "success"
         );
       }
-      if (!isSoloMode && activeTrack) {
+      if (isMultiTrack && activeTrack) {
         setRecordedIds((prev) => new Set(prev).add(activeTrack.id));
       }
     } catch (err) {
@@ -1029,11 +1051,67 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
             </div>
           </div>
 
+          {/* Same-Song Arrangement Switcher (when song has multiple versions) */}
+          {hasArrangementSwitcher && onSwitchArrangement && (
+            <div
+              data-testid="overlay-arrangement-switcher"
+              className="flex items-center gap-1.5 pb-2 border-b border-white/10"
+            >
+              <span className="text-[10px] text-slate-400 shrink-0">
+                {t("overlay.arrangementLabel")}
+              </span>
+              <div className="flex items-center gap-1 overflow-x-auto min-w-0">
+                {siblingArrangements.map((arr) => {
+                  const isCurrent = arr.id === activeProjectId;
+                  const label =
+                    arr.arrangementLabel?.trim() ||
+                    t("overlay.arrangementDefault");
+                  return (
+                    <button
+                      key={arr.id}
+                      type="button"
+                      disabled={switchingArrangement || isCurrent}
+                      aria-pressed={isCurrent}
+                      data-testid={`overlay-arrangement-${arr.id}`}
+                      onClick={() => {
+                        if (switchingArrangement || isCurrent) return;
+                        setSwitchingArrangement(true);
+                        void onSwitchArrangement(arr.id)
+                          .catch((err) => {
+                            flashNotice(
+                              t("toast.switchArrangementFailed", {
+                                error: formatError(err),
+                              }),
+                              "danger",
+                              4000
+                            );
+                          })
+                          .finally(() => {
+                            if (isMountedRef.current) {
+                              setSwitchingArrangement(false);
+                            }
+                          });
+                      }}
+                      className={`shrink-0 max-w-[140px] truncate px-2 py-0.5 rounded text-[10px] border transition ${
+                        isCurrent
+                          ? "border-blue-400 bg-blue-500/25 text-blue-100 font-medium cursor-default"
+                          : "border-white/15 bg-white/5 text-slate-300 hover:bg-white/15 cursor-pointer"
+                      } disabled:opacity-75`}
+                      title={label}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Compact Track Picker */}
           <div className="space-y-1">
             <div className="flex items-center justify-between text-[10px] text-slate-400">
               <span className="truncate">
-                {project?.playMode === "duet"
+                {isMultiTrack
                   ? t("overlay.trackHintDuet")
                   : t("overlay.trackHintSolo")}
               </span>
@@ -1110,7 +1188,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                         size="xs"
                       />
                       <span className="font-mono-num text-[10px] text-blue-300 shrink-0">
-                        {isSoloMode
+                        {!isMultiTrack
                           ? t("overlay.trackSoloTag")
                           : tr.isAnchorTrack
                             ? t("overlay.trackAnchorTag")
@@ -1125,7 +1203,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                       </span>
                     </div>
                     <span className="text-[10px] text-emerald-400 shrink-0 ml-1">
-                      {isSoloMode
+                      {!isMultiTrack
                         ? t("overlay.trackFullLength")
                         : done
                           ? t("overlay.trackDone")
@@ -1142,10 +1220,10 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
           {/* Sync Mode & Offset Micro-Adjustment */}
           <div
             className={`flex flex-wrap items-center gap-2 text-[11px] ${
-              isSoloMode ? "justify-end" : "justify-between"
+              !isMultiTrack ? "justify-end" : "justify-between"
             }`}
           >
-            {!isSoloMode && (
+            {isMultiTrack && (
               <label
                 data-testid="overlay-arm-checkbox-label"
                 className="flex items-center gap-1.5 cursor-pointer"
@@ -1208,7 +1286,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                       <Play className="w-3.5 h-3.5" />
                       {t("overlay.btnResume")}
                     </>
-                  ) : project?.playMode === "duet" &&
+                  ) : isMultiTrack &&
                     activeTrack &&
                     !activeTrack.isAnchorTrack &&
                     useAudioSync ? (
