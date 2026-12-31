@@ -91,6 +91,9 @@ const CALIBRATE_BANNER_CODES = new Set<string>([
 const PLAYBACK_BANNER_CODES = new Set<string>([
   "focus_target_failed",
   "armed_stream_failed",
+  "armed_anchor_unpitched",
+  "armed_anchor_invalid_pitch",
+  "armed_timeout_octave_mismatch",
 ]);
 
 function isClientIpcTransportError(err: unknown): boolean {

@@ -2,7 +2,9 @@ use base64::Engine;
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
 use serde::{Deserialize, Serialize};
 use skyduet_core::dsp::{
-    detect_pitch_yin_robust, midi_to_freq, AudioSyncTrigger, CalibrationError, SyncTriggerHit,
+    detect_pitch_yin_robust, midi_to_freq, normalize_scene_octave_offset,
+    resolve_instrument_key_midi, AudioSyncTrigger, CalibrationError, OctaveMismatchHint,
+    SyncTriggerHit,
 };
 use skyduet_core::highlight::recommend_highlights;
 use skyduet_core::importer::{MidiImporter, ScoreImporter, SkyJsonImporter};
@@ -12,12 +14,12 @@ use skyduet_core::mapper::{
 };
 use skyduet_core::model::{
     HighlightCandidate, InstrumentArchetype, InstrumentProfile, MappingMode, PlayMode,
-    SkyDuetProject, Track, TrackMappingReport, KEY_NAMES, MAJOR_SCALE_OFFSETS_15,
+    SkyDuetProject, Track, TrackMappingReport, KEY_NAMES,
 };
 use skyduet_core::splitter::{
     duplicate_track, merge_tracks, solo_mixdown, split_single_track_piano,
 };
-use skyduet_platform::config::AppSettings;
+use skyduet_platform::config::{AppSettings, SyncConfig};
 use skyduet_platform::diagnostics::{
     build_diagnostic_markdown, get_github_token_status as load_github_token_status,
     load_github_token, save_github_token, submit_github_issue, DiagnosticContext, DiagnosticDraft,
@@ -551,8 +553,124 @@ fn compute_sync_alignment_delta_ms(
     hit.clock_origin_ms - window_dur_ms
 }
 
-/// Stateful streaming audio-sync trigger wrapper that adapts lazily to the real WASAPI
-/// capture sample rate (44.1kHz / 48kHz / 96kHz / etc.) and maintains a ~40ms overlap tail
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArmedSyncUnsupportedReason {
+    UnpitchedPercussion,
+    InvalidKeyOrPitch,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum ArmedSyncTarget {
+    Ready {
+        instrument_id: String,
+        instrument_name_zh: String,
+        key_idx: u8,
+        target_midi: u8,
+        target_freq_hz: f64,
+    },
+    UnsupportedAnchor {
+        reason: ArmedSyncUnsupportedReason,
+        instrument_name_zh: String,
+        instrument_name_en: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct AnchorTrackSummary {
+    instrument_id: String,
+    mode: MappingMode,
+}
+
+fn resolve_armed_sync_target(
+    registry: &InstrumentRegistry,
+    anchor_track: Option<&AnchorTrackSummary>,
+    anchor_instrument_id: Option<&str>,
+    anchor_first_key: Option<u8>,
+    sync: &SyncConfig,
+) -> ArmedSyncTarget {
+    let explicit_id = anchor_instrument_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let resolved_id = explicit_id
+        .or_else(|| anchor_track.map(|a| a.instrument_id.as_str()))
+        .unwrap_or("piano_standard");
+
+    let canonical_resolved = registry.canonical_id(resolved_id).unwrap_or(resolved_id);
+
+    if let Some(anchor) = anchor_track {
+        let canonical_anchor = registry
+            .canonical_id(&anchor.instrument_id)
+            .unwrap_or(&anchor.instrument_id);
+        let same_track = explicit_id.is_none() || canonical_anchor == canonical_resolved;
+        if same_track
+            && matches!(
+                anchor.mode,
+                MappingMode::GmDrum8Key | MappingMode::MelodyToDrum8Key
+            )
+        {
+            let (name_zh, name_en) = registry
+                .get(resolved_id)
+                .map(|i| (i.name_zh.clone(), i.name_en.clone()))
+                .unwrap_or_else(|| (resolved_id.to_string(), resolved_id.to_string()));
+            return ArmedSyncTarget::UnsupportedAnchor {
+                reason: ArmedSyncUnsupportedReason::UnpitchedPercussion,
+                instrument_name_zh: name_zh,
+                instrument_name_en: name_en,
+            };
+        }
+    }
+
+    let Some(inst) = registry.get(resolved_id) else {
+        return ArmedSyncTarget::UnsupportedAnchor {
+            reason: ArmedSyncUnsupportedReason::InvalidKeyOrPitch,
+            instrument_name_zh: resolved_id.to_string(),
+            instrument_name_en: resolved_id.to_string(),
+        };
+    };
+
+    if inst.archetype == InstrumentArchetype::Unpitched8KeyPercussion || inst.min_midi_c == 0 {
+        return ArmedSyncTarget::UnsupportedAnchor {
+            reason: ArmedSyncUnsupportedReason::UnpitchedPercussion,
+            instrument_name_zh: inst.name_zh.clone(),
+            instrument_name_en: inst.name_en.clone(),
+        };
+    }
+
+    let key_idx = anchor_first_key.unwrap_or(0);
+    let Some(target_midi) = resolve_instrument_key_midi(
+        inst,
+        key_idx,
+        sync.detected_scene_key,
+        sync.scene_octave_offset,
+    ) else {
+        return ArmedSyncTarget::UnsupportedAnchor {
+            reason: ArmedSyncUnsupportedReason::InvalidKeyOrPitch,
+            instrument_name_zh: inst.name_zh.clone(),
+            instrument_name_en: inst.name_en.clone(),
+        };
+    };
+
+    let target_freq_hz = midi_to_freq(target_midi);
+    if !target_freq_hz.is_finite() || target_freq_hz <= 0.0 {
+        return ArmedSyncTarget::UnsupportedAnchor {
+            reason: ArmedSyncUnsupportedReason::InvalidKeyOrPitch,
+            instrument_name_zh: inst.name_zh.clone(),
+            instrument_name_en: inst.name_en.clone(),
+        };
+    }
+
+    ArmedSyncTarget::Ready {
+        instrument_id: inst.id.clone(),
+        instrument_name_zh: inst.name_zh.clone(),
+        key_idx,
+        target_midi,
+        target_freq_hz,
+    }
+}
+
+/// Streaming audio-sync scanner that adapts `AudioSyncTrigger` dynamically to the real WASAPI
+/// capture sample rate (44.1kHz / 48kHz / 96kHz / etc.) and maintains an overlap tail
 /// across chunk boundaries so onsets straddling two chunks are never missed.
 struct StreamingAudioSyncScanner {
     target_freq_hz: f64,
@@ -561,18 +679,31 @@ struct StreamingAudioSyncScanner {
     overlap_ms: u64,
     trigger: Option<AudioSyncTrigger>,
     overlap_tail: Vec<f32>,
+    last_octave_mismatch: Option<OctaveMismatchHint>,
 }
 
 impl StreamingAudioSyncScanner {
     fn new(target_freq_hz: f64, anchor_time_ms: u64, user_offset_ms: i64) -> Self {
+        let overlap_ms = if target_freq_hz < 65.0 {
+            75
+        } else if target_freq_hz < 110.0 {
+            55
+        } else {
+            40
+        };
         Self {
             target_freq_hz,
             anchor_time_ms,
             user_offset_ms,
-            overlap_ms: 40,
+            overlap_ms,
             trigger: None,
             overlap_tail: Vec::new(),
+            last_octave_mismatch: None,
         }
+    }
+
+    fn last_octave_mismatch(&self) -> Option<&OctaveMismatchHint> {
+        self.last_octave_mismatch.as_ref()
     }
 
     fn push_chunk(
@@ -599,6 +730,22 @@ impl StreamingAudioSyncScanner {
         window.extend_from_slice(chunk);
 
         let hit_opt = self.trigger.as_ref().and_then(|t| t.scan_stream(&window));
+        if hit_opt.is_none() {
+            if let Some(hint) = self
+                .trigger
+                .as_ref()
+                .and_then(|t| t.detect_octave_mismatch(&window))
+            {
+                let replace = self
+                    .last_octave_mismatch
+                    .as_ref()
+                    .map(|cur| hint.snr_ratio > cur.snr_ratio)
+                    .unwrap_or(true);
+                if replace {
+                    self.last_octave_mismatch = Some(hint);
+                }
+            }
+        }
 
         let overlap_samples = ((actual_sr as usize) * (self.overlap_ms as usize)) / 1000;
         if overlap_samples == 0 {
@@ -2574,6 +2721,7 @@ fn analyze_and_store_new(
 #[tauri::command]
 async fn calibrate_scene_key(
     app: AppHandle,
+    reference_instrument_id: Option<String>,
     state: State<'_, SharedAppState>,
 ) -> Result<CalibrationResponse, String> {
     let st = state.inner().clone();
@@ -2581,6 +2729,19 @@ async fn calibrate_scene_key(
 
     tauri::async_runtime::spawn_blocking(move || {
         let settings = st.settings.lock().map_err(|e| e.to_string())?.clone();
+        let ref_inst = if let Some(ref_id) = reference_instrument_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            st.registry
+                .lock()
+                .map_err(|e| e.to_string())?
+                .get(ref_id)
+                .cloned()
+        } else {
+            None
+        };
         let key_driver = SafeKeyGuard::new(BoxedKeyDriver(create_default_key_driver()));
         if let Err(err) = key_driver.focus_target_window(&settings.target_process_name) {
             let msg = format_platform_error(err);
@@ -2688,9 +2849,14 @@ async fn calibrate_scene_key(
 
         // Persist calibrated scene key atomically under config_write_lock so concurrent
         // save_settings updates cannot be overwritten by a stale snapshot.
+        // Normalize scene_octave_offset relative to reference instrument (0 when unattributed)
+        // so the calibration instrument's register is never baked onto all anchor tracks (#75).
+        let normalized_octave_offset =
+            normalize_scene_octave_offset(det.octave, ref_inst.as_ref());
         let saved_settings = update_settings_in_state(&st, |s| {
             s.sync.detected_scene_key = det.key_index;
             s.sync.detected_scene_octave = det.octave;
+            s.sync.scene_octave_offset = normalized_octave_offset;
         })
         .map_err(|e| format!("保存校 Key 配置 settings.json 失败: {}", e))?;
         let _ = app_for_task.emit("skyduet://settings-updated", &saved_settings);
@@ -2714,8 +2880,14 @@ async fn calibrate_scene_key(
         );
 
         st.logger.info(&format!(
-            "Scene key calibrated: {} (octave {}, f0={:.2}Hz, conf={:.3}, sr={})",
-            det.key_name, det.octave, det.f0_hz, det.confidence, sr
+            "Scene key calibrated: {} (octave {}, normalized_offset={}, ref_inst={:?}, f0={:.2}Hz, conf={:.3}, sr={})",
+            det.key_name,
+            det.octave,
+            normalized_octave_offset,
+            ref_inst.as_ref().map(|i| i.id.as_str()),
+            det.f0_hz,
+            det.confidence,
+            sr
         ));
 
         Ok(CalibrationResponse {
@@ -2995,6 +3167,7 @@ async fn run_auto_sampler_cmd(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn start_playback_cmd(
     app: AppHandle,
     report: TrackMappingReport,
@@ -3002,11 +3175,92 @@ async fn start_playback_cmd(
     armed_audio_sync: bool,
     anchor_first_key: Option<u8>,
     anchor_time_ms: Option<u64>,
+    anchor_instrument_id: Option<String>,
     state: State<'_, SharedAppState>,
 ) -> Result<(), String> {
     let st = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let settings = st.settings.lock().map_err(|e| e.to_string())?.clone();
+
+        // Issue #75: resolve anchor track's actual instrument & target frequency BEFORE focusing
+        // the game window or entering Armed state, so unpitched percussion / invalid pitch anchors
+        // fail fast with a clear localized hint instead of waiting 15s for timeout.
+        let resolved_sync_target = if armed_audio_sync {
+            let anchor_summary = {
+                let proj_guard = st.active_project.lock().map_err(|e| e.to_string())?;
+                proj_guard
+                    .as_ref()
+                    .and_then(|p| p.tracks.iter().find(|t| t.is_anchor_track))
+                    .map(|t| AnchorTrackSummary {
+                        instrument_id: t.mapping.target_instrument_id.clone(),
+                        mode: t.mapping.mode,
+                    })
+            };
+            let target = {
+                let reg = st.registry.lock().map_err(|e| e.to_string())?;
+                resolve_armed_sync_target(
+                    &reg,
+                    anchor_summary.as_ref(),
+                    anchor_instrument_id.as_deref(),
+                    anchor_first_key,
+                    &settings.sync,
+                )
+            };
+            match target {
+                ArmedSyncTarget::Ready {
+                    instrument_id,
+                    instrument_name_zh,
+                    key_idx,
+                    target_midi,
+                    target_freq_hz,
+                } => Some((
+                    instrument_id,
+                    instrument_name_zh,
+                    key_idx,
+                    target_midi,
+                    target_freq_hz,
+                )),
+                ArmedSyncTarget::UnsupportedAnchor {
+                    reason,
+                    instrument_name_zh,
+                    instrument_name_en,
+                } => {
+                    let (code, msg) = match reason {
+                        ArmedSyncUnsupportedReason::UnpitchedPercussion => (
+                            "armed_anchor_unpitched",
+                            format!(
+                                "基准轨乐器「{}」为无音高打击乐，无法音频对拍；请将旋律/有音高轨设为基准轨或改用手动起拍",
+                                instrument_name_zh
+                            ),
+                        ),
+                        ArmedSyncUnsupportedReason::InvalidKeyOrPitch => (
+                            "armed_anchor_invalid_pitch",
+                            format!(
+                                "无法根据基准轨乐器「{}」换算有效对拍频点，请检查基准轨乐器配置或改用手动起拍",
+                                instrument_name_zh
+                            ),
+                        ),
+                    };
+                    st.logger.warn(&format!(
+                        "start_playback_cmd: armed audio sync rejected ({:?}, anchor_inst='{}'): {}",
+                        reason, instrument_name_zh, msg
+                    ));
+                    emit_overlay_banner(
+                        &app,
+                        msg.clone(),
+                        "danger",
+                        code,
+                        status_params([
+                            ("instrument", instrument_name_zh),
+                            ("instrumentEn", instrument_name_en),
+                        ]),
+                    );
+                    return Err(msg);
+                }
+            }
+        } else {
+            None
+        };
 
         // Issue #16: switch focus to Sky.exe before sending any playback keystrokes
         let focus_driver = SafeKeyGuard::new(BoxedKeyDriver(create_default_key_driver()));
@@ -3098,14 +3352,26 @@ async fn start_playback_cmd(
         let app_for_thread = app.clone();
 
         thread::spawn(move || {
-            if armed_audio_sync {
-                let key_idx = anchor_first_key.unwrap_or(0).min(14) as usize;
-                let scene_base = ((settings.sync.detected_scene_octave + 1) * 12) as u8
-                    + (settings.sync.detected_scene_key % 12);
-                let target_midi = scene_base.saturating_add(MAJOR_SCALE_OFFSETS_15[key_idx]);
-                let target_freq = midi_to_freq(target_midi);
+            if let Some((
+                anchor_inst_id,
+                _anchor_inst_name,
+                anchor_key_idx,
+                target_midi,
+                target_freq,
+            )) = resolved_sync_target
+            {
                 let t_anchor = anchor_time_ms.unwrap_or(0);
                 let scaled_anchor_ms = ((t_anchor as f64) / speed.clamp(0.25, 2.0)).round() as u64;
+                st_for_thread.logger.info(&format!(
+                    "Audio-sync armed: anchor_inst='{}', key_idx={}, scene_key={}, octave_offset={}, target_midi={}, target_freq={:.2}Hz, scaled_anchor_ms={}",
+                    anchor_inst_id,
+                    anchor_key_idx,
+                    settings.sync.detected_scene_key,
+                    settings.sync.scene_octave_offset,
+                    target_midi,
+                    target_freq,
+                    scaled_anchor_ms
+                ));
 
                 let audio = create_default_audio_source();
                 let mut scanner = StreamingAudioSyncScanner::new(
@@ -3115,8 +3381,8 @@ async fn start_playback_cmd(
                 );
                 let mut sync_match: Option<AudioSyncMatch> = None;
 
-                // Issue #46: continuously monitor a single WASAPI stream in 80ms chunks
-                // with real sample-rate adaptation and ~40ms cross-chunk overlap window.
+                // Issue #46 & #75: continuously monitor a single WASAPI stream in 80ms chunks
+                // with real sample-rate adaptation and overlap tail across chunks.
                 let monitor_res = audio.monitor_mono_pcm_stream(
                     settings.sync.audio_device_id.as_deref(),
                     15_000,
@@ -3168,7 +3434,43 @@ async fn start_playback_cmd(
                 }
 
                 let Some(matched) = sync_match else {
-                    if st_for_thread.finish_playback_run_if_current(
+                    if let Some(hint) = scanner.last_octave_mismatch() {
+                        let delta_str = format!("{:+}", hint.octave_delta);
+                        let detected_hz = format!("{:.0}", hint.detected_freq_hz);
+                        let target_hz = format!("{:.0}", target_freq);
+                        let msg = format!(
+                            "待命超时：检测到偏移 {} 八度的琴声（{}Hz，期望 {}Hz），请核对基准轨乐器或重新校准",
+                            delta_str, detected_hz, target_hz
+                        );
+                        let mismatch_params = status_params([
+                            ("delta", delta_str),
+                            ("detectedHz", detected_hz),
+                            ("targetHz", target_hz),
+                        ]);
+                        st_for_thread.logger.warn(&format!(
+                            "Audio-sync timed out with octave mismatch hint: anchor_inst='{}', target={:.1}Hz, detected={:.1}Hz ({:+} oct, snr={:.1})",
+                            anchor_inst_id,
+                            target_freq,
+                            hint.detected_freq_hz,
+                            hint.octave_delta,
+                            hint.snr_ratio
+                        ));
+                        if st_for_thread.finish_playback_run_if_current(
+                            my_run_id,
+                            &msg,
+                            "armed_timeout_octave_mismatch",
+                            mismatch_params.clone(),
+                        ) {
+                            emit_playback_snapshot(&app_for_thread, &st_for_thread);
+                            emit_overlay_banner(
+                                &app_for_thread,
+                                msg,
+                                "danger",
+                                "armed_timeout_octave_mismatch",
+                                mismatch_params,
+                            );
+                        }
+                    } else if st_for_thread.finish_playback_run_if_current(
                         my_run_id,
                         "待命超时（15s 未命中基准音），请重试或切手动起拍",
                         "armed_timeout",
@@ -7154,5 +7456,224 @@ mod tests {
         assert!(ensure_overlay_allowed(&state).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_armed_sync_target_across_octaves_pitched8_custom_and_unpitched_issue_75() {
+        let mut reg = InstrumentRegistry::load_embedded().expect("load embedded instruments");
+        // User calibrated in F Major (key=5) holding piano_standard (Oct 4) -> scene_octave_offset = 0
+        let sync = SyncConfig {
+            audio_device_id: None,
+            user_offset_ms: -35,
+            sustain_release_gap_ms: 35,
+            key_adapt_mode: skyduet_platform::config::KeyAdaptMode::LocalHarmonious,
+            detected_scene_key: 5,
+            detected_scene_octave: 4,
+            scene_octave_offset: normalize_scene_octave_offset(4, reg.get("piano_standard")),
+        };
+        assert_eq!(sync.scene_octave_offset, 0);
+
+        // 1. Anchor switched to Winter Piano (Oct 5, key 0) -> F5 (MIDI 77), NOT F4 (MIDI 65)!
+        let winter_anchor = AnchorTrackSummary {
+            instrument_id: "piano_winter".to_string(),
+            mode: MappingMode::Melody15Key,
+        };
+        let winter_res =
+            resolve_armed_sync_target(&reg, Some(&winter_anchor), None, Some(0), &sync);
+        match winter_res {
+            ArmedSyncTarget::Ready {
+                target_midi,
+                target_freq_hz,
+                ..
+            } => {
+                assert_eq!(target_midi, 77);
+                assert!((target_freq_hz - midi_to_freq(77)).abs() < 1e-6);
+            }
+            other => panic!("expected Ready for piano_winter, got {:?}", other),
+        }
+
+        // 2. Anchor switched to Harp (Oct 3, key 0) -> F3 (MIDI 53)
+        let harp_res = resolve_armed_sync_target(&reg, None, Some("harp"), Some(0), &sync);
+        match harp_res {
+            ArmedSyncTarget::Ready { target_midi, .. } => assert_eq!(target_midi, 53),
+            other => panic!("expected Ready for harp, got {:?}", other),
+        }
+
+        // 3. Anchor switched to Cello (Oct 2, key 0) -> F2 (MIDI 41)
+        let cello_res = resolve_armed_sync_target(&reg, None, Some("cello"), Some(0), &sync);
+        match cello_res {
+            ArmedSyncTarget::Ready { target_midi, .. } => assert_eq!(target_midi, 41),
+            other => panic!("expected Ready for cello, got {:?}", other),
+        }
+
+        // 4. Pitched 8-key Handpan & Bell (custom_pitches_c + scene_key)
+        let handpan_res =
+            resolve_armed_sync_target(&reg, None, Some("handpan_sanctuary"), Some(0), &sync);
+        match handpan_res {
+            ArmedSyncTarget::Ready { target_midi, .. } => assert_eq!(target_midi, 55), // D3(50)+5 = G3(55)
+            other => panic!("expected Ready for handpan_sanctuary, got {:?}", other),
+        }
+        let bell_res = resolve_armed_sync_target(&reg, None, Some("bell_small"), Some(0), &sync);
+        match bell_res {
+            ArmedSyncTarget::Ready { target_midi, .. } => assert_eq!(target_midi, 77), // C5(72)+5 = F5(77)
+            other => panic!("expected Ready for bell_small, got {:?}", other),
+        }
+
+        // 5. Custom instrument lookup
+        reg.register_custom(InstrumentProfile {
+            id: "custom_celesta".to_string(),
+            name_zh: "自定义钢片琴".to_string(),
+            name_en: "Custom Celesta".to_string(),
+            archetype: InstrumentArchetype::Melody15KeyNonsustain,
+            key_count: 15,
+            base_octave: 5,
+            min_midi_c: 72,
+            max_midi_c: 96,
+            custom_pitches_c: None,
+            supports_sustain: false,
+            recommended_roles: vec!["melody".to_string()],
+            synth_timbre: "piano".to_string(),
+            verified_on_steam: false,
+            icon_asset: None,
+        });
+        let custom_res =
+            resolve_armed_sync_target(&reg, None, Some("custom_celesta"), Some(4), &sync);
+        match custom_res {
+            ArmedSyncTarget::Ready { target_midi, .. } => assert_eq!(target_midi, 84), // 72+5+7 = C6
+            other => panic!("expected Ready for custom_celesta, got {:?}", other),
+        }
+
+        // 6. Unpitched percussion anchor must return UnsupportedAnchor(UnpitchedPercussion)
+        let drum_anchor = AnchorTrackSummary {
+            instrument_id: "drum_standard".to_string(),
+            mode: MappingMode::GmDrum8Key,
+        };
+        let drum_res = resolve_armed_sync_target(&reg, Some(&drum_anchor), None, Some(0), &sync);
+        assert!(matches!(
+            drum_res,
+            ArmedSyncTarget::UnsupportedAnchor {
+                reason: ArmedSyncUnsupportedReason::UnpitchedPercussion,
+                ..
+            }
+        ));
+
+        // Even if a pitched instrument is mapped in MelodyToDrum8Key mode, reject cleanly via mode check
+        let pitched_as_drum_anchor = AnchorTrackSummary {
+            instrument_id: "piano_standard".to_string(),
+            mode: MappingMode::MelodyToDrum8Key,
+        };
+        assert!(matches!(
+            resolve_armed_sync_target(
+                &reg,
+                Some(&pitched_as_drum_anchor),
+                Some("piano_standard"),
+                Some(0),
+                &sync
+            ),
+            ArmedSyncTarget::UnsupportedAnchor {
+                reason: ArmedSyncUnsupportedReason::UnpitchedPercussion,
+                ..
+            }
+        ));
+
+        // Legacy alias resolution works for both pitched ("synth_keyboard" -> piano_standard)
+        // and unpitched ("drum_large" -> drum_fortune) anchors
+        match resolve_armed_sync_target(&reg, None, Some("synth_keyboard"), Some(0), &sync) {
+            ArmedSyncTarget::Ready {
+                instrument_id,
+                target_midi,
+                ..
+            } => {
+                assert_eq!(instrument_id, "piano_standard");
+                assert_eq!(target_midi, 65);
+            }
+            other => panic!("expected Ready for synth_keyboard alias, got {:?}", other),
+        }
+        assert!(matches!(
+            resolve_armed_sync_target(&reg, None, Some("drum_large"), Some(0), &sync),
+            ArmedSyncTarget::UnsupportedAnchor {
+                reason: ArmedSyncUnsupportedReason::UnpitchedPercussion,
+                ..
+            }
+        ));
+
+        // Explicit pitched anchor_instrument_id overriding a stale drum anchor_track resolves cleanly
+        match resolve_armed_sync_target(
+            &reg,
+            Some(&drum_anchor),
+            Some("piano_winter"),
+            Some(0),
+            &sync,
+        ) {
+            ArmedSyncTarget::Ready {
+                instrument_id,
+                target_midi,
+                ..
+            } => {
+                assert_eq!(instrument_id, "piano_winter");
+                assert_eq!(target_midi, 77);
+            }
+            other => panic!(
+                "expected explicit piano_winter to override stale drum anchor, got {:?}",
+                other
+            ),
+        }
+
+        // Out-of-range key on 8-key pitched instrument returns InvalidKeyOrPitch
+        assert!(matches!(
+            resolve_armed_sync_target(&reg, None, Some("handpan_sanctuary"), Some(12), &sync),
+            ArmedSyncTarget::UnsupportedAnchor {
+                reason: ArmedSyncUnsupportedReason::InvalidKeyOrPitch,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_streaming_audio_sync_scanner_cross_octave_trigger_and_mismatch_hint() {
+        let sr = 48_000u32;
+        let f_winter_f5 = midi_to_freq(77); // 698.46Hz
+        let f_piano_f4 = midi_to_freq(65); // 349.23Hz
+        let chunk_len = (sr as usize * 80) / 1000;
+
+        // Build 480ms audio where Winter Piano plays F5 starting at 160ms
+        let total = chunk_len * 6;
+        let mut pcm = vec![0.0f32; total];
+        let start = chunk_len * 2;
+        for (idx, sample) in pcm.iter_mut().enumerate().skip(start) {
+            let t = ((idx - start) as f64) / (sr as f64);
+            *sample = (0.60 * (2.0 * std::f64::consts::PI * f_winter_f5 * t).sin()
+                + 0.18 * (2.0 * std::f64::consts::PI * 2.0 * f_winter_f5 * t).sin())
+                as f32;
+        }
+
+        // Old buggy F4 scanner must NOT falsely trigger on F5 AND must capture +1 octave diagnostic hint
+        let mut wrong_oct_scanner = StreamingAudioSyncScanner::new(f_piano_f4, 0, -35);
+        for chunk in pcm.chunks(chunk_len) {
+            assert!(
+                wrong_oct_scanner
+                    .push_chunk(chunk, sr, Instant::now())
+                    .is_none(),
+                "F4 scanner must not falsely trigger on F5"
+            );
+        }
+        let hint = wrong_oct_scanner
+            .last_octave_mismatch()
+            .expect("must record +1 octave mismatch diagnostic hint");
+        assert_eq!(hint.octave_delta, 1);
+
+        // Fixed F5 scanner triggers promptly on Winter Piano F5!
+        let mut fixed_f5_scanner = StreamingAudioSyncScanner::new(f_winter_f5, 0, -35);
+        let mut matched = None;
+        for chunk in pcm.chunks(chunk_len) {
+            if let Some(m) = fixed_f5_scanner.push_chunk(chunk, sr, Instant::now()) {
+                matched = Some(m);
+                break;
+            }
+        }
+        assert!(
+            matched.is_some(),
+            "F5 scanner must trigger on Winter Piano F5"
+        );
     }
 }

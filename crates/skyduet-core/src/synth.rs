@@ -1,5 +1,5 @@
-use crate::dsp::midi_to_freq;
-use crate::model::{InstrumentProfile, MappingMode, TrackMappingReport, MAJOR_SCALE_OFFSETS_15};
+use crate::dsp::{midi_to_freq, resolve_instrument_key_midi};
+use crate::model::{InstrumentProfile, MappingMode, TrackMappingReport};
 use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::fs::{self, File};
@@ -231,13 +231,9 @@ pub fn render_mixdown_wav_with_samples(
                     synthesize_drum_hit(&mut mix, start_sample, ev.key_index, vel_gain);
                 }
                 MappingMode::Pitched8Key => {
-                    let base = inst
-                        .custom_pitches_c
-                        .as_ref()
-                        .and_then(|v| v.get(ev.key_index as usize))
-                        .copied()
-                        .unwrap_or(60);
-                    let freq = midi_to_freq(base + (target_key % 12));
+                    let midi = resolve_instrument_key_midi(inst, ev.key_index, target_key, 0)
+                        .unwrap_or(60u8.saturating_add(target_key % 12));
+                    let freq = midi_to_freq(midi);
                     synthesize_pitched_note(
                         &mut mix,
                         start_sample,
@@ -249,11 +245,8 @@ pub fn render_mixdown_wav_with_samples(
                     );
                 }
                 MappingMode::Melody15Key => {
-                    let offset = MAJOR_SCALE_OFFSETS_15
-                        .get(ev.key_index as usize)
-                        .copied()
-                        .unwrap_or(0);
-                    let midi = inst.min_midi_c + (target_key % 12) + offset;
+                    let midi = resolve_instrument_key_midi(inst, ev.key_index, target_key, 0)
+                        .unwrap_or(inst.min_midi_c.saturating_add(target_key % 12));
                     let freq = midi_to_freq(midi);
                     synthesize_pitched_note(
                         &mut mix,

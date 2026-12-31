@@ -1603,6 +1603,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       (r) => r.trackId === activeAnalysis.anchorTrackId
     );
     const anchorFirstKey = anchorReport?.events[0]?.keyIndex;
+    const anchorInstrumentId = anchorReport?.instrumentId;
 
     await startPlayback({
       report,
@@ -1610,6 +1611,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
       armedAudioSync: isSolo ? false : params.armedAudioSync,
       anchorFirstKey,
       anchorTimeMs: activeAnalysis.anchorTimeMs,
+      anchorInstrumentId,
     });
   };
 

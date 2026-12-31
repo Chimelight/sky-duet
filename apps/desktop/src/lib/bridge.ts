@@ -420,6 +420,7 @@ export async function startPlayback(params: {
   armedAudioSync: boolean;
   anchorFirstKey?: number;
   anchorTimeMs?: number;
+  anchorInstrumentId?: string;
 }): Promise<void> {
   return invokeWithTimeout("start_playback_cmd", {
     report: params.report,
@@ -427,6 +428,7 @@ export async function startPlayback(params: {
     armedAudioSync: params.armedAudioSync,
     anchorFirstKey: params.anchorFirstKey ?? null,
     anchorTimeMs: params.anchorTimeMs ?? null,
+    anchorInstrumentId: params.anchorInstrumentId ?? null,
   });
 }
 

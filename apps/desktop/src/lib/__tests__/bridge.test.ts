@@ -539,6 +539,7 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
       armedAudioSync: true,
       anchorFirstKey: 4,
       anchorTimeMs: 1200,
+      anchorInstrumentId: "piano_winter",
     });
     await togglePause();
     await emergencyStop();
@@ -626,6 +627,7 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
       armedAudioSync: false,
       anchorFirstKey: null,
       anchorTimeMs: null,
+      anchorInstrumentId: null,
     });
     expect(mockedInvoke).toHaveBeenCalledWith("start_playback_cmd", {
       report: dummyReport,
@@ -633,6 +635,7 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
       armedAudioSync: true,
       anchorFirstKey: 4,
       anchorTimeMs: 1200,
+      anchorInstrumentId: "piano_winter",
     });
     expect(mockedInvoke).toHaveBeenCalledWith("check_for_updates", {
       includePrereleases: true,

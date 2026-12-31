@@ -1128,4 +1128,36 @@ describe("Overlay click-through dual-lock & hotkey decoupling (GitHub Issue #96)
       expect.stringContaining("mid-range 15-key melodic instrument")
     );
   });
+
+  it("does not enable autoLocked when armed audio sync fast-fails on unpitched percussion anchor (#75)", async () => {
+    const onStartTrack = vi
+      .fn<
+        (params: {
+          trackId: string;
+          speed: number;
+          armedAudioSync: boolean;
+        }) => Promise<void>
+      >()
+      .mockRejectedValueOnce(new Error("unpitched percussion anchor"));
+
+    renderDuetOverlay({ onStartTrack, localeMode: "en-US" });
+    fireEvent.click(screen.getByText("对拍副轨"));
+    fireEvent.click(screen.getByTestId("overlay-mini-play-btn"));
+
+    await waitFor(() => {
+      expect(onStartTrack).toHaveBeenCalledWith({
+        trackId: "t2",
+        speed: 1.0,
+        armedAudioSync: true,
+      });
+    });
+
+    // Must NOT auto-lock click-through when armed sync rejects before entering Armed state
+    expect(screen.queryByTestId("overlay-lock-badge")).not.toBeInTheDocument();
+    expect(screen.getByTestId("overlay-lock-btn")).toBeInTheDocument();
+    expect(screen.getByTestId("overlay-banner")).toHaveAttribute(
+      "data-tone",
+      "danger"
+    );
+  });
 });
