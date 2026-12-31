@@ -112,7 +112,7 @@ impl InstrumentRegistry {
     }
 }
 
-/// Default General MIDI Channel 10 -> Sky 8-key percussion mapping template.
+/// Default General MIDI Channel 10 -> Sky 8-key percussion mapping template (legacy/prophecy/fortune/cymbals).
 pub fn default_gm_drum_map() -> BTreeMap<u8, u8> {
     let mut map = BTreeMap::new();
     // Kick -> Key 0
@@ -144,6 +144,53 @@ pub fn default_gm_drum_map() -> BTreeMap<u8, u8> {
     map
 }
 
+/// Empirically calibrated General MIDI Channel 10 -> Sky 8-key mapping for `drum_standard` (常规手鼓):
+/// - Key 0: Deep Kick (35, 36)
+/// - Key 1: Mid / Low Tom (41, 43, 45, 47)
+/// - Key 2: High Tom (48, 50)
+/// - Key 3: Crisp Snare / Rim (37, 38, 40)
+/// - Key 4: High Click / Clap (39, 56)
+/// - Key 5: Closed / Pedal Hi-Hat (42, 44)
+/// - Key 6: Open Hi-Hat / Splash (46, 55)
+/// - Key 7: Crash / Ride Bell Accent (49, 51, 53, 57)
+pub fn default_gm_drum_map_drum_standard() -> BTreeMap<u8, u8> {
+    let mut map = BTreeMap::new();
+    map.insert(35, 0);
+    map.insert(36, 0);
+    map.insert(41, 1);
+    map.insert(43, 1);
+    map.insert(45, 1);
+    map.insert(47, 1);
+    map.insert(48, 2);
+    map.insert(50, 2);
+    map.insert(37, 3);
+    map.insert(38, 3);
+    map.insert(40, 3);
+    map.insert(39, 4);
+    map.insert(56, 4);
+    map.insert(42, 5);
+    map.insert(44, 5);
+    map.insert(46, 6);
+    map.insert(55, 6);
+    map.insert(49, 7);
+    map.insert(51, 7);
+    map.insert(53, 7);
+    map.insert(57, 7);
+    map
+}
+
+/// Per-instrument authoritative default GM Channel 10 -> Sky 8-key drum map.
+/// Preserves existing defaults for `drum_fortune` / `drum_prophecy` / `cymbals` (protecting
+/// legacy `drum_large -> drum_fortune` migration) while applying the calibrated map for `drum_standard`.
+pub fn default_gm_drum_map_for_instrument(instrument_id: &str) -> BTreeMap<u8, u8> {
+    let trimmed = instrument_id.trim();
+    let canonical = InstrumentRegistry::legacy_alias(trimmed).unwrap_or(trimmed);
+    match canonical {
+        "drum_standard" => default_gm_drum_map_drum_standard(),
+        _ => default_gm_drum_map(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,5 +220,26 @@ mod tests {
             Some("drum_fortune")
         );
         assert_eq!(InstrumentRegistry::legacy_alias("drum_fortune"), None);
+    }
+
+    #[test]
+    fn test_default_gm_drum_map_for_instrument_calibrates_drum_standard_and_preserves_fortune() {
+        let std_map = default_gm_drum_map_for_instrument("drum_standard");
+        assert_eq!(std_map.get(&36), Some(&0)); // Kick
+        assert_eq!(std_map.get(&45), Some(&1)); // Mid Tom
+        assert_eq!(std_map.get(&48), Some(&2)); // High Tom
+        assert_eq!(std_map.get(&38), Some(&3)); // Snare / Rim
+        assert_eq!(std_map.get(&39), Some(&4)); // High Click
+        assert_eq!(std_map.get(&42), Some(&5)); // Closed Hi-Hat
+        assert_eq!(std_map.get(&46), Some(&6)); // Open Hi-Hat / Splash
+        assert_eq!(std_map.get(&49), Some(&7)); // Bell Crash
+        assert_eq!(std_map.get(&57), Some(&7)); // Crash 2
+
+        // drum_fortune, drum_large alias, and drum_prophecy must preserve legacy default
+        let generic = default_gm_drum_map();
+        assert_eq!(default_gm_drum_map_for_instrument("drum_fortune"), generic);
+        assert_eq!(default_gm_drum_map_for_instrument("drum_large"), generic);
+        assert_eq!(default_gm_drum_map_for_instrument("drum_prophecy"), generic);
+        assert_eq!(default_gm_drum_map_for_instrument("cymbals"), generic);
     }
 }

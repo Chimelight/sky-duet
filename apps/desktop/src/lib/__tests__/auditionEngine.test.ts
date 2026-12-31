@@ -1,6 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AuditionEngine, type AuditionTrack } from "../auditionEngine";
-import type { InstrumentProfile } from "../../types";
+import {
+  AuditionEngine,
+  dbToClampedLinearGain,
+  type AuditionTrack,
+} from "../auditionEngine";
+import {
+  DEFAULT_GM_DRUM_MAP,
+  deriveGmDrumMapFromPadLabels,
+  getDefaultDrumPadLabels,
+  getDefaultGmDrumMap,
+  type InstrumentProfile,
+} from "../../types";
 
 interface TargetCall {
   target: number;
@@ -901,5 +911,99 @@ describe("AuditionEngine (V1 & V2)", () => {
 
     unsubscribe();
     expect(snapshots.length).toBeGreaterThan(0);
+  });
+
+  it("restores per-key relative loudness from manifest keyGainDb and smoothly falls back to 0 dB for legacy packs", async () => {
+    expect(dbToClampedLinearGain(undefined)).toBe(1);
+    expect(dbToClampedLinearGain(0)).toBe(1);
+    expect(dbToClampedLinearGain(Number.NaN)).toBe(1);
+    expect(dbToClampedLinearGain(-6)).toBeCloseTo(Math.pow(10, -6 / 20), 4);
+    expect(dbToClampedLinearGain(-24)).toBeCloseTo(Math.pow(10, -12 / 20), 4); // clamped at -12 dB
+    expect(dbToClampedLinearGain(18)).toBeCloseTo(Math.pow(10, 6 / 20), 4); // clamped at +6 dB
+
+    const harness = createMockAudioContext("running");
+    const engine = createEngine(harness);
+
+    // 1. Sample pack WITH keyGainDb metadata: key 0 (+3 dB), key 1 (-6 dB), key 2 (missing -> 0 dB)
+    const loaded = await engine.loadSamplePack("violin_triumph", {
+      instrumentId: "violin_triumph",
+      sampleRate: 48000,
+      keyWavsBase64: { 0: "UklGRg==", 1: "UklGRg==", 2: "UklGRg==" },
+      keyGainDb: { 0: 3, 1: -6 },
+      referencePeakDb: -12,
+    });
+    expect(loaded).toBe(true);
+    expect(engine.getCachedKeyGainDb("violin_triumph", 0)).toBe(3);
+    expect(engine.getCachedKeyGainDb("violin_triumph", 1)).toBe(-6);
+    expect(engine.getCachedKeyGainDb("violin_triumph", 2)).toBe(0);
+
+    const violin = makeInstrument({ id: "violin_triumph", supportsSustain: true });
+    const prevGainCount = harness.gainNodes.length;
+    await engine.previewKey(violin, 0, 0, 300);
+    const loudGain = harness.gainNodes[prevGainCount].gain.valueCalls[0]?.value ?? 0;
+    const prevGainCount2 = harness.gainNodes.length;
+    await engine.previewKey(violin, 1, 0, 300);
+    const quietGain = harness.gainNodes[prevGainCount2].gain.valueCalls[0]?.value ?? 0;
+    const prevGainCount3 = harness.gainNodes.length;
+    await engine.previewKey(violin, 2, 0, 300);
+    const neutralGain = harness.gainNodes[prevGainCount3].gain.valueCalls[0]?.value ?? 0;
+
+    expect(loudGain).toBeGreaterThan(neutralGain);
+    expect(quietGain).toBeLessThan(neutralGain);
+    expect(quietGain / neutralGain).toBeCloseTo(Math.pow(10, -6 / 20), 2);
+
+    // 2. Legacy sample pack WITHOUT keyGainDb falls back cleanly to 0 dB (1.0x multiplier)
+    await engine.loadSamplePack("piano_standard", {
+      instrumentId: "piano_standard",
+      sampleRate: 48000,
+      keyWavsBase64: { 0: "UklGRg==" },
+    });
+    expect(engine.getCachedKeyGainDb("piano_standard", 0)).toBe(0);
+
+    // 3. Explicit empty keyGainDb ({}) falls back cleanly to keyRawPeakDb - referencePeakDb
+    await engine.loadSamplePack("flute_standard", {
+      instrumentId: "flute_standard",
+      sampleRate: 48000,
+      keyWavsBase64: { 0: "UklGRg==", 1: "UklGRg==" },
+      keyGainDb: {},
+      keyRawPeakDb: { 0: -9, 1: -18 },
+      referencePeakDb: -12,
+    });
+    expect(engine.getCachedKeyGainDb("flute_standard", 0)).toBe(3);
+    expect(engine.getCachedKeyGainDb("flute_standard", 1)).toBe(-6);
+  });
+
+  it("exposes calibrated drum_standard 8-key defaults while preserving generic/drum_fortune defaults", () => {
+    const stdMap = getDefaultGmDrumMap("drum_standard");
+    expect(stdMap[36]).toBe(0); // Kick
+    expect(stdMap[45]).toBe(1); // Mid Tom
+    expect(stdMap[48]).toBe(2); // High Tom
+    expect(stdMap[38]).toBe(3); // Snare / Rim
+    expect(stdMap[39]).toBe(4); // High Click
+    expect(stdMap[42]).toBe(5); // Closed Hi-Hat
+    expect(stdMap[46]).toBe(6); // Open Hi-Hat / Splash
+    expect(stdMap[49]).toBe(7); // Bell Crash
+    expect(getDefaultDrumPadLabels("drum_standard")[3]).toBe("军鼓/边击");
+    expect(
+      deriveGmDrumMapFromPadLabels(
+        getDefaultDrumPadLabels("drum_standard"),
+        "drum_standard"
+      )
+    ).toEqual(stdMap);
+    // Even if one pad is customized on drum_standard, Chinese aliases keep closed hi-hat & high click intact
+    const customStdLabels = [...getDefaultDrumPadLabels("drum_standard")];
+    customStdLabels[0] = "底鼓(定制)";
+    const derivedCustom = deriveGmDrumMapFromPadLabels(
+      customStdLabels,
+      "drum_standard"
+    );
+    expect(derivedCustom[42]).toBe(5); // 闭踩镲 -> pad 5
+    expect(derivedCustom[39]).toBe(4); // 高音敲击 -> pad 4
+
+    // Generic / drum_fortune defaults align with Rust instruments.rs (51 -> 7, no drift)
+    expect(DEFAULT_GM_DRUM_MAP[51]).toBe(7);
+    expect(DEFAULT_GM_DRUM_MAP[55]).toBeUndefined();
+    expect(getDefaultGmDrumMap("drum_fortune")).toEqual(DEFAULT_GM_DRUM_MAP);
+    expect(getDefaultGmDrumMap("drum_prophecy")).toEqual(DEFAULT_GM_DRUM_MAP);
   });
 });

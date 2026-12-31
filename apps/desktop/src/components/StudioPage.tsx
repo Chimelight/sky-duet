@@ -25,8 +25,8 @@ import {
   X,
 } from "lucide-react";
 import {
-  DEFAULT_DRUM_PAD_LABELS,
-  DEFAULT_GM_DRUM_MAP,
+  getDefaultDrumPadLabels,
+  getDefaultGmDrumMap,
   KEY_NAMES,
   formatTimeMs,
   type DrumInstrumentProfile,
@@ -728,10 +728,12 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     string,
     string,
     string,
-  ] = activeDrumProfile?.padLabels ?? DEFAULT_DRUM_PAD_LABELS;
+  ] =
+    activeDrumProfile?.padLabels ??
+    getDefaultDrumPadLabels(activeTrack?.mapping.targetInstrumentId);
 
   const resolveEffectiveDrumMap = (tr: Track): Record<number, number> => ({
-    ...DEFAULT_GM_DRUM_MAP,
+    ...getDefaultGmDrumMap(tr.mapping.targetInstrumentId),
     ...(drumProfiles[tr.mapping.targetInstrumentId]?.gmDrumMap ?? {}),
     ...(tr.mapping.drumMap ?? {}),
   });

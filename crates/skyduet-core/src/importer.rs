@@ -1,4 +1,3 @@
-use crate::instruments::default_gm_drum_map;
 use crate::model::{
     AccidentalPolicy, DrumSimplifyLevel, DuetClip, MappingMode, PlayMode, ProjectMeta,
     SkyDuetProject, SourceKind, SourceNote, Track, TrackMapping, TrackRole, TuningConfig,
@@ -193,7 +192,7 @@ impl ScoreImporter for MidiImporter {
                         octave_shift: 0,
                         lock_octave_shift: false,
                         drum_simplify_level: Some(DrumSimplifyLevel::Medium),
-                        drum_map: Some(default_gm_drum_map()),
+                        drum_map: None,
                         melody_to_drum_strategy: None,
                     },
                     source_notes: drum_notes,
