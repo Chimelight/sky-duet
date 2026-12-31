@@ -716,6 +716,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
           <button
             disabled={calibrating}
+            title={t("settings.audio.calibrateInstrumentHint")}
             onClick={async () => {
               setCalibrating(true);
               setCalibMsg(null);
@@ -745,6 +746,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 })}
           </button>
         </div>
+
+        <p
+          data-testid="settings-calibrate-instrument-hint"
+          className="text-[11px] text-[var(--text-muted)] leading-relaxed"
+        >
+          {t("settings.audio.calibrateInstrumentHint")}
+        </p>
 
         {calibMsg && (
           <div className="rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-3 py-2 text-xs font-mono-num">

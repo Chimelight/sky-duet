@@ -428,15 +428,22 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     void setOverlayClickThrough(effectiveClickThrough).catch(() => {});
   }, [effectiveClickThrough, isStandaloneWindow]);
 
+  const hasSamplerResultBanner = Boolean(
+    bannerNotice?.event?.code?.startsWith("sampler_")
+  );
+  const showSamplerProgress =
+    samplerProgress !== null &&
+    !(hasSamplerResultBanner && isTerminalSamplerProgress(samplerProgress));
+
   // Dynamically resize native overlay window to match visible content tightly
   useEffect(() => {
     if (!isStandaloneWindow) return;
-    const hasBanner = Boolean(bannerNotice || samplerProgress);
+    const hasBanner = Boolean(showSamplerProgress || bannerNotice);
     const hasLockHint = effectiveClickThrough;
 
     const width = expanded ? 436 : 408;
-    let height = expanded ? 336 : 68;
-    if (hasBanner) height += 34;
+    let height = expanded ? 354 : 68;
+    if (hasBanner) height += showSamplerProgress ? 34 : 48;
     if (hasLockHint) height += 24;
 
     const prev = lastWindowSizeRef.current;
@@ -450,7 +457,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     expanded,
     effectiveClickThrough,
     bannerNotice,
-    samplerProgress,
+    showSamplerProgress,
   ]);
 
   const statusColor =
@@ -757,13 +764,6 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
     [canDragWindow]
   );
 
-  const hasSamplerResultBanner = Boolean(
-    bannerNotice?.event?.code?.startsWith("sampler_")
-  );
-  const showSamplerProgress =
-    samplerProgress !== null &&
-    !(hasSamplerResultBanner && isTerminalSamplerProgress(samplerProgress));
-
   return (
     <div
       className={`${
@@ -953,7 +953,18 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
                   : "bg-slate-900/90 border-blue-400/40 text-blue-200"
           }`}
         >
-          <span className="truncate">
+          <span
+            className={
+              showSamplerProgress
+                ? "truncate"
+                : "leading-snug break-words line-clamp-2"
+            }
+            title={
+              showSamplerProgress && samplerProgress
+                ? formatSamplerProgress(samplerProgress, t)
+                : resolvedBannerText
+            }
+          >
             {showSamplerProgress && samplerProgress
               ? formatSamplerProgress(samplerProgress, t)
               : resolvedBannerText}
@@ -972,7 +983,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
         </div>
       )}
 
-      {/* State 2: Compact Expanded Console (~430x330) */}
+      {/* State 2: Compact Expanded Console (~436x354) */}
       {expanded && (
         <div
           style={bgStyle}
@@ -980,29 +991,39 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
           className="mt-1.5 rounded-lg border border-white/15 backdrop-blur-md p-3 shadow-xl space-y-2.5 text-xs"
         >
           {/* Scene Key Row */}
-          <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/10">
-            <div className="flex items-center gap-1.5 min-w-0">
-              <span className="text-slate-400 shrink-0">
-                {t("overlay.sceneKeyLabel")}
-              </span>
-              <span className="font-mono-num font-semibold text-white truncate">
-                {t("overlay.sceneKeyValue", {
-                  key: KEY_NAMES[settings.sync.detectedSceneKey],
-                  octave: settings.sync.detectedSceneOctave,
-                })}
-              </span>
+          <div className="space-y-1 pb-2 border-b border-white/10">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="text-slate-400 shrink-0">
+                  {t("overlay.sceneKeyLabel")}
+                </span>
+                <span className="font-mono-num font-semibold text-white truncate">
+                  {t("overlay.sceneKeyValue", {
+                    key: KEY_NAMES[settings.sync.detectedSceneKey],
+                    octave: settings.sync.detectedSceneOctave,
+                  })}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={calibrating}
+                title={t("settings.audio.calibrateInstrumentHint")}
+                onClick={() => void handleCalibrate()}
+                className="shrink-0 inline-flex items-center gap-1 rounded bg-white/10 hover:bg-white/15 px-2 py-1 font-medium cursor-pointer disabled:opacity-50"
+              >
+                <Mic className="w-3 h-3 text-blue-400" />
+                {calibrating
+                  ? t("overlay.calibrating")
+                  : t("overlay.calibrateBtn")}
+              </button>
             </div>
-            <button
-              type="button"
-              disabled={calibrating}
-              onClick={() => void handleCalibrate()}
-              className="shrink-0 inline-flex items-center gap-1 rounded bg-white/10 hover:bg-white/15 px-2 py-1 font-medium cursor-pointer disabled:opacity-50"
+            <div
+              data-testid="overlay-calibrate-hint"
+              className="text-[10px] text-slate-400/90 leading-snug truncate"
+              title={t("settings.audio.calibrateInstrumentHint")}
             >
-              <Mic className="w-3 h-3 text-blue-400" />
-              {calibrating
-                ? t("overlay.calibrating")
-                : t("overlay.calibrateBtn")}
-            </button>
+              {t("overlay.calibrateHint")}
+            </div>
           </div>
 
           {/* Compact Track Picker */}
