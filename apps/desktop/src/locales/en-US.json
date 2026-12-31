@@ -160,8 +160,6 @@
   "studio.rename.saveTooltip": "Save title",
   "studio.rename.cancelTooltip": "Cancel rename",
   "studio.rename.emptyError": "Song title cannot be empty",
-  "studio.mode.solo": "Public Solo (Full Length)",
-  "studio.mode.duet": "Shared Memory ({{seconds}}s)",
   "studio.scene.fullSong": "Full Song",
   "studio.scene.sharedMemory": "Shared Memory 120s",
   "studio.scene.harmonyHall": "Harmony Hall 60s",

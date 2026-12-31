@@ -198,11 +198,11 @@ impl DuetClip {
 
     pub fn effective_window_ms(&self) -> u64 {
         self.max_limit_ms
-            .saturating_sub(self.lead_buffer_ms + self.tail_buffer_ms)
+            .saturating_sub(self.lead_buffer_ms.saturating_add(self.tail_buffer_ms))
     }
 
     pub fn effective_window_for_limit(&self, limit_ms: u64) -> u64 {
-        limit_ms.saturating_sub(self.lead_buffer_ms + self.tail_buffer_ms)
+        limit_ms.saturating_sub(self.lead_buffer_ms.saturating_add(self.tail_buffer_ms))
     }
 
     /// Persists the active `(start_ms, end_ms)` into the corresponding scene slot (`SharedMemory` or `HarmonyHall`).

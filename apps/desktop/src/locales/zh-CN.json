@@ -160,8 +160,6 @@
   "studio.rename.saveTooltip": "保存名称",
   "studio.rename.cancelTooltip": "取消重命名",
   "studio.rename.emptyError": "曲目名称不能为空",
-  "studio.mode.solo": "公共独奏（无时长上限）",
-  "studio.mode.duet": "留影合奏（{{seconds}}s 窗）",
   "studio.scene.fullSong": "整曲",
   "studio.scene.sharedMemory": "普通留影 120s",
   "studio.scene.harmonyHall": "音乐厅 60s",

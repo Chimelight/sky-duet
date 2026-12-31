@@ -14,7 +14,7 @@ use skyduet_core::mapper::{
 };
 use skyduet_core::model::{
     ClipSceneMode, HighlightCandidate, InstrumentArchetype, InstrumentProfile, MappingMode,
-    SkyDuetProject, Track, TrackMappingReport, KEY_NAMES, SCHEMA_VERSION,
+    PlayMode, SkyDuetProject, Track, TrackMappingReport, KEY_NAMES, SCHEMA_VERSION,
     SUPPORTED_SCHEMA_VERSIONS,
 };
 use skyduet_core::splitter::{
@@ -2846,13 +2846,19 @@ fn build_project_analysis(
 
     let drum_profiles = state.drum_profile_store.load_profiles().unwrap_or_default();
 
-    // Stamp current Schema v1.2 and materialize effective scene_mode so upgraded files are self-describing
-    // while preserving legacy Solo -> FullSong and legacy Duet -> Custom (60s) semantics (NG-6).
+    // Stamp current Schema v1.2, materialize effective scene_mode, and keep legacy play_mode
+    // synchronized with materialized_scene so downstream consumers (OverlayView / App / storage)
+    // never diverge on externally edited .skyduet files (until #77 removes PlayMode completely).
     let materialized_scene = project.effective_scene_mode();
     project.schema_version = SCHEMA_VERSION.to_string();
     if project.duet_clip.scene_mode.is_none() {
         project.duet_clip.scene_mode = Some(materialized_scene);
     }
+    project.play_mode = if materialized_scene == ClipSceneMode::FullSong {
+        PlayMode::Solo
+    } else {
+        PlayMode::Duet
+    };
     sync_active_clip_slot(&mut project);
 
     let key_info = find_optimal_major_key(&project.tracks);
@@ -8259,6 +8265,31 @@ mod tests {
         assert_eq!(sm_res.project.duet_clip.start_ms, 5_000);
         assert_eq!(sm_res.project.duet_clip.end_ms, 120_000);
         assert!(sm_res.project.duet_clip.harmony_hall_clip.is_some());
+
+        // 4. Externally edited v1.2 mismatch (sceneMode=shared_memory with stale playMode=solo,
+        //    and reverse sceneMode=full_song with stale playMode=duet) must sync play_mode cleanly
+        let mut mismatch_to_duet = sm_res.project.clone();
+        mismatch_to_duet.play_mode = PlayMode::Solo;
+        mismatch_to_duet.duet_clip.scene_mode = Some(ClipSceneMode::SharedMemory);
+        let synced_duet =
+            build_project_analysis(mismatch_to_duet, &state).expect("sync mismatch to duet");
+        assert_eq!(synced_duet.project.play_mode, PlayMode::Duet);
+        assert_eq!(
+            synced_duet.project.effective_scene_mode(),
+            ClipSceneMode::SharedMemory
+        );
+
+        let mut mismatch_to_solo = synced_duet.project;
+        mismatch_to_solo.play_mode = PlayMode::Duet;
+        mismatch_to_solo.duet_clip.scene_mode = Some(ClipSceneMode::FullSong);
+        let synced_solo =
+            build_project_analysis(mismatch_to_solo, &state).expect("sync mismatch to solo");
+        assert_eq!(synced_solo.project.play_mode, PlayMode::Solo);
+        assert_eq!(
+            synced_solo.project.effective_scene_mode(),
+            ClipSceneMode::FullSong
+        );
+        assert_eq!(synced_solo.mapped_tracks[0].mapped_notes, 3);
 
         let _ = fs::remove_dir_all(&dir);
     }
