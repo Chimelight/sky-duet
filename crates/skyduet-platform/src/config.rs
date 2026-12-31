@@ -84,6 +84,10 @@ pub struct SyncConfig {
     pub key_adapt_mode: KeyAdaptMode,
     pub detected_scene_key: u8,
     pub detected_scene_octave: i32,
+    /// Normalized global scene octave offset relative to standard instrument pitch profiles.
+    /// Defaults to `0` for legacy `settings.json` files (NG-6).
+    #[serde(default)]
+    pub scene_octave_offset: i8,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -128,6 +132,7 @@ impl Default for AppSettings {
                 key_adapt_mode: KeyAdaptMode::LocalHarmonious,
                 detected_scene_key: 0,
                 detected_scene_octave: 4,
+                scene_octave_offset: 0,
             },
             hotkeys: HotkeyConfig {
                 calibrate_key: "F7".to_string(),
@@ -394,5 +399,29 @@ mod tests {
         // Verify camelCase wire field name on serialization roundtrip
         let wire = serde_json::to_string(&parsed).expect("serialize parsed");
         assert!(wire.contains("\"toggleClickThrough\":\"Alt+L\""));
+    }
+
+    #[test]
+    fn test_legacy_settings_without_scene_octave_offset_defaults_to_zero() {
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.sync.scene_octave_offset, 0);
+
+        let mut legacy_val = serde_json::to_value(&defaults).expect("serialize defaults");
+        legacy_val
+            .get_mut("sync")
+            .and_then(|v| v.as_object_mut())
+            .expect("sync object")
+            .remove("sceneOctaveOffset");
+
+        let legacy_json = serde_json::to_string(&legacy_val).expect("stringify legacy json");
+        assert!(!legacy_json.contains("sceneOctaveOffset"));
+
+        let parsed: AppSettings = serde_json::from_str(&legacy_json)
+            .expect("legacy settings.json without sceneOctaveOffset must deserialize cleanly");
+        assert_eq!(parsed.sync.scene_octave_offset, 0);
+        assert_eq!(parsed.sync, defaults.sync);
+
+        let wire = serde_json::to_string(&parsed).expect("serialize parsed");
+        assert!(wire.contains("\"sceneOctaveOffset\":0"));
     }
 }

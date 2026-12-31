@@ -421,6 +421,7 @@ export interface AppSettings {
     keyAdaptMode: KeyAdaptMode;
     detectedSceneKey: number;
     detectedSceneOctave: number;
+    sceneOctaveOffset?: number;
   };
   hotkeys: {
     calibrateKey: string;

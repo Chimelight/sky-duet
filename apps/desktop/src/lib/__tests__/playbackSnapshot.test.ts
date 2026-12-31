@@ -189,6 +189,9 @@ describe("overlay status, banner, and sampler localization helpers", () => {
       key: "O",
       keyCount: "15",
       error: "WASAPI device disconnected",
+      delta: "+1",
+      detectedHz: "698",
+      targetHz: "349",
     };
 
     for (const code of KNOWN_OVERLAY_STATUS_CODES) {
@@ -246,6 +249,11 @@ describe("overlay status, banner, and sampler localization helpers", () => {
       confidence: "96",
       peak: "0.0002",
       error: "device busy",
+      instrument: "常规手鼓",
+      instrumentEn: "Drum",
+      delta: "+1",
+      detectedHz: "698",
+      targetHz: "349",
     };
 
     for (const code of KNOWN_OVERLAY_BANNER_CODES) {
@@ -337,6 +345,57 @@ describe("overlay status, banner, and sampler localization helpers", () => {
     expect(noisyZh).toContain("15 键乐器");
     expect(noisyEn).toContain("Piano/Harp (mid-range 15-key)");
     expect(noisyEn).not.toMatch(CJK_RE);
+
+    // Issue #75: armed anchor unpitched / invalid pitch / octave mismatch localize cleanly without CJK leak in en-US
+    const unpitchedZh = formatOverlayBanner(
+      {
+        text: "",
+        tone: "danger",
+        code: "armed_anchor_unpitched",
+        params: { instrument: "常规手鼓", instrumentEn: "Drum" },
+      },
+      tZh,
+      "zh-CN"
+    );
+    const unpitchedEn = formatOverlayBanner(
+      {
+        text: "",
+        tone: "danger",
+        code: "armed_anchor_unpitched",
+        params: { instrument: "常规手鼓", instrumentEn: "Drum" },
+      },
+      tEn,
+      "en-US"
+    );
+    const unpitchedEnFallback = formatOverlayBanner(
+      {
+        text: "",
+        tone: "danger",
+        code: "armed_anchor_unpitched",
+        params: { instrument: "常规手鼓" },
+      },
+      tEn,
+      "en-US"
+    );
+    expect(unpitchedZh).toContain("常规手鼓");
+    expect(unpitchedEn).toContain("Drum");
+    expect(unpitchedEn).not.toMatch(CJK_RE);
+    expect(unpitchedEnFallback).toContain("Unknown Instrument");
+    expect(unpitchedEnFallback).not.toMatch(CJK_RE);
+
+    const mismatchEn = formatOverlayBanner(
+      {
+        text: "",
+        tone: "danger",
+        code: "armed_timeout_octave_mismatch",
+        params: { delta: "+1", detectedHz: "698", targetHz: "349" },
+      },
+      tEn,
+      "en-US"
+    );
+    expect(mismatchEn).toContain("+1");
+    expect(mismatchEn).toContain("698Hz");
+    expect(mismatchEn).not.toMatch(CJK_RE);
   });
 
   it("localizes sampler progress phases without leaking raw Chinese message in en-US", () => {

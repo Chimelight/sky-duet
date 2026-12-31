@@ -88,6 +88,7 @@ export const KNOWN_OVERLAY_STATUS_CODES = [
   "armed_waiting",
   "armed_cancelled",
   "armed_timeout",
+  "armed_timeout_octave_mismatch",
   "armed_stream_failed",
   "playback_finished",
   "emergency_stopped",
@@ -112,8 +113,28 @@ export const KNOWN_OVERLAY_BANNER_CODES = [
   "sampler_save_failed",
   "sampler_completed",
   "armed_stream_failed",
+  "armed_anchor_unpitched",
+  "armed_anchor_invalid_pitch",
+  "armed_timeout_octave_mismatch",
   "overlay_recovered",
 ] as const;
+
+function resolveLocalizedInstrumentParam(
+  params: Record<string, string> | undefined,
+  t: TranslateFn,
+  lang: SupportedLang
+): string {
+  if (lang === "en-US") {
+    if (params?.instrumentEn && !containsCjk(params.instrumentEn)) {
+      return params.instrumentEn;
+    }
+    if (params?.instrument && !containsCjk(params.instrument)) {
+      return params.instrument;
+    }
+    return t("overlay.unknownInstrument");
+  }
+  return params?.instrument || t("overlay.unknownInstrument");
+}
 
 function canShowRawErrorDetail(
   detail: string | undefined,
@@ -144,6 +165,12 @@ export function formatPlaybackSnapshotStatus(
       return t("overlay.status.armedCancelled");
     case "armed_timeout":
       return t("overlay.status.armedTimeout");
+    case "armed_timeout_octave_mismatch":
+      return t("overlay.status.armedTimeoutOctaveMismatch", {
+        delta: params?.delta ?? "+1",
+        detectedHz: params?.detectedHz ?? "0",
+        targetHz: params?.targetHz ?? "0",
+      });
     case "armed_stream_failed":
       return canShowRawErrorDetail(params?.error, lang)
         ? t("overlay.status.armedStreamFailed", { error: params.error })
@@ -245,6 +272,20 @@ export function formatOverlayBanner(
       return canShowRawErrorDetail(params?.error, lang)
         ? t("overlay.status.armedStreamFailed", { error: params.error })
         : t("overlay.status.armedStreamFailedGeneric");
+    case "armed_anchor_unpitched":
+      return t("overlay.banner.armedAnchorUnpitched", {
+        instrument: resolveLocalizedInstrumentParam(params, t, lang),
+      });
+    case "armed_anchor_invalid_pitch":
+      return t("overlay.banner.armedAnchorInvalidPitch", {
+        instrument: resolveLocalizedInstrumentParam(params, t, lang),
+      });
+    case "armed_timeout_octave_mismatch":
+      return t("overlay.status.armedTimeoutOctaveMismatch", {
+        delta: params?.delta ?? "+1",
+        detectedHz: params?.detectedHz ?? "0",
+        targetHz: params?.targetHz ?? "0",
+      });
     case "overlay_recovered":
       return t("overlay.banner.overlayRecovered");
     default: {

@@ -1,7 +1,100 @@
-use crate::model::KEY_NAMES;
+use crate::model::{InstrumentArchetype, InstrumentProfile, KEY_NAMES, MAJOR_SCALE_OFFSETS_15};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use thiserror::Error;
+
+/// Normalizes a detected calibration octave into a global scene octave offset (`-2..=2`).
+///
+/// - When the calibration reference instrument is explicitly known and C-rooted (`min_midi_c > 0`,
+///   `min_midi_c % 12 == 0`, `base_octave > 0`, e.g. Piano / Harp / Winter Piano), computes
+///   `(detected_octave - ref_inst.base_octave).clamp(-2, 2)`.
+/// - When no reference instrument was specified (e.g. one-click F7 calibration where the player may
+///   hold Piano Oct 4, Harp Oct 3, or Winter Piano Oct 5) or the instrument is unpitched / non-C-rooted
+///   (e.g. `handpan_*` starting on D3), returns `0` so the held calibration instrument's own register
+///   is never baked onto every anchor track in the project.
+pub fn normalize_scene_octave_offset(
+    detected_octave: i32,
+    reference_instrument: Option<&InstrumentProfile>,
+) -> i8 {
+    match reference_instrument {
+        Some(inst)
+            if inst.archetype != InstrumentArchetype::Unpitched8KeyPercussion
+                && inst.min_midi_c > 0
+                && inst.min_midi_c % 12 == 0
+                && inst.base_octave > 0 =>
+        {
+            (detected_octave - (inst.base_octave as i32)).clamp(-2, 2) as i8
+        }
+        _ => 0,
+    }
+}
+
+/// Authoritative single-source formula resolving a Sky instrument key press (`key_idx`)
+/// in a given scene major key (`scene_key`: `0..=11`, C..=B) and optional global scene octave
+/// shift (`scene_octave_offset`, normally `0`) to its sounding MIDI note number.
+///
+/// - `Unpitched8KeyPercussion` or `min_midi_c == 0` -> `None` (no pitched fundamental)
+/// - `Pitched8Key` -> `custom_pitches_c[key_idx] + (scene_key % 12) + 12 * scene_octave_offset`
+///   (falls back to first 8 entries of `MAJOR_SCALE_OFFSETS_15` from `min_midi_c` if a custom
+///   8-key pitched instrument omits `custom_pitches_c`)
+/// - `Melody15KeyNonsustain` / `Melody15KeySustain` ->
+///   `min_midi_c + (scene_key % 12) + MAJOR_SCALE_OFFSETS_15[key_idx] + 12 * scene_octave_offset`
+/// - Out-of-range `key_idx` or MIDI outside `0..=127` -> `None`.
+pub fn resolve_instrument_key_midi(
+    inst: &InstrumentProfile,
+    key_idx: u8,
+    scene_key: u8,
+    scene_octave_offset: i8,
+) -> Option<u8> {
+    if inst.archetype == InstrumentArchetype::Unpitched8KeyPercussion || inst.min_midi_c == 0 {
+        return None;
+    }
+
+    let key_offset = (scene_key % 12) as i32;
+    let octave_semitones = (scene_octave_offset as i32) * 12;
+
+    let base_midi: i32 = match inst.archetype {
+        InstrumentArchetype::Unpitched8KeyPercussion => return None,
+        InstrumentArchetype::Pitched8Key => {
+            if let Some(pitches) = inst.custom_pitches_c.as_ref() {
+                let p = *pitches.get(key_idx as usize)?;
+                if p == 0 {
+                    return None;
+                }
+                p as i32
+            } else {
+                if key_idx >= 8 {
+                    return None;
+                }
+                let scale_off = *MAJOR_SCALE_OFFSETS_15.get(key_idx as usize)?;
+                (inst.min_midi_c as i32) + (scale_off as i32)
+            }
+        }
+        InstrumentArchetype::Melody15KeyNonsustain | InstrumentArchetype::Melody15KeySustain => {
+            let scale_off = *MAJOR_SCALE_OFFSETS_15.get(key_idx as usize)?;
+            (inst.min_midi_c as i32) + (scale_off as i32)
+        }
+    };
+
+    let midi = base_midi + key_offset + octave_semitones;
+    if (0..=127).contains(&midi) {
+        Some(midi as u8)
+    } else {
+        None
+    }
+}
+
+/// Authoritative single-source formula resolving a Sky instrument key press to its sounding
+/// fundamental frequency in Hz (A4 = 440Hz). Returns `None` for unpitched percussion or
+/// out-of-range keys.
+pub fn resolve_instrument_key_freq(
+    inst: &InstrumentProfile,
+    key_idx: u8,
+    scene_key: u8,
+    scene_octave_offset: i8,
+) -> Option<f64> {
+    resolve_instrument_key_midi(inst, key_idx, scene_key, scene_octave_offset).map(midi_to_freq)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PitchDetection {
@@ -467,6 +560,74 @@ pub struct SyncTriggerHit {
     pub snr_ratio: f64,
 }
 
+/// Diagnostic hint emitted when a strong musical onset lands one octave away from `target_freq_hz`
+/// without falsely triggering playback.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OctaveMismatchHint {
+    /// `-1` when detected signal is one octave below target, `+1` when one octave above target.
+    pub octave_delta: i8,
+    pub detected_freq_hz: f64,
+    pub snr_ratio: f64,
+}
+
+const LOW_REGISTER_FREQ_HZ: f64 = 110.0;
+const ULTRA_LOW_FREQ_HZ: f64 = 65.0;
+
+fn bounded_goertzel_power(frame: &[f32], freq_hz: f64, sample_rate: u32) -> f64 {
+    let nyquist_guard = (sample_rate as f64) * 0.45;
+    if freq_hz <= 0.0 || freq_hz >= nyquist_guard {
+        return 0.0;
+    }
+    goertzel_power(frame, freq_hz, sample_rate)
+}
+
+/// Evaluates target harmonic band energy and SNR for a single analysis frame.
+/// - For mid/high notes (`>= 110Hz`), requires fundamental `f0` to carry at least 15% of the
+///   in-band harmonic energy so a note one octave higher (`2*f0` with zero `f0`) cannot falsely trigger.
+/// - For low-register bass notes (`< 110Hz`, e.g. Cello C2..G#2 / Contrabass C1..G#2), gives extra
+///   weight to the 2nd/3rd harmonics (and 4th harmonic below 65Hz) because speakers and game audio
+///   often attenuate very low fundamentals while preserving crisp upper harmonics.
+fn evaluate_harmonic_band(frame: &[f32], freq_hz: f64, sample_rate: u32) -> (f64, f64, bool) {
+    let p1 = bounded_goertzel_power(frame, freq_hz, sample_rate);
+    let p2 = bounded_goertzel_power(frame, freq_hz * 2.0, sample_rate);
+    let p3 = bounded_goertzel_power(frame, freq_hz * 3.0, sample_rate);
+    let p4 = if freq_hz < ULTRA_LOW_FREQ_HZ {
+        bounded_goertzel_power(frame, freq_hz * 4.0, sample_rate)
+    } else {
+        0.0
+    };
+
+    let raw_inband = p1 + p2 + p3 + p4;
+    let total_energy =
+        frame.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / (frame.len() as f64);
+    let noise_floor = (total_energy - raw_inband.min(total_energy)).max(1e-7);
+
+    if freq_hz < ULTRA_LOW_FREQ_HZ {
+        let weighted = 0.5 * p1 + 1.25 * p2 + 1.25 * p3 + p4;
+        // Accept either:
+        // 1) Strong fundamental + 2nd harmonic (headphone/subwoofer contrabass with intact f0)
+        // 2) Odd+even harmonic comb (laptop speaker contrabass with attenuated f0)
+        // Both reject +1 oct (2*f0, 4*f0 -> lacks f0 & 3*f0), +2 oct (4*f0), 50/60Hz hum, and standalone 3*f0.
+        let denom = raw_inband.max(1e-12);
+        let has_strong_f0 = p1 >= 0.30 * denom && p2 >= 0.08 * denom;
+        let has_comb_structure = p3 >= 0.15 * denom && (p1 + p2) >= 0.25 * denom;
+        (
+            weighted,
+            weighted / noise_floor,
+            has_strong_f0 || has_comb_structure,
+        )
+    } else if freq_hz < LOW_REGISTER_FREQ_HZ {
+        let weighted = 0.75 * p1 + 1.15 * p2 + 1.15 * p3;
+        // Require either fundamental presence or strong 2f0+3f0 harmonic pair (rejects single-tone +1 oct sine)
+        let has_support = p1 >= 0.12 * raw_inband.max(1e-12)
+            || (p2 >= 0.25 * raw_inband.max(1e-12) && p3 >= 0.15 * raw_inband.max(1e-12));
+        (weighted, weighted / noise_floor, has_support)
+    } else {
+        let has_fundamental = p1 >= 0.15 * raw_inband.max(1e-12);
+        (raw_inband, raw_inband / noise_floor, has_fundamental)
+    }
+}
+
 impl AudioSyncTrigger {
     pub fn new(
         target_freq_hz: f64,
@@ -484,10 +645,27 @@ impl AudioSyncTrigger {
         }
     }
 
-    /// Scans an incoming PCM stream in 10ms hops (25ms frame) and returns the first trigger hit.
+    fn analysis_frame_len(&self) -> usize {
+        let sr = self.sample_rate as usize;
+        // Hann mainlobe half-width is 2 / T:
+        // - < 65Hz (Contrabass C1=32.7Hz): 65ms -> 30.8Hz half-width separates f0 / 2f0 / 3f0 cleanly
+        // - 65..110Hz (Cello C2=65.4Hz): 40ms -> 50Hz half-width separates harmonics cleanly
+        // - >= 110Hz (Harp/Piano/Winter): 25ms -> tight onset timing
+        let frame_ms = if self.target_freq_hz < ULTRA_LOW_FREQ_HZ {
+            65
+        } else if self.target_freq_hz < LOW_REGISTER_FREQ_HZ {
+            40
+        } else {
+            25
+        };
+        (sr * frame_ms) / 1000
+    }
+
+    /// Scans an incoming PCM stream in 10ms hops (25ms frame, 40ms for 65..110Hz, 65ms for <65Hz)
+    /// and returns the first trigger hit.
     pub fn scan_stream(&self, samples: &[f32]) -> Option<SyncTriggerHit> {
         let sr = self.sample_rate as usize;
-        let frame_len = (sr * 25) / 1000; // 25ms analysis frame
+        let frame_len = self.analysis_frame_len();
         let hop_len = (sr * 10) / 1000; // 10ms hop step
         if frame_len < 2 || hop_len == 0 || samples.len() < frame_len {
             return None;
@@ -498,19 +676,15 @@ impl AudioSyncTrigger {
 
         while pos + frame_len <= samples.len() {
             let frame = &samples[pos..pos + frame_len];
-            let target_energy = goertzel_power(frame, self.target_freq_hz, self.sample_rate)
-                + goertzel_power(frame, self.target_freq_hz * 2.0, self.sample_rate)
-                + goertzel_power(frame, self.target_freq_hz * 3.0, self.sample_rate);
-
-            let total_energy =
-                frame.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / (frame.len() as f64);
-
-            // Narrowband ratio against broadband noise floor
-            let noise_floor = (total_energy - target_energy).max(1e-7);
-            let snr = target_energy / noise_floor;
+            let (target_energy, snr, valid_structure) =
+                evaluate_harmonic_band(frame, self.target_freq_hz, self.sample_rate);
             let flux = target_energy - prev_band_energy;
 
-            if target_energy >= self.min_band_power && snr >= self.snr_threshold && flux > 0.0 {
+            if valid_structure
+                && target_energy >= self.min_band_power
+                && snr >= self.snr_threshold
+                && flux > 0.0
+            {
                 let clock_hit_ms = ((pos as f64) * 1000.0 / (sr as f64)).round() as u64;
                 let clock_origin_ms =
                     (clock_hit_ms as i64) - (self.anchor_time_ms as i64) + self.user_offset_ms;
@@ -526,6 +700,66 @@ impl AudioSyncTrigger {
         }
 
         None
+    }
+
+    /// Non-triggering diagnostic helper: inspects `samples` for a strong narrowband onset
+    /// landing exactly `-1` octave (`target / 2`) or `+1` octave (`target * 2`) away from
+    /// `target_freq_hz`. Never used to trigger playback; only surfaced as a timeout diagnostic.
+    pub fn detect_octave_mismatch(&self, samples: &[f32]) -> Option<OctaveMismatchHint> {
+        let sr = self.sample_rate as usize;
+        let frame_len = ((sr * 40) / 1000).max(2);
+        let hop_len = (sr * 20) / 1000;
+        if hop_len == 0 || samples.len() < frame_len {
+            return None;
+        }
+
+        let nyquist_guard = (self.sample_rate as f64) * 0.45;
+        let candidates: [(i8, f64); 2] = [
+            (-1, self.target_freq_hz * 0.5),
+            (1, self.target_freq_hz * 2.0),
+        ];
+
+        let mut best: Option<OctaveMismatchHint> = None;
+        let mut pos = 0usize;
+        while pos + frame_len <= samples.len() {
+            let frame = &samples[pos..pos + frame_len];
+            let (_, target_snr, target_valid) =
+                evaluate_harmonic_band(frame, self.target_freq_hz, self.sample_rate);
+            for &(delta, cand_freq) in &candidates {
+                if cand_freq < 30.0 || cand_freq >= nyquist_guard {
+                    continue;
+                }
+                let p1 = bounded_goertzel_power(frame, cand_freq, self.sample_rate);
+                let p2 = bounded_goertzel_power(frame, cand_freq * 2.0, self.sample_rate);
+                let p3 = bounded_goertzel_power(frame, cand_freq * 3.0, self.sample_rate);
+                let cand_energy = p1 + p2 + p3;
+                if cand_energy < self.min_band_power {
+                    continue;
+                }
+                // Require clear fundamental at the mismatched octave so harmonics don't alias
+                if p1 < 0.35 * cand_energy {
+                    continue;
+                }
+                let total_energy = frame.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>()
+                    / (frame.len() as f64);
+                let noise_floor = (total_energy - cand_energy.min(total_energy)).max(1e-7);
+                let snr = cand_energy / noise_floor;
+                let beats_target = !target_valid || snr > target_snr * 1.5;
+                if snr >= self.snr_threshold && beats_target {
+                    let replace = best.as_ref().map(|cur| snr > cur.snr_ratio).unwrap_or(true);
+                    if replace {
+                        best = Some(OctaveMismatchHint {
+                            octave_delta: delta,
+                            detected_freq_hz: cand_freq,
+                            snr_ratio: snr,
+                        });
+                    }
+                }
+            }
+            pos += hop_len;
+        }
+
+        best
     }
 
     /// Computes exact scheduled monotonic timestamp (ms) for a note at `note_time_ms` given `hit`.
@@ -643,5 +877,223 @@ mod tests {
             assert_eq!(det.octave, expected_oct);
             assert!(det.confidence >= YIN_MIN_CONFIDENCE);
         }
+    }
+
+    #[test]
+    fn test_resolve_instrument_key_midi_cross_octave_pitched8_custom_and_unpitched() {
+        use crate::instruments::InstrumentRegistry;
+
+        let mut reg = InstrumentRegistry::load_embedded().expect("load embedded instruments");
+        reg.register_custom(InstrumentProfile {
+            id: "custom_high_lyre".to_string(),
+            name_zh: "自定义高音里拉".to_string(),
+            name_en: "Custom High Lyre".to_string(),
+            archetype: InstrumentArchetype::Melody15KeyNonsustain,
+            key_count: 15,
+            base_octave: 5,
+            min_midi_c: 72,
+            max_midi_c: 96,
+            custom_pitches_c: None,
+            supports_sustain: false,
+            recommended_roles: vec!["melody".to_string()],
+            synth_timbre: "harp".to_string(),
+            verified_on_steam: false,
+            icon_asset: None,
+        });
+        let piano = reg.get("piano_standard").unwrap();
+        let winter = reg.get("piano_winter").unwrap();
+        let harp = reg.get("harp").unwrap();
+        let cello = reg.get("cello").unwrap();
+        let contrabass = reg.get("contrabass").unwrap();
+        let handpan = reg.get("handpan_sanctuary").unwrap();
+        let bell_small = reg.get("bell_small").unwrap();
+        let custom_lyre = reg.get("custom_high_lyre").unwrap();
+        let drum = reg.get("drum_standard").unwrap();
+        let cymbals = reg.get("cymbals").unwrap();
+
+        // F Major (scene_key = 5), standard unattributed calibration -> offset = 0
+        let f_key = 5u8;
+        assert_eq!(normalize_scene_octave_offset(4, None), 0);
+        assert_eq!(normalize_scene_octave_offset(3, None), 0);
+        assert_eq!(normalize_scene_octave_offset(4, Some(piano)), 0);
+        assert_eq!(normalize_scene_octave_offset(3, Some(piano)), -1);
+        assert_eq!(normalize_scene_octave_offset(3, Some(harp)), 0);
+        // Non-C-rooted pitched_8key (handpan_sanctuary, D3 = MIDI 50) normalizes safely to 0
+        assert_eq!(normalize_scene_octave_offset(4, Some(handpan)), 0);
+
+        // Key 0 (root) & Key 4 (5th, +7 semitones) across 15-key octaves
+        assert_eq!(resolve_instrument_key_midi(piano, 0, f_key, 0), Some(65)); // F4
+        assert_eq!(resolve_instrument_key_midi(winter, 0, f_key, 0), Some(77)); // F5
+        assert_eq!(resolve_instrument_key_midi(harp, 0, f_key, 0), Some(53)); // F3
+        assert_eq!(resolve_instrument_key_midi(cello, 0, f_key, 0), Some(41)); // F2
+        assert_eq!(
+            resolve_instrument_key_midi(contrabass, 0, f_key, 0),
+            Some(29)
+        ); // F1
+        assert_eq!(resolve_instrument_key_midi(winter, 4, f_key, 0), Some(84)); // C6
+        assert_eq!(resolve_instrument_key_midi(harp, 14, f_key, 0), Some(77)); // F5
+        assert_eq!(resolve_instrument_key_midi(piano, 15, f_key, 0), None); // out of 15-key bounds
+
+        // Explicit scene octave offset (-1) shifts all pitched instruments consistently
+        assert_eq!(resolve_instrument_key_midi(winter, 0, f_key, -1), Some(65)); // F4
+
+        // Pitched 8-key instruments (custom_pitches_c + scene_key)
+        // handpan_sanctuary C-major pitches: [50, 57, 60, 62, 65, 67, 69, 72]
+        assert_eq!(resolve_instrument_key_midi(handpan, 0, 0, 0), Some(50)); // D3
+        assert_eq!(resolve_instrument_key_midi(handpan, 0, f_key, 0), Some(55)); // G3
+        assert_eq!(resolve_instrument_key_midi(handpan, 2, f_key, 0), Some(65)); // F4
+        assert_eq!(resolve_instrument_key_midi(handpan, 8, f_key, 0), None); // out of 8-key bounds
+
+        // bell_small C-major pitches: [72, 74, 76, 77, 79, 81, 83, 84]
+        assert_eq!(
+            resolve_instrument_key_midi(bell_small, 0, f_key, 0),
+            Some(77)
+        ); // F5
+        assert_eq!(
+            resolve_instrument_key_midi(bell_small, 7, f_key, 0),
+            Some(89)
+        ); // F6
+
+        // Custom 15-key instrument lookup
+        assert_eq!(
+            resolve_instrument_key_midi(custom_lyre, 0, f_key, 0),
+            Some(77)
+        );
+        let freq_f5 = resolve_instrument_key_freq(custom_lyre, 0, f_key, 0).unwrap();
+        assert!((freq_f5 - midi_to_freq(77)).abs() < 1e-6);
+
+        // Unpitched percussion (min_midi_c == 0) must ALWAYS return None
+        assert_eq!(resolve_instrument_key_midi(drum, 0, f_key, 0), None);
+        assert_eq!(resolve_instrument_key_freq(drum, 0, f_key, 0), None);
+        assert_eq!(resolve_instrument_key_midi(cymbals, 0, 0, 0), None);
+    }
+
+    #[test]
+    fn test_audio_sync_trigger_low_register_harmonics_and_octave_mismatch_diagnostics() {
+        let sr = 48_000u32;
+
+        // Helper: build 1.2s PCM with gentle broadband ambience and a harmonic tone at t=400ms
+        let build_pcm = |f0: f64, h1: f64, h2: f64, h3: f64, h4: f64| -> Vec<f32> {
+            let total = (sr as usize) * 12 / 10;
+            let hit = (sr as usize) * 4 / 10;
+            let mut seed = 0x75AA_0001u64;
+            let mut pcm = vec![0.0f32; total];
+            for s in &mut pcm {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let n = (((seed >> 33) as f64) / (u32::MAX as f64)) * 2.0 - 1.0;
+                *s = (n * 0.02) as f32;
+            }
+            for i in 0..((sr as usize) * 4 / 10) {
+                let t = (i as f64) / (sr as f64);
+                pcm[hit + i] += (h1 * (2.0 * PI * f0 * t).sin()
+                    + h2 * (2.0 * PI * 2.0 * f0 * t).sin()
+                    + h3 * (2.0 * PI * 3.0 * f0 * t).sin()
+                    + h4 * (2.0 * PI * 4.0 * f0 * t).sin()) as f32;
+            }
+            pcm
+        };
+
+        // 1. Low Cello F2 (87.31Hz) with attenuated fundamental and strong 2f0/3f0 triggers cleanly
+        let f_cello_f2 = midi_to_freq(41);
+        let cello_pcm = build_pcm(f_cello_f2, 0.12, 0.50, 0.35, 0.0);
+        let cello_trigger = AudioSyncTrigger::new(f_cello_f2, 1_000, -35, sr);
+        let cello_hit = cello_trigger
+            .scan_stream(&cello_pcm)
+            .expect("low cello F2 with strong 2f0/3f0 must trigger");
+        assert!(
+            (cello_hit.clock_hit_ms as i64 - 400).abs() <= 25,
+            "cello hit near 400ms, got {}ms",
+            cello_hit.clock_hit_ms
+        );
+
+        // 2. Ultra-low Contrabass F1 (43.65Hz) with weak fundamental and strong 2f0/3f0/4f0 triggers cleanly,
+        //    while +1 octave (F2 / C2) and +2 octave (C3) notes MUST NOT falsely trigger Contrabass F1 / C1!
+        let f_cb_f1 = midi_to_freq(29);
+        let cb_pcm = build_pcm(f_cb_f1, 0.08, 0.45, 0.35, 0.25);
+        let cb_trigger = AudioSyncTrigger::new(f_cb_f1, 1_000, -35, sr);
+        let cb_hit = cb_trigger
+            .scan_stream(&cb_pcm)
+            .expect("contrabass F1 with strong 2f0/3f0/4f0 harmonics must trigger");
+        assert!(
+            (cb_hit.clock_hit_ms as i64 - 400).abs() <= 25,
+            "contrabass hit near 400ms, got {}ms",
+            cb_hit.clock_hit_ms
+        );
+
+        // Full-fundamental Contrabass F1 (headphone/subwoofer playback) must also trigger cleanly
+        let cb_strong_f0_pcm = build_pcm(f_cb_f1, 0.50, 0.30, 0.20, 0.10);
+        let cb_strong_hit = cb_trigger
+            .scan_stream(&cb_strong_f0_pcm)
+            .expect("contrabass F1 with intact strong fundamental must trigger");
+        assert!(
+            (cb_strong_hit.clock_hit_ms as i64 - 400).abs() <= 25,
+            "strong-f0 contrabass hit near 400ms, got {}ms",
+            cb_strong_hit.clock_hit_ms
+        );
+
+        let f2_pure_pcm = build_pcm(f_cello_f2, 0.55, 0.0, 0.0, 0.0);
+        let f2_harm_pcm = build_pcm(f_cello_f2, 0.50, 0.30, 0.15, 0.0);
+        assert!(
+            cb_trigger.scan_stream(&f2_pure_pcm).is_none(),
+            "+1 octave pure F2 must NOT falsely trigger contrabass F1"
+        );
+        assert!(
+            cb_trigger.scan_stream(&f2_harm_pcm).is_none(),
+            "+1 octave harmonic F2 must NOT falsely trigger contrabass F1"
+        );
+
+        let f_cb_c1 = midi_to_freq(24);
+        let c1_trigger = AudioSyncTrigger::new(f_cb_c1, 1_000, -35, sr);
+        let c2_pure_pcm = build_pcm(midi_to_freq(36), 0.55, 0.0, 0.0, 0.0);
+        let c3_pure_pcm = build_pcm(midi_to_freq(48), 0.55, 0.0, 0.0, 0.0);
+        assert!(
+            c1_trigger.scan_stream(&c2_pure_pcm).is_none(),
+            "+1 octave C2 must NOT falsely trigger contrabass C1"
+        );
+        assert!(
+            c1_trigger.scan_stream(&c3_pure_pcm).is_none(),
+            "+2 octave C3 must NOT falsely trigger contrabass C1"
+        );
+
+        // Pure +1 octave F3 (174.61Hz) must NOT trigger Cello F2 (87.31Hz) AND must diagnose +1 octave
+        let f3_pure_pcm = build_pcm(midi_to_freq(53), 0.55, 0.0, 0.0, 0.0);
+        assert!(
+            cello_trigger.scan_stream(&f3_pure_pcm).is_none(),
+            "+1 octave pure F3 must NOT falsely trigger cello F2"
+        );
+        let cello_hint_up = cello_trigger
+            .detect_octave_mismatch(&f3_pure_pcm)
+            .expect("must diagnose +1 octave mismatch for pure F3 on cello F2 target");
+        assert_eq!(cello_hint_up.octave_delta, 1);
+
+        // 3. Octave mismatch guard: expecting Piano F4 (349.23Hz) while Winter Piano plays F5 (698.46Hz)
+        // must NOT falsely trigger, AND detect_octave_mismatch must diagnose +1 octave!
+        let f4 = midi_to_freq(65);
+        let f5 = midi_to_freq(77);
+        let f3 = midi_to_freq(53);
+        let winter_f5_pcm = build_pcm(f5, 0.65, 0.20, 0.08, 0.0);
+        let piano_f4_trigger = AudioSyncTrigger::new(f4, 1_000, -35, sr);
+        assert!(
+            piano_f4_trigger.scan_stream(&winter_f5_pcm).is_none(),
+            "+1 octave F5 note must NOT falsely trigger F4 target"
+        );
+        let hint_up = piano_f4_trigger
+            .detect_octave_mismatch(&winter_f5_pcm)
+            .expect("must diagnose +1 octave mismatch when F5 is played for F4 target");
+        assert_eq!(hint_up.octave_delta, 1);
+        assert!((hint_up.detected_freq_hz - f5).abs() < 1.0);
+
+        // 4. Reverse mismatch: expecting Piano F4 while Harp plays F3 (174.61Hz)
+        // must NOT falsely trigger, AND detect_octave_mismatch must diagnose -1 octave!
+        let harp_f3_pcm = build_pcm(f3, 0.65, 0.20, 0.08, 0.0);
+        assert!(
+            piano_f4_trigger.scan_stream(&harp_f3_pcm).is_none(),
+            "-1 octave F3 note must NOT falsely trigger F4 target"
+        );
+        let hint_down = piano_f4_trigger
+            .detect_octave_mismatch(&harp_f3_pcm)
+            .expect("must diagnose -1 octave mismatch when F3 is played for F4 target");
+        assert_eq!(hint_down.octave_delta, -1);
+        assert!((hint_down.detected_freq_hz - f3).abs() < 1.0);
     }
 }

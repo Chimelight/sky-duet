@@ -144,13 +144,16 @@ pub fn slice_and_trim_tracks(tracks: &[Track], start_ms: u64, end_ms: u64) -> (V
 }
 
 /// Recomputes anchor track & recommended recording order within the active duet clip.
+/// Unpitched percussion tracks (`GmDrum8Key` / `MelodyToDrum8Key` / unpitched `GmPercussion`)
+/// are deprioritized behind pitched tracks so they never steal the default audio-sync anchor
+/// from melody, harmony, or bass tracks (Issue #75).
 pub fn refresh_clip_anchor_order(project: &mut SkyDuetProject) -> Option<(String, u64)> {
     let (sliced, _) = slice_and_trim_tracks(
         &project.tracks,
         project.duet_clip.start_ms,
         project.duet_clip.end_ms,
     );
-    let mut order: Vec<(usize, u64, u8)> = sliced
+    let mut order: Vec<(usize, bool, u64, u8)> = sliced
         .iter()
         .enumerate()
         .filter(|(_, t)| !t.muted && !t.source_notes.is_empty())
@@ -161,23 +164,28 @@ pub fn refresh_clip_anchor_order(project: &mut SkyDuetProject) -> Option<(String
                 .map(|n| n.time_ms)
                 .min()
                 .unwrap_or(u64::MAX);
+            let is_unpitched_percussion = matches!(
+                t.mapping.mode,
+                MappingMode::GmDrum8Key | MappingMode::MelodyToDrum8Key
+            ) || (t.source_kind == SourceKind::GmPercussion
+                && t.mapping.mode != MappingMode::Pitched8Key);
             let prio = match t.role {
                 TrackRole::Melody => 0,
                 TrackRole::Harmony => 1,
-                TrackRole::Percussion => 2,
-                TrackRole::Bass => 3,
+                TrackRole::Bass => 2,
+                TrackRole::Percussion => 3,
             };
-            (idx, first, prio)
+            (idx, is_unpitched_percussion, first, prio)
         })
         .collect();
 
-    order.sort_by_key(|&(_, first, prio)| (first, prio));
+    order.sort_by_key(|&(_, is_unpitched, first, prio)| (is_unpitched, first, prio));
     for t in &mut project.tracks {
         t.is_anchor_track = false;
     }
 
     let mut anchor_info = None;
-    for (rank, (idx, first_ms, _)) in order.into_iter().enumerate() {
+    for (rank, (idx, _, first_ms, _)) in order.into_iter().enumerate() {
         project.tracks[idx].record_order = (rank + 1) as u32;
         if rank == 0 {
             project.tracks[idx].is_anchor_track = true;
@@ -1102,5 +1110,113 @@ mod tests {
         let fortune_report = map_track(&track, drum_fortune, &tuning, 120.0, 35);
         let fortune_keys: Vec<u8> = fortune_report.events.iter().map(|e| e.key_index).collect();
         assert_eq!(fortune_keys, vec![0, 1, 4, 5]);
+    }
+
+    #[test]
+    fn test_refresh_clip_anchor_order_deprioritizes_unpitched_percussion_behind_bass_and_melody() {
+        use crate::model::{DuetClip, PlayMode, ProjectMeta};
+
+        let mut project = SkyDuetProject {
+            schema_version: "1.1".to_string(),
+            meta: ProjectMeta {
+                title: "Drum Intro Song".to_string(),
+                source_type: "midi".to_string(),
+                bpm: 120.0,
+                duration_ms: 10_000,
+            },
+            play_mode: PlayMode::Duet,
+            tuning: TuningConfig {
+                target_key: 0,
+                accidental_policy: AccidentalPolicy::NearestDiatonic,
+            },
+            duet_clip: DuetClip::default_for_duration(10_000),
+            tracks: vec![
+                Track {
+                    id: "drums".to_string(),
+                    name: "Drums".to_string(),
+                    source_kind: SourceKind::GmPercussion,
+                    role: TrackRole::Percussion,
+                    record_order: 1,
+                    is_anchor_track: false,
+                    muted: false,
+                    mapping: TrackMapping {
+                        mode: MappingMode::GmDrum8Key,
+                        target_instrument_id: "drum_standard".to_string(),
+                        octave_shift: 0,
+                        lock_octave_shift: false,
+                        drum_simplify_level: Some(DrumSimplifyLevel::Full),
+                        drum_map: None,
+                        melody_to_drum_strategy: None,
+                    },
+                    source_notes: vec![SourceNote {
+                        time_ms: 0,
+                        duration_ms: 100,
+                        midi: None,
+                        gm_drum: Some(36),
+                        velocity: 100,
+                    }],
+                },
+                Track {
+                    id: "bass".to_string(),
+                    name: "Bass".to_string(),
+                    source_kind: SourceKind::Pitched,
+                    role: TrackRole::Bass,
+                    record_order: 2,
+                    is_anchor_track: false,
+                    muted: false,
+                    mapping: TrackMapping {
+                        mode: MappingMode::Melody15Key,
+                        target_instrument_id: "cello".to_string(),
+                        octave_shift: 0,
+                        lock_octave_shift: false,
+                        drum_simplify_level: None,
+                        drum_map: None,
+                        melody_to_drum_strategy: None,
+                    },
+                    source_notes: vec![SourceNote {
+                        time_ms: 500,
+                        duration_ms: 400,
+                        midi: Some(48),
+                        gm_drum: None,
+                        velocity: 90,
+                    }],
+                },
+                Track {
+                    id: "melody".to_string(),
+                    name: "Melody".to_string(),
+                    source_kind: SourceKind::Pitched,
+                    role: TrackRole::Melody,
+                    record_order: 3,
+                    is_anchor_track: false,
+                    muted: false,
+                    mapping: TrackMapping {
+                        mode: MappingMode::Melody15Key,
+                        target_instrument_id: "piano_winter".to_string(),
+                        octave_shift: 0,
+                        lock_octave_shift: false,
+                        drum_simplify_level: None,
+                        drum_map: None,
+                        melody_to_drum_strategy: None,
+                    },
+                    source_notes: vec![SourceNote {
+                        time_ms: 500,
+                        duration_ms: 400,
+                        midi: Some(72),
+                        gm_drum: None,
+                        velocity: 100,
+                    }],
+                },
+            ],
+        };
+
+        let anchor = refresh_clip_anchor_order(&mut project).expect("must select anchor");
+        // Even though drums start at t=0ms, pitched Melody (t=500ms, prio 0) must be anchor,
+        // followed by Bass (prio 2), with unpitched Drums last!
+        assert_eq!(anchor, ("melody".to_string(), 500));
+        assert!(project.tracks[2].is_anchor_track);
+        assert_eq!(project.tracks[2].record_order, 1);
+        assert_eq!(project.tracks[1].record_order, 2);
+        assert_eq!(project.tracks[0].record_order, 3);
+        assert!(!project.tracks[0].is_anchor_track);
     }
 }
