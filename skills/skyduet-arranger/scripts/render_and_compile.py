@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """
-SkyDuet Arranger — Zero-Velocity True-Sample Renderer & Compliant `.skyduet` v1.1 Compiler.
+SkyDuet Arranger — Zero-Velocity True-Sample Renderer & Pure `.skyduet` v1.2 Compiler.
 
 Key acoustic & engineering guarantees:
   1. 100% zero-velocity rendering using user local `user_samples/<inst>/key_XX.wav`
      (with valley-onset trimming for > 1.35s pre-key bleed, flat steady-state sustain loop
-     [0.12s..0.36s] with 60ms equal-power cosine crossfade, clean linear multi-tap hall reverb,
+     [0.12s..0.36s] with 60ms equal-power cosine crossfade, optional `inventory.json`
+     `acousticProfile` relative loudness calibration, clean linear multi-tap hall reverb,
      and ZERO `tanh` soft-clipping).
   2. Clean pure-Python stdlib fallback (wave/array/math) when optional numpy/soundfile/ffmpeg
      are not installed, so both scripts and unit tests run anywhere with zero external deps.
   3. Interval-aware sustain legato helper (+95ms consonant leap, +30ms m2/M2 step, -22ms re-bow).
-  4. Compliant `.skyduet` v1.1 export preserving lossless `sourceNotes`, reserving forward-compat
-     `lockOctaveShift: true` (as needed) and `maxLimitMs: 120000`, with optional `--legacy-octave-lock`
-     for pre-#74 clients.
-  5. Every output file is written atomically via `.tmp` + `os.replace`.
+  4. Pure `.skyduet` v1.2 export: `schemaVersion: "1.2"`, zero legacy `playMode`, lossless
+     `sourceNotes`, `meta.songId`/`songTitle`/`arrangementLabel`, `duetClip.sceneMode` +
+     `sharedMemoryClip`/`harmonyHallClip` dual scene slots, native `lockOctaveShift`, and
+     user `drumProfiles` from `inventory.json`.
+  5. Every output file (including optional `--inbox-dir` delivery) is written atomically via
+     `.tmp` + `os.replace` to satisfy SkyDuet's anti-half-write inbox contract.
 """
 from __future__ import annotations
 
@@ -41,15 +44,19 @@ from skyduet_common import (  # noqa: E402
     DEFAULT_LEAD_BUFFER_MS,
     DEFAULT_MAX_LIMIT_MS,
     DEFAULT_TAIL_BUFFER_MS,
+    HARMONY_HALL_MAX_LIMIT_MS,
     SCHEMA_VERSION,
     VALID_ACCIDENTAL_POLICIES,
     VALID_MAPPING_MODES,
     VALID_ROLES,
+    VALID_SCENE_MODES,
     VALID_SOURCE_KINDS,
     atomic_replace_with_retry,
     atomic_write_json,
     choose_best_octave_shift,
     load_instrument_catalog,
+    load_inventory,
+    normalize_external_song_id,
     normalize_score_input,
     read_wav_pcm_mono_stdlib,
     sanitize_ascii_id,
@@ -452,16 +459,30 @@ def add_clean_hall_reverb(mono: List[float], sr: int = DEFAULT_SR, wet: float = 
     return [x * scale for x in out_l_list], [x * scale for x in out_r_list]
 
 
-def _default_track_gain(track: Dict[str, Any]) -> float:
+def _default_track_gain(
+    track: Dict[str, Any],
+    acoustic_profile: Optional[Dict[str, Any]] = None,
+) -> float:
     if track.get("gain") is not None:
         return float(track["gain"])
     if track["is_drum"]:
-        return 0.27
-    if track["role"] == "bass":
-        return 0.28
-    if track["supports_sustain"]:
-        return 0.30
-    return 0.42
+        base = 0.27
+    elif track["role"] == "bass":
+        base = 0.28
+    elif track["supports_sustain"]:
+        base = 0.30
+    else:
+        base = 0.42
+
+    # When inventory.json provides observational `acousticProfile.referencePeakDb`, apply a
+    # bounded relative loudness factor so zero-velocity preview reflects true in-game balance
+    # between quieter and louder instruments (clamped safely to [-9 dB, +6 dB]).
+    if isinstance(acoustic_profile, dict):
+        ref_db = acoustic_profile.get("referencePeakDb")
+        if isinstance(ref_db, (int, float)) and math.isfinite(ref_db) and ref_db > -60.0:
+            delta_db = max(-9.0, min(6.0, float(ref_db) - (-14.0)))
+            return round(base * (10.0 ** (delta_db / 20.0)), 4)
+    return base
 
 
 def _find_ffmpeg() -> Optional[str]:
@@ -542,24 +563,28 @@ def transcode_preview_mp3_atomic(
 
 
 # ---------------------------------------------------------------------------
-# 3. Compliant `.skyduet` v1.1 Compiler
+# 3. Pure `.skyduet` v1.2 Compiler
 # ---------------------------------------------------------------------------
 def compile_skyduet_project(
     norm: Dict[str, Any],
     max_limit_ms: Optional[int] = None,
     legacy_octave_lock: bool = False,
+    inventory: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Compile normalized arrangement into a strictly schema-compliant `.skyduet` v1.1 dict.
-    - Preserves lossless `sourceNotes` (INV-2).
-    - Reserves `lockOctaveShift: true` on tracks requiring octave lock (zero error in current serde).
-    - Reserves `duetClip.maxLimitMs: 120000` (or explicit override).
-    - Optional `legacy_octave_lock=True` applies pre-#74 `(midi+12, octaveShift=-1)` encoding when
-      `choose_best_octave_shift` would otherwise silently hijack a locked track's octave.
+    Compile normalized arrangement into a pure `.skyduet` v1.2 dict:
+    - `schemaVersion: "1.2"` with ZERO legacy `playMode`.
+    - Preserves lossless `sourceNotes` (INV-2) and song-aggregation `meta.songId` /
+      `meta.songTitle` / `meta.artist` / `meta.arrangementLabel`.
+    - Emits `duetClip.sceneMode` and dual scene slots (`sharedMemoryClip` / `harmonyHallClip`).
+    - Emits native `lockOctaveShift: true` on octave-locked tracks; optional `legacy_octave_lock=True`
+      keeps pre-#74 `(midi+12, octaveShift=-1)` encoding only when explicitly requested.
+    - Uses `inventory.json` `drumProfiles` for drum tracks when no custom track `drumMap` is set.
     """
     tracks_out: List[Dict[str, Any]] = []
     target_key = int(norm["target_key"]) % 12
     max_end_sec = 0.0
+    inv_drum_profiles = (inventory or {}).get("drumProfiles") or {}
 
     for idx, tr in enumerate(norm["tracks"]):
         evs = tr["events"]
@@ -642,6 +667,9 @@ def compile_skyduet_project(
             mapping["drumSimplifyLevel"] = str(tr.get("drum_simplify_level") or "full")
             if tr.get("drum_map"):
                 mapping["drumMap"] = {str(k): int(v) for k, v in sorted(tr["drum_map"].items())}
+            elif tr["instrument_id"] in inv_drum_profiles and inv_drum_profiles[tr["instrument_id"]].get("gmDrumMap"):
+                inv_dmap = inv_drum_profiles[tr["instrument_id"]]["gmDrumMap"]
+                mapping["drumMap"] = {str(k): int(v) for k, v in sorted(inv_dmap.items())}
             elif tr["instrument_id"] == "drum_standard":
                 mapping["drumMap"] = {str(gm): int(key) for gm, key in sorted(CALIBRATED_GM_TO_DRUM_KEY.items())}
 
@@ -680,6 +708,25 @@ def compile_skyduet_project(
     if end_ms <= start_ms:
         end_ms = min(dur_ms, start_ms + active_win_ms) if dur_ms > 0 else active_win_ms
 
+    raw_scene_mode = str(norm.get("scene_mode") or "").strip().lower()
+    if max_limit_ms == HARMONY_HALL_MAX_LIMIT_MS and raw_scene_mode == "shared_memory":
+        scene_mode_out = "harmony_hall"
+    elif raw_scene_mode in VALID_SCENE_MODES:
+        scene_mode_out = raw_scene_mode
+    elif len(tracks_out) > 1:
+        scene_mode_out = "shared_memory" if limit_ms == DEFAULT_MAX_LIMIT_MS else (
+            "harmony_hall" if limit_ms == HARMONY_HALL_MAX_LIMIT_MS else "custom"
+        )
+    else:
+        scene_mode_out = "full_song"
+
+    shared_memory_clip = norm.get("shared_memory_clip")
+    harmony_hall_clip = norm.get("harmony_hall_clip")
+    if scene_mode_out == "shared_memory" and shared_memory_clip is None and end_ms > start_ms:
+        shared_memory_clip = {"startMs": start_ms, "endMs": end_ms}
+    elif scene_mode_out == "harmony_hall" and harmony_hall_clip is None and end_ms > start_ms:
+        harmony_hall_clip = {"startMs": start_ms, "endMs": end_ms}
+
     accidental_policy_out = (
         norm["accidental_policy"] if norm["accidental_policy"] in VALID_ACCIDENTAL_POLICIES else "nearest_diatonic"
     )
@@ -693,6 +740,17 @@ def compile_skyduet_project(
             "durationMs": dur_ms,
         }
     )
+    if norm.get("song_id"):
+        normalized_sid = normalize_external_song_id(str(norm["song_id"]))
+        if normalized_sid:
+            meta_obj["songId"] = normalized_sid
+    if norm.get("song_title"):
+        meta_obj["songTitle"] = str(norm["song_title"])
+    if norm.get("artist"):
+        meta_obj["artist"] = str(norm["artist"])
+    if norm.get("arrangement_label"):
+        meta_obj["arrangementLabel"] = str(norm["arrangement_label"])
+
     tuning_obj: Dict[str, Any] = dict(norm.get("extra_tuning_fields") or {})
     tuning_obj.update(
         {
@@ -708,22 +766,36 @@ def compile_skyduet_project(
             "tailBufferMs": tail_ms,
             "startMs": start_ms,
             "endMs": end_ms,
+            "sceneMode": scene_mode_out,
         }
     )
+    if isinstance(shared_memory_clip, dict):
+        sm_start = max(0, int(shared_memory_clip["startMs"]))
+        sm_end = max(sm_start, int(shared_memory_clip["endMs"]))
+        duet_clip_obj["sharedMemoryClip"] = {
+            "startMs": sm_start,
+            "endMs": sm_end,
+        }
+    if isinstance(harmony_hall_clip, dict):
+        hh_start = max(0, int(harmony_hall_clip["startMs"]))
+        hh_end = max(hh_start, int(harmony_hall_clip["endMs"]))
+        duet_clip_obj["harmonyHallClip"] = {
+            "startMs": hh_start,
+            "endMs": hh_end,
+        }
 
     project: Dict[str, Any] = dict(norm.get("extra_root_fields") or {})
+    project.pop("playMode", None)
+    project.pop("highlightClip", None)
     project.update(
         {
             "schemaVersion": SCHEMA_VERSION,
             "meta": meta_obj,
-            "playMode": norm["play_mode"] if norm["play_mode"] in ("solo", "duet") else "duet",
             "tuning": tuning_obj,
             "duetClip": duet_clip_obj,
             "tracks": tracks_out,
         }
     )
-    if isinstance(norm.get("highlight_clip"), dict):
-        project["highlightClip"] = norm["highlight_clip"]
     return project
 
 
@@ -736,14 +808,29 @@ def render_and_compile(
     prefix: str,
     samples_dir: Optional[Path] = None,
     instruments_path: Optional[Path] = None,
+    inventory_path: Optional[Path] = None,
+    inbox_dir: Optional[Path] = None,
     max_limit_ms: Optional[int] = None,
     legacy_octave_lock: bool = False,
     wet: float = 0.22,
     sr: int = DEFAULT_SR,
     skip_audio: bool = False,
 ) -> Dict[str, Any]:
-    catalog = load_instrument_catalog(instruments_path)
-    norm = normalize_score_input(raw, catalog)
+    resolved_inv_path = inventory_path
+    if resolved_inv_path is None and samples_dir is not None:
+        sibling_inv = Path(samples_dir).parent / "inventory.json"
+        if sibling_inv.is_file():
+            resolved_inv_path = sibling_inv
+
+    resolved_samples_dir = samples_dir
+    if resolved_samples_dir is None and resolved_inv_path is not None:
+        sibling_samples = Path(resolved_inv_path).parent / "user_samples"
+        if sibling_samples.is_dir():
+            resolved_samples_dir = sibling_samples
+
+    inventory = load_inventory(resolved_inv_path)
+    catalog = load_instrument_catalog(instruments_path, inventory_path=resolved_inv_path)
+    norm = normalize_score_input(raw, catalog, inventory=inventory)
 
     # Apply interval-aware legato for sustain tracks that request it
     for tr in norm["tracks"]:
@@ -759,15 +846,28 @@ def render_and_compile(
         norm,
         max_limit_ms=max_limit_ms,
         legacy_octave_lock=legacy_octave_lock,
+        inventory=inventory,
     )
     skyduet_path = atomic_write_json(out_root / f"{safe_prefix}.skyduet", project)
 
+    inbox_path: Optional[Path] = None
+    if inbox_dir is not None:
+        inbox_root = Path(inbox_dir)
+        inbox_root.mkdir(parents=True, exist_ok=True)
+        inbox_path = atomic_write_json(inbox_root / f"{safe_prefix}.skyduet", project)
+
     result: Dict[str, Any] = {
+        "schemaVersion": project["schemaVersion"],
         "skyduetPath": str(skyduet_path),
+        "inboxPath": str(inbox_path) if inbox_path else None,
         "title": project["meta"]["title"],
+        "songId": project["meta"].get("songId"),
+        "arrangementLabel": project["meta"].get("arrangementLabel"),
+        "sceneMode": project["duetClip"]["sceneMode"],
         "durationMs": project["meta"]["durationMs"],
         "maxLimitMs": project["duetClip"]["maxLimitMs"],
         "trackCount": len(project["tracks"]),
+        "usedInventory": inventory is not None,
         "audio": None,
     }
 
@@ -783,16 +883,18 @@ def render_and_compile(
     mix_arr = np.zeros(buf_len, dtype=np.float32) if HAS_NUMPY else None
     mix_buf: List[float] = [] if HAS_NUMPY else [0.0] * buf_len
     stem_info: Dict[str, Dict[str, Any]] = {}
+    acoustic_profiles = (inventory or {}).get("acousticProfiles") or {}
 
     for tr in active_tracks:
         bank, used_real = load_instrument_bank(
-            samples_dir=samples_dir,
+            samples_dir=resolved_samples_dir,
             instrument_id=tr["instrument_id"],
             profile=tr["profile"],
             target_key=norm["target_key"],
             sr=sr,
         )
-        gain = _default_track_gain(tr)
+        ac_prof = acoustic_profiles.get(tr["instrument_id"])
+        gain = _default_track_gain(tr, acoustic_profile=ac_prof)
         is_sus = tr["supports_sustain"]
         n_keys = len(bank)
 
@@ -828,6 +930,8 @@ def render_and_compile(
         stem_info[tr["id"]] = {
             "instrumentId": tr["instrument_id"],
             "usedRealSamples": used_real,
+            "appliedGain": gain,
+            "acousticProfileRefDb": ac_prof.get("referencePeakDb") if isinstance(ac_prof, dict) else None,
             "activeRms": rms,
         }
 
@@ -853,14 +957,16 @@ def render_and_compile(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Render zero-velocity true-sample preview and compile compliant .skyduet v1.1.")
-    parser.add_argument("--input", required=True, help="Input arranger JSON or .skyduet v1.1 file.")
+    parser = argparse.ArgumentParser(description="Render zero-velocity true-sample preview and compile pure .skyduet v1.2.")
+    parser.add_argument("--input", required=True, help="Input arranger JSON or .skyduet file.")
     parser.add_argument("--out-dir", required=True, help="Output directory for .skyduet and rendered audio.")
     parser.add_argument("--prefix", required=True, help="ASCII output filename prefix.")
     parser.add_argument("--samples-dir", help="Path to SkyDuet local user_samples directory.")
+    parser.add_argument("--inventory", help="Path to SkyDuet <data_dir>/inventory.json (loads acousticProfile & drumProfiles).")
+    parser.add_argument("--inbox-dir", help="Optional SkyDuet <data_dir>/inbox directory for atomic .tmp -> rename hot delivery.")
     parser.add_argument("--instruments", help="Optional path to data/instruments.json.")
     parser.add_argument("--max-limit-ms", type=int, default=None, help="Override duetClip.maxLimitMs (default: 120000).")
-    parser.add_argument("--legacy-octave-lock", action="store_true", help="Apply pre-#74 compatible (midi+12, octaveShift=-1) encoding for locked tracks.")
+    parser.add_argument("--legacy-octave-lock", action="store_true", help="Optional pre-#74 (midi+12, octaveShift=-1) compat encoding for locked tracks.")
     parser.add_argument("--wet", type=float, default=0.22, help="Linear hall reverb wet level (default: 0.22).")
     parser.add_argument("--sample-rate", type=int, default=DEFAULT_SR, help="Render sample rate (default: 48000).")
     parser.add_argument("--skip-audio", action="store_true", help="Only compile and atomically export .skyduet without WAV/MP3 rendering.")
@@ -873,6 +979,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         prefix=args.prefix,
         samples_dir=Path(args.samples_dir) if args.samples_dir else None,
         instruments_path=Path(args.instruments) if args.instruments else None,
+        inventory_path=Path(args.inventory) if args.inventory else None,
+        inbox_dir=Path(args.inbox_dir) if args.inbox_dir else None,
         max_limit_ms=args.max_limit_ms,
         legacy_octave_lock=args.legacy_octave_lock,
         wet=args.wet,

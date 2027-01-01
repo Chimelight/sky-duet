@@ -12,6 +12,7 @@ import {
   SOLO_MIXDOWN_TRACK_ID,
   type AppSettings,
   type ArrangementMetaUpdate,
+  type ArrangerContextPaths,
   type AudioDeviceInfo,
   type CustomRealmSpot,
   type DrumInstrumentProfile,
@@ -44,6 +45,7 @@ import {
   getActiveAnalysis,
   getActiveProjectPath,
   getAppVersion,
+  getArrangerContextPaths,
   getCustomRealmSpots,
   getDrumProfiles,
   getGithubTokenStatus,
@@ -76,6 +78,7 @@ import {
   pickCustomInstrumentIconFile,
   prepareDiagnosticIssueDraft,
   recoverOverlayWindow,
+  refreshInstrumentInventory,
   registerCustomInstrument,
   reloadActiveProjectFromDisk,
   renameSavedProject,
@@ -86,6 +89,7 @@ import {
   saveDrumProfile,
   saveGithubToken,
   saveSettings,
+  scanInboxProjects,
   setOverlayVisibility,
   splitTrack,
   startPlayback,
@@ -249,6 +253,11 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
   }, []);
 
   const [tab, setTab] = useState<NavTab>("library");
+  const [refreshingLibrary, setRefreshingLibrary] = useState(false);
+  const inboxScanInFlightRef = useRef(false);
+  const lastAutoInboxScanAtRef = useRef(0);
+  const inboxScanTimerRef = useRef<number | null>(null);
+  const prevTabRef = useRef<NavTab>("library");
   const [instruments, setInstruments] = useState<InstrumentProfile[]>([]);
   const [customInstrumentIcons, setCustomInstrumentIcons] = useState<
     Record<string, string>
@@ -519,6 +528,97 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     []
   );
 
+  const runInboxScan = useCallback(
+    async (manual: boolean) => {
+      if (isOverlayWindow) return;
+      if (!isTauriRuntime()) {
+        if (manual) {
+          showToast(tRef.current("toast.tauriRequiredCore"));
+        }
+        return;
+      }
+      if (inboxScanInFlightRef.current) return;
+      inboxScanInFlightRef.current = true;
+      if (manual) {
+        setRefreshingLibrary(true);
+      }
+      try {
+        const res = await scanInboxProjects();
+        const imported = res?.importedCount ?? 0;
+        const failed = res?.failedCount ?? 0;
+        if (res && Array.isArray(res.projects) && (manual || imported > 0)) {
+          setSavedProjects(res.projects);
+        }
+        if (imported > 0 && failed > 0) {
+          showToast(
+            tRef.current("toast.inboxImportedWithFailed", { imported, failed })
+          );
+        } else if (imported > 0) {
+          showToast(tRef.current("toast.inboxImported", { count: imported }));
+        } else if (failed > 0) {
+          showToast(tRef.current("toast.inboxFailedOnly", { count: failed }));
+        } else if (manual) {
+          showToast(tRef.current("toast.libraryRefreshed"));
+        }
+      } catch (e) {
+        if (manual) {
+          showToast(
+            tRef.current("toast.libraryRefreshFailed", {
+              error: formatError(e),
+            })
+          );
+        }
+      } finally {
+        lastAutoInboxScanAtRef.current = Date.now();
+        inboxScanInFlightRef.current = false;
+        if (manual) {
+          setRefreshingLibrary(false);
+        }
+      }
+    },
+    [formatError, isOverlayWindow, showToast]
+  );
+
+  const scheduleAutoInboxScan = useCallback(() => {
+    if (isOverlayWindow || !isTauriRuntime()) return;
+    if (inboxScanInFlightRef.current) return;
+    const now = Date.now();
+    if (now - lastAutoInboxScanAtRef.current < 1500) return;
+    if (inboxScanTimerRef.current !== null) {
+      window.clearTimeout(inboxScanTimerRef.current);
+      inboxScanTimerRef.current = null;
+    }
+    inboxScanTimerRef.current = window.setTimeout(() => {
+      inboxScanTimerRef.current = null;
+      void runInboxScan(false);
+    }, 250);
+  }, [isOverlayWindow, runInboxScan]);
+
+  // Debounced single-shot inbox scan on main window focus (zero polling, INV-4 / INV-5)
+  useEffect(() => {
+    if (isOverlayWindow || !isTauriRuntime()) return;
+    const handleWindowFocus = () => {
+      scheduleAutoInboxScan();
+    };
+    window.addEventListener("focus", handleWindowFocus);
+    return () => {
+      window.removeEventListener("focus", handleWindowFocus);
+      if (inboxScanTimerRef.current !== null) {
+        window.clearTimeout(inboxScanTimerRef.current);
+        inboxScanTimerRef.current = null;
+      }
+    };
+  }, [isOverlayWindow, scheduleAutoInboxScan]);
+
+  // Debounced single-shot inbox scan when switching back to Library tab
+  useEffect(() => {
+    const prev = prevTabRef.current;
+    prevTabRef.current = tab;
+    if (prev !== "library" && tab === "library") {
+      scheduleAutoInboxScan();
+    }
+  }, [tab, scheduleAutoInboxScan]);
+
   // Bootstrap data from Rust Tauri backend (both main & standalone overlay windows)
   useEffect(() => {
     let cancelled = false;
@@ -618,6 +718,8 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
           setGithubTokenStatus(ghStatus);
           setAppVersion(version);
           setSettingsLoaded(true);
+          // One-shot startup inbox scan (non-blocking, zero polling)
+          void runInboxScan(false);
         }
       } catch (e) {
         if (!cancelled) {
@@ -629,7 +731,7 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     return () => {
       cancelled = true;
     };
-  }, [isOverlayWindow, showToast, formatError]);
+  }, [isOverlayWindow, showToast, formatError, runInboxScan]);
 
   // Silent startup update check (2500ms after initial settings load)
   useEffect(() => {
@@ -1409,6 +1511,55 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     showToast(t("toast.feedbackSubmitted", { number: result.number }));
   };
 
+  const handleCopyArrangerContext = useCallback(
+    async (cachedPaths: ArrangerContextPaths | null) => {
+      if (!isTauriRuntime()) {
+        showToast(tRef.current("toast.tauriRequiredCore"));
+        return;
+      }
+      try {
+        const paths = cachedPaths ?? (await getArrangerContextPaths());
+        const snippet = [
+          `data_dir: ${paths.dataDir}`,
+          `inventory.json: ${paths.inventoryPath}`,
+          `inbox/: ${paths.inboxDir}`,
+          `skill_guide: ${paths.skillGuideUrl}`,
+        ].join("\n");
+        await navigator.clipboard.writeText(snippet);
+        showToast(tRef.current("toast.arrangerContextCopied"));
+      } catch (e) {
+        showToast(
+          tRef.current("toast.arrangerContextCopyFailed", {
+            error: formatError(e),
+          })
+        );
+      }
+    },
+    [formatError, showToast]
+  );
+
+  const handleRefreshInventory = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      showToast(tRef.current("toast.tauriRequiredCore"));
+      return;
+    }
+    try {
+      const inv = await refreshInstrumentInventory();
+      showToast(
+        tRef.current("toast.inventoryRefreshed", {
+          total: inv?.instruments?.length ?? 0,
+          sampled: inv?.sampledCount ?? 0,
+        })
+      );
+    } catch (e) {
+      showToast(
+        tRef.current("toast.inventoryRefreshFailed", {
+          error: formatError(e),
+        })
+      );
+    }
+  }, [formatError, showToast]);
+
   const handleUploadInstrumentIcon = useCallback(
     async (
       instrumentId: string,
@@ -2138,7 +2289,9 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             instruments={instruments}
             customInstrumentIcons={customInstrumentIcons}
             loading={loading}
+            refreshing={refreshingLibrary}
             isRunningAsAdmin={runningAsAdmin}
+            onRefreshLibrary={() => runInboxScan(true)}
             onImportFile={handleImportFile}
             onImportNative={
               isTauriRuntime() ? handlePickAndImportScore : undefined
@@ -2315,6 +2468,8 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
             onSaveGithubToken={handleSaveGithubToken}
             onOpenFeedback={() => setFeedbackModalOpen(true)}
             onCopyDiagnosticSummary={handleCopyDiagnosticSummary}
+            onCopyArrangerContext={handleCopyArrangerContext}
+            onRefreshInventory={handleRefreshInventory}
             appVersion={appVersion}
             updateInfo={updateInfo}
             updateChecking={updateChecking}

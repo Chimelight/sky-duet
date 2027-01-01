@@ -1,23 +1,37 @@
 use crate::driver::PlatformError;
+use crate::sampler::InstrumentAcousticProfile;
 use serde::{Deserialize, Serialize};
 use skyduet_core::instruments::{
     default_gm_drum_map, default_gm_drum_map_for_instrument, InstrumentRegistry,
 };
-use skyduet_core::model::{SkyDuetProject, KEY_NAMES};
-use std::collections::BTreeMap;
+use skyduet_core::model::{
+    InstrumentArchetype, InstrumentProfile, SkyDuetProject, KEY_NAMES, SUPPORTED_SCHEMA_VERSIONS,
+};
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
 pub const MAX_PROJECT_TITLE_CHARS: usize = 120;
 pub const MAX_ARRANGEMENT_LABEL_CHARS: usize = 60;
 pub const MAX_SAFE_ID_CHARS: usize = 128;
+pub const INVENTORY_SCHEMA_VERSION: &str = "1.0";
+pub const MAX_INBOX_SKYDUET_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
+pub const INBOX_STABLE_MTIME_MS: u64 = 1_000;
+pub const MAX_INBOX_TRACKS: usize = 64;
+pub const MAX_INBOX_NOTES_PER_TRACK: usize = 100_000;
+pub const MAX_INBOX_TOTAL_NOTES: usize = 250_000;
+pub const MAX_INBOX_TIME_MS: u64 = 3_600_000;
+pub const MAX_INBOX_DURATION_MS: u64 = 600_000;
+pub const DEFAULT_SKILL_GUIDE_URL: &str =
+    "https://github.com/Chimelight/sky-duet/blob/main/skills/skyduet-arranger/SKILL.md";
 static PROJECT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(1);
+static FAILED_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 struct TempFileCleanup<'a> {
     path: &'a Path,
@@ -1303,6 +1317,780 @@ impl ProjectStore {
     pub fn export_project_json(&self, project: &SkyDuetProject) -> Result<String, PlatformError> {
         Ok(serde_json::to_string_pretty(project)?)
     }
+
+    pub fn inbox_dir(&self) -> PathBuf {
+        self.data_dir.join("inbox")
+    }
+
+    pub fn ensure_inbox_dir(&self) -> Result<PathBuf, PlatformError> {
+        let dir = self.inbox_dir();
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    /// Scans `<data_dir>/inbox/*.skyduet` once (zero daemon threads / zero polling) using the
+    /// default 1000ms mtime stability window for half-write protection.
+    pub fn scan_inbox(&self) -> Result<InboxScanSummary, PlatformError> {
+        self.scan_inbox_with_stability(Duration::from_millis(INBOX_STABLE_MTIME_MS))
+    }
+
+    /// Scans `<data_dir>/inbox/*.skyduet` with an explicit mtime stability window:
+    /// - Skips `.tmp`, `.part`, hidden dotfiles, and non-`.skyduet` files.
+    /// - Enforces the 16 MiB size cap, valid `.skyduet` schema/range rules, and safe ASCII IDs.
+    /// - Preserves original Chinese `meta.title` / `songTitle` / `arrangementLabel` and groups by `songId`.
+    /// - Never deletes unparseable files: fresh files stay pending; stale corrupted/oversized files
+    ///   (`mtime` age >= `stability_window`) are moved to `inbox/failed/` with a `.error.txt` sidecar.
+    pub fn scan_inbox_with_stability(
+        &self,
+        stability_window: Duration,
+    ) -> Result<InboxScanSummary, PlatformError> {
+        let inbox_dir = self.inbox_dir();
+        if !inbox_dir.is_dir() {
+            let projects = self.list_projects()?;
+            return Ok(InboxScanSummary {
+                projects,
+                ..Default::default()
+            });
+        }
+
+        let mut entries: Vec<PathBuf> = match fs::read_dir(&inbox_dir) {
+            Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
+            Err(err) => {
+                let logger = AppLogger::new(&self.data_dir);
+                logger.warn(&format!(
+                    "ProjectStore::scan_inbox failed to read inbox: {}",
+                    err
+                ));
+                let projects = self.list_projects()?;
+                return Ok(InboxScanSummary {
+                    projects,
+                    ..Default::default()
+                });
+            }
+        };
+        entries.sort();
+
+        let mut summary = InboxScanSummary::default();
+        let mut logs: Vec<(&'static str, String)> = Vec::new();
+
+        for path in entries {
+            if !path.is_file() {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if is_ignored_inbox_filename(file_name) {
+                continue;
+            }
+            let is_skyduet = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("skyduet"));
+            if !is_skyduet {
+                continue;
+            }
+
+            let Ok(meta) = fs::metadata(&path) else {
+                summary.pending_count += 1;
+                continue;
+            };
+            let stable = is_file_mtime_stable(&meta, stability_window);
+            let file_len = meta.len();
+
+            if file_len == 0 {
+                if stable {
+                    match move_inbox_file_to_failed(&inbox_dir, &path, "empty .skyduet file") {
+                        Ok(failed_name) => {
+                            summary.failed_count += 1;
+                            summary.failed_files.push(failed_name.clone());
+                            logs.push((
+                                "WARN",
+                                format!(
+                                    "Inbox: 空文件 '{}' 已移入 inbox/failed/{}",
+                                    file_name, failed_name
+                                ),
+                            ));
+                        }
+                        Err(err) => {
+                            summary.pending_count += 1;
+                            logs.push((
+                                "WARN",
+                                format!(
+                                    "Inbox: 移动空文件 '{}' 失败（原文件已保留）: {}",
+                                    file_name, err
+                                ),
+                            ));
+                        }
+                    }
+                } else {
+                    summary.pending_count += 1;
+                }
+                continue;
+            }
+
+            if file_len > MAX_INBOX_SKYDUET_BYTES {
+                let reason = format!(
+                    "file size {} bytes exceeds 16 MiB ({} bytes) inbox limit",
+                    file_len, MAX_INBOX_SKYDUET_BYTES
+                );
+                if stable {
+                    match move_inbox_file_to_failed(&inbox_dir, &path, &reason) {
+                        Ok(failed_name) => {
+                            summary.failed_count += 1;
+                            summary.failed_files.push(failed_name.clone());
+                            logs.push((
+                                "WARN",
+                                format!(
+                                    "Inbox: 超大文件 '{}' ({} bytes) 已拦截并移入 inbox/failed/{}",
+                                    file_name, file_len, failed_name
+                                ),
+                            ));
+                        }
+                        Err(err) => {
+                            summary.pending_count += 1;
+                            logs.push((
+                                "WARN",
+                                format!(
+                                    "Inbox: 移动超大文件 '{}' 失败（原文件已保留）: {}",
+                                    file_name, err
+                                ),
+                            ));
+                        }
+                    }
+                } else {
+                    summary.pending_count += 1;
+                }
+                continue;
+            }
+
+            // Bounded read (MAX_INBOX_SKYDUET_BYTES + 1) to protect against TOCTOU file growth.
+            let bytes = match read_bounded_bytes(&path, MAX_INBOX_SKYDUET_BYTES) {
+                Ok(Some(b)) => b,
+                Ok(None) => {
+                    let reason = format!(
+                        "file grew beyond 16 MiB ({} bytes) inbox limit during read",
+                        MAX_INBOX_SKYDUET_BYTES
+                    );
+                    if stable {
+                        match move_inbox_file_to_failed(&inbox_dir, &path, &reason) {
+                            Ok(failed_name) => {
+                                summary.failed_count += 1;
+                                summary.failed_files.push(failed_name);
+                            }
+                            Err(_) => {
+                                summary.pending_count += 1;
+                            }
+                        }
+                    } else {
+                        summary.pending_count += 1;
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    // File may still be exclusively locked by writer; leave untouched for next scan.
+                    summary.pending_count += 1;
+                    continue;
+                }
+            };
+
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Untitled");
+
+            let parsed_project = match parse_and_prepare_inbox_project(&bytes, stem) {
+                Ok(project) => project,
+                Err(reason) => {
+                    if stable {
+                        match move_inbox_file_to_failed(&inbox_dir, &path, &reason) {
+                            Ok(failed_name) => {
+                                summary.failed_count += 1;
+                                summary.failed_files.push(failed_name.clone());
+                                logs.push((
+                                    "WARN",
+                                    format!(
+                                        "Inbox: 损坏或非法文件 '{}' 已移入 inbox/failed/{}（原因: {}）",
+                                        file_name, failed_name, reason
+                                    ),
+                                ));
+                            }
+                            Err(err) => {
+                                summary.pending_count += 1;
+                                logs.push((
+                                    "WARN",
+                                    format!(
+                                        "Inbox: 移动失败文件 '{}' 异常（原文件已保留）: {}",
+                                        file_name, err
+                                    ),
+                                ));
+                            }
+                        }
+                    } else {
+                        summary.pending_count += 1;
+                    }
+                    continue;
+                }
+            };
+
+            match self.commit_inbox_project(&path, stem, parsed_project) {
+                Ok(saved_meta) => {
+                    logs.push((
+                        "INFO",
+                        format!(
+                            "Inbox: 成功热入库 '{}' -> id='{}' (songId='{}', title='{}')",
+                            file_name, saved_meta.id, saved_meta.song_id, saved_meta.title
+                        ),
+                    ));
+                    summary.imported_count += 1;
+                    summary.imported_projects.push(saved_meta);
+                }
+                Err(err) => {
+                    summary.pending_count += 1;
+                    logs.push((
+                        "WARN",
+                        format!(
+                            "Inbox: 写入工程 '{}' 到曲库失败（原文件已保留）: {}",
+                            file_name, err
+                        ),
+                    ));
+                }
+            }
+        }
+
+        if !logs.is_empty() {
+            let logger = AppLogger::new(&self.data_dir);
+            for (level, msg) in logs {
+                logger.log(level, &msg);
+            }
+        }
+
+        summary.projects = self.list_projects()?;
+        Ok(summary)
+    }
+
+    fn commit_inbox_project(
+        &self,
+        inbox_path: &Path,
+        stem: &str,
+        mut project: SkyDuetProject,
+    ) -> Result<SavedProjectMeta, PlatformError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|e| PlatformError::Storage(e.to_string()))?;
+        fs::create_dir_all(&self.projects_dir)?;
+
+        let mut index = self.read_index_unlocked();
+        let original_index_projects = index.projects.clone();
+        let indexed_ids: HashSet<String> = index.projects.iter().map(|m| m.id.clone()).collect();
+
+        let safe_id = if validate_project_id(stem).is_ok()
+            && !indexed_ids.contains(stem)
+            && !self.raw_project_file_path(stem).exists()
+        {
+            stem.to_string()
+        } else {
+            self.allocate_unique_project_id_unlocked(&indexed_ids)
+        };
+
+        let resolved_song_id = Self::resolve_song_id_for_project(&safe_id, &project);
+        project.meta.song_id = Some(resolved_song_id.clone());
+
+        let proj_path = self.raw_project_file_path(&safe_id);
+        let proj_json = serde_json::to_string_pretty(&project)?;
+        write_file_atomic(&proj_path, proj_json.as_bytes())?;
+
+        let key_name = KEY_NAMES
+            .get((project.tuning.target_key as usize) % KEY_NAMES.len())
+            .copied()
+            .unwrap_or("C");
+        let inherited_favorite = index
+            .projects
+            .iter()
+            .any(|m| Self::effective_meta_song_id(m) == resolved_song_id && m.favorite);
+
+        let saved_meta = Self::build_saved_meta(
+            &safe_id,
+            &project,
+            key_name,
+            inherited_favorite,
+            now_epoch_ms(),
+        );
+        index.projects.push(saved_meta.clone());
+        Self::sort_metas(&mut index.projects);
+
+        if let Err(err) = self.write_index_unlocked(&index) {
+            let _ = fs::remove_file(&proj_path);
+            return Err(err);
+        }
+
+        if let Err(err) = fs::remove_file(inbox_path) {
+            let _ = fs::remove_file(&proj_path);
+            let rollback_index = ProjectIndexFile {
+                projects: original_index_projects,
+            };
+            let _ = self.write_index_unlocked(&rollback_index);
+            return Err(PlatformError::Io(err));
+        }
+
+        Ok(saved_meta)
+    }
+}
+
+/// Summary returned by a single-shot `inbox/` hot-import scan.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxScanSummary {
+    pub imported_count: usize,
+    pub imported_projects: Vec<SavedProjectMeta>,
+    pub failed_count: usize,
+    pub failed_files: Vec<String>,
+    pub pending_count: usize,
+    pub projects: Vec<SavedProjectMeta>,
+}
+
+/// Machine-readable instrument entry exported to `<data_dir>/inventory.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct InventoryInstrumentEntry {
+    pub id: String,
+    pub name: String,
+    pub name_zh: String,
+    pub name_en: String,
+    pub archetype: InstrumentArchetype,
+    pub key_count: u8,
+    pub supports_sustain: bool,
+    pub base_octave: u8,
+    pub min_midi_c: u8,
+    pub max_midi_c: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_pitches_c: Option<Vec<u8>>,
+    pub is_custom: bool,
+    pub sampled: bool,
+    #[serde(default)]
+    pub acoustic_profile: Option<InstrumentAcousticProfile>,
+}
+
+/// Machine-readable local instrument inventory exported atomically to `<data_dir>/inventory.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstrumentInventory {
+    pub schema_version: String,
+    pub exported_at_ms: u64,
+    pub sampled_count: usize,
+    pub instruments: Vec<InventoryInstrumentEntry>,
+    pub drum_profiles: BTreeMap<String, DrumInstrumentProfile>,
+}
+
+/// Local context paths surfaced in Settings Developer Mode for external arranger workflows.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ArrangerContextPaths {
+    pub data_dir: String,
+    pub inventory_path: String,
+    pub inbox_dir: String,
+    pub samples_dir: String,
+    pub skill_guide_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SampleManifestAcousticHeader {
+    #[serde(default)]
+    acoustic_profile: Option<InstrumentAcousticProfile>,
+}
+
+fn read_sample_manifest_status(
+    samples_dir: &Path,
+    instrument_id: &str,
+) -> (bool, Option<InstrumentAcousticProfile>) {
+    if validate_instrument_id(instrument_id).is_err() {
+        return (false, None);
+    }
+    let manifest_path = samples_dir.join(instrument_id).join("manifest.json");
+    if !manifest_path.is_file() {
+        return (false, None);
+    }
+    let acoustic_profile = fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<SampleManifestAcousticHeader>(&raw).ok())
+        .and_then(|header| header.acoustic_profile);
+    (true, acoustic_profile)
+}
+
+/// Builds the full local instrument inventory (built-in + custom instruments, sampled status,
+/// observational `acousticProfile` from `user_samples/<id>/manifest.json`, and `drumProfiles`)
+/// and writes it atomically to `<data_dir>/inventory.json`.
+pub fn build_and_write_inventory_atomic(
+    data_dir: &Path,
+    instruments: &[InstrumentProfile],
+    custom_ids: &HashSet<String>,
+    drum_profiles: BTreeMap<String, DrumInstrumentProfile>,
+) -> Result<InstrumentInventory, PlatformError> {
+    let samples_dir = data_dir.join("user_samples");
+    let mut entries = Vec::with_capacity(instruments.len());
+    let mut sampled_count = 0usize;
+
+    for inst in instruments {
+        let (sampled, acoustic_profile) = read_sample_manifest_status(&samples_dir, &inst.id);
+        if sampled {
+            sampled_count += 1;
+        }
+        let display_name = if !inst.name_zh.trim().is_empty() {
+            inst.name_zh.clone()
+        } else {
+            inst.name_en.clone()
+        };
+        entries.push(InventoryInstrumentEntry {
+            id: inst.id.clone(),
+            name: display_name,
+            name_zh: inst.name_zh.clone(),
+            name_en: inst.name_en.clone(),
+            archetype: inst.archetype,
+            key_count: inst.key_count,
+            supports_sustain: inst.supports_sustain,
+            base_octave: inst.base_octave,
+            min_midi_c: inst.min_midi_c,
+            max_midi_c: inst.max_midi_c,
+            custom_pitches_c: inst.custom_pitches_c.clone(),
+            is_custom: custom_ids.contains(&inst.id),
+            sampled,
+            acoustic_profile,
+        });
+    }
+
+    let inventory = InstrumentInventory {
+        schema_version: INVENTORY_SCHEMA_VERSION.to_string(),
+        exported_at_ms: now_epoch_ms(),
+        sampled_count,
+        instruments: entries,
+        drum_profiles,
+    };
+
+    let json = serde_json::to_string_pretty(&inventory)?;
+    write_file_atomic(&data_dir.join("inventory.json"), json.as_bytes())?;
+    Ok(inventory)
+}
+
+/// Validates structural and numeric bounds for a parsed `.skyduet` project (used by `inbox/`
+/// hot import and disk reload guards).
+pub fn validate_skyduet_project(project: &SkyDuetProject) -> Result<(), String> {
+    let ver = project.schema_version.trim();
+    if ver.is_empty() {
+        return Err("missing schemaVersion field".to_string());
+    }
+    if !SUPPORTED_SCHEMA_VERSIONS.contains(&ver) {
+        return Err(format!(
+            "unsupported schemaVersion '{}' (supported: 1.0 / 1.1 / 1.2)",
+            ver
+        ));
+    }
+    if !project.meta.bpm.is_finite() || !(1.0..=999.0).contains(&project.meta.bpm) {
+        return Err(format!(
+            "invalid meta.bpm {} (expected finite value in 1.0..=999.0)",
+            project.meta.bpm
+        ));
+    }
+    if project.tuning.target_key > 11 {
+        return Err(format!(
+            "invalid tuning.targetKey {} (expected 0..=11)",
+            project.tuning.target_key
+        ));
+    }
+    if project.duet_clip.max_limit_ms > MAX_INBOX_TIME_MS {
+        return Err(format!(
+            "invalid duetClip.maxLimitMs {} (exceeds max {})",
+            project.duet_clip.max_limit_ms, MAX_INBOX_TIME_MS
+        ));
+    }
+    if project.duet_clip.lead_buffer_ms > MAX_INBOX_TIME_MS
+        || project.duet_clip.tail_buffer_ms > MAX_INBOX_TIME_MS
+    {
+        return Err(format!(
+            "invalid duetClip buffer (lead={}ms, tail={}ms exceeds max {}ms)",
+            project.duet_clip.lead_buffer_ms, project.duet_clip.tail_buffer_ms, MAX_INBOX_TIME_MS
+        ));
+    }
+    if project.duet_clip.end_ms > 0 && project.duet_clip.start_ms > project.duet_clip.end_ms {
+        return Err(format!(
+            "invalid duetClip range: startMs ({}) > endMs ({})",
+            project.duet_clip.start_ms, project.duet_clip.end_ms
+        ));
+    }
+    if project.duet_clip.end_ms > MAX_INBOX_TIME_MS {
+        return Err(format!(
+            "invalid duetClip.endMs {} (exceeds max {})",
+            project.duet_clip.end_ms, MAX_INBOX_TIME_MS
+        ));
+    }
+    for (slot_name, slot_opt) in [
+        ("sharedMemoryClip", project.duet_clip.shared_memory_clip),
+        ("harmonyHallClip", project.duet_clip.harmony_hall_clip),
+    ] {
+        if let Some(slot) = slot_opt {
+            if slot.start_ms > slot.end_ms {
+                return Err(format!(
+                    "invalid duetClip.{}: startMs ({}) > endMs ({})",
+                    slot_name, slot.start_ms, slot.end_ms
+                ));
+            }
+            if slot.end_ms > MAX_INBOX_TIME_MS {
+                return Err(format!(
+                    "invalid duetClip.{}.endMs {} (exceeds max {})",
+                    slot_name, slot.end_ms, MAX_INBOX_TIME_MS
+                ));
+            }
+        }
+    }
+    if project.tracks.is_empty() {
+        return Err("project contains zero tracks".to_string());
+    }
+    if project.tracks.len() > MAX_INBOX_TRACKS {
+        return Err(format!(
+            "track count {} exceeds limit ({})",
+            project.tracks.len(),
+            MAX_INBOX_TRACKS
+        ));
+    }
+
+    let mut total_notes = 0usize;
+    for (idx, track) in project.tracks.iter().enumerate() {
+        if track.mapping.target_instrument_id.trim().is_empty() {
+            return Err(format!("track[{}] has empty targetInstrumentId", idx));
+        }
+        if !(-6..=6).contains(&track.mapping.octave_shift) {
+            return Err(format!(
+                "track[{}] octaveShift {} out of range (-6..=6)",
+                idx, track.mapping.octave_shift
+            ));
+        }
+        if let Some(ref dmap) = track.mapping.drum_map {
+            for (&gm, &pad) in dmap {
+                if gm > 127 || pad > 7 {
+                    return Err(format!(
+                        "track[{}] drumMap entry ({} -> {}) out of range (gm 0..=127, pad 0..=7)",
+                        idx, gm, pad
+                    ));
+                }
+            }
+        }
+        if track.source_notes.len() > MAX_INBOX_NOTES_PER_TRACK {
+            return Err(format!(
+                "track[{}] note count {} exceeds per-track limit ({})",
+                idx,
+                track.source_notes.len(),
+                MAX_INBOX_NOTES_PER_TRACK
+            ));
+        }
+        total_notes = total_notes.saturating_add(track.source_notes.len());
+        if total_notes > MAX_INBOX_TOTAL_NOTES {
+            return Err(format!(
+                "total note count exceeds limit ({})",
+                MAX_INBOX_TOTAL_NOTES
+            ));
+        }
+        for (n_idx, note) in track.source_notes.iter().enumerate() {
+            if let Some(m) = note.midi {
+                if m > 127 {
+                    return Err(format!(
+                        "track[{}].sourceNotes[{}] midi {} out of range (0..=127)",
+                        idx, n_idx, m
+                    ));
+                }
+            }
+            if let Some(g) = note.gm_drum {
+                if g > 127 {
+                    return Err(format!(
+                        "track[{}].sourceNotes[{}] gmDrum {} out of range (0..=127)",
+                        idx, n_idx, g
+                    ));
+                }
+            }
+            if note.velocity > 127 {
+                return Err(format!(
+                    "track[{}].sourceNotes[{}] velocity {} out of range (0..=127)",
+                    idx, n_idx, note.velocity
+                ));
+            }
+            if note.time_ms > MAX_INBOX_TIME_MS {
+                return Err(format!(
+                    "track[{}].sourceNotes[{}] timeMs {} exceeds max {}",
+                    idx, n_idx, note.time_ms, MAX_INBOX_TIME_MS
+                ));
+            }
+            if note.duration_ms > MAX_INBOX_DURATION_MS {
+                return Err(format!(
+                    "track[{}].sourceNotes[{}] durationMs {} exceeds max {}",
+                    idx, n_idx, note.duration_ms, MAX_INBOX_DURATION_MS
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Normalizes an external `meta.songId` into a safe ASCII song ID.
+/// Valid ASCII IDs are preserved verbatim; non-ASCII / space-containing IDs are mapped
+/// deterministically to `song_<prefix>_<hash16>` so sibling arrangements still group together.
+pub fn normalize_external_song_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if validate_song_id(trimmed).is_ok() {
+        return Some(trimmed.to_string());
+    }
+    let mut ascii_prefix = String::new();
+    let mut prev_sep = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() {
+            ascii_prefix.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if (ch == '_' || ch == '-' || ch.is_whitespace())
+            && !ascii_prefix.is_empty()
+            && !prev_sep
+        {
+            ascii_prefix.push('_');
+            prev_sep = true;
+        }
+        if ascii_prefix.len() >= 24 {
+            break;
+        }
+    }
+    let cleaned_prefix = ascii_prefix.trim_matches(['_', '-']);
+    let hash = fnv1a_64(trimmed.as_bytes());
+    let candidate = if cleaned_prefix.is_empty() {
+        format!("song_{:016x}", hash)
+    } else {
+        format!("song_{}_{:016x}", cleaned_prefix, hash)
+    };
+    Some(candidate)
+}
+
+fn is_ignored_inbox_filename(file_name: &str) -> bool {
+    if file_name.starts_with('.') {
+        return true;
+    }
+    let lower = file_name.to_ascii_lowercase();
+    lower.ends_with(".tmp") || lower.ends_with(".part")
+}
+
+fn is_file_mtime_stable(meta: &fs::Metadata, stability_window: Duration) -> bool {
+    if stability_window.is_zero() {
+        return true;
+    }
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    match SystemTime::now().duration_since(modified) {
+        Ok(age) => age >= stability_window,
+        Err(_) => false,
+    }
+}
+
+fn read_bounded_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Ok(None);
+    }
+    Ok(Some(buf))
+}
+
+fn parse_and_prepare_inbox_project(bytes: &[u8], stem: &str) -> Result<SkyDuetProject, String> {
+    let raw = std::str::from_utf8(bytes).map_err(|e| format!("invalid UTF-8: {}", e))?;
+    let mut project = serde_json::from_str::<SkyDuetProject>(raw)
+        .map_err(|e| format!("JSON parse error: {}", e))?;
+    validate_skyduet_project(&project)?;
+
+    // Preserve original Chinese title/songTitle/arrangementLabel while ensuring safe lengths.
+    if project.meta.title.trim().is_empty() {
+        project.meta.title =
+            normalize_project_title(stem).unwrap_or_else(|_| "Untitled".to_string());
+    } else {
+        project.meta.title =
+            normalize_project_title(&project.meta.title).map_err(|e| e.to_string())?;
+    }
+
+    if let Some(ref raw_song_title) = project.meta.song_title {
+        project.meta.song_title = normalize_optional_label(
+            Some(raw_song_title.as_str()),
+            MAX_PROJECT_TITLE_CHARS,
+            "songTitle",
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    if let Some(ref raw_label) = project.meta.arrangement_label {
+        project.meta.arrangement_label = normalize_optional_label(
+            Some(raw_label.as_str()),
+            MAX_ARRANGEMENT_LABEL_CHARS,
+            "arrangementLabel",
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    if let Some(ref raw_song_id) = project.meta.song_id {
+        project.meta.song_id = normalize_external_song_id(raw_song_id);
+    }
+
+    Ok(project)
+}
+
+fn move_inbox_file_to_failed(
+    inbox_dir: &Path,
+    src: &Path,
+    reason: &str,
+) -> std::io::Result<String> {
+    let failed_dir = inbox_dir.join("failed");
+    fs::create_dir_all(&failed_dir)?;
+
+    let orig_name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("corrupted.skyduet");
+
+    let mut dst_name = orig_name.to_string();
+    let mut dst_path = failed_dir.join(&dst_name);
+    if dst_path.exists() {
+        let stem = Path::new(orig_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("corrupted");
+        let ext = Path::new(orig_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("skyduet");
+        let seq = FAILED_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        dst_name = format!("{}_{}_{}.{}", stem, now_epoch_ms(), seq, ext);
+        dst_path = failed_dir.join(&dst_name);
+    }
+
+    fs::rename(src, &dst_path)?;
+
+    let err_path = failed_dir.join(format!("{}.error.txt", dst_name));
+    let err_content = format!(
+        "Timestamp: {}\nFile: {}\nError: {}\n",
+        format_utc_timestamp(now_epoch_ms()),
+        orig_name,
+        reason
+    );
+    let _ = write_file_atomic(&err_path, err_content.as_bytes());
+    Ok(dst_name)
 }
 
 /// Independent 8-key percussion pad labels and GM drum mapping profile per drum instrument.
@@ -3054,6 +3842,406 @@ mod tests {
         assert_eq!(after_del_one[0].id, "arr_duet");
         let after_del_last = store.delete_project("arr_duet").unwrap();
         assert!(after_del_last.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_valid_inbox_project(
+        title: &str,
+        song_id: Option<&str>,
+        song_title: Option<&str>,
+        arrangement_label: Option<&str>,
+    ) -> SkyDuetProject {
+        use skyduet_core::model::{
+            ClipSceneMode, MappingMode, SourceKind, SourceNote, Track, TrackMapping, TrackRole,
+        };
+        SkyDuetProject {
+            schema_version: SCHEMA_VERSION.to_string(),
+            meta: ProjectMeta {
+                title: title.to_string(),
+                source_type: "midi".to_string(),
+                bpm: 96.0,
+                duration_ms: 12_000,
+                song_id: song_id.map(String::from),
+                song_title: song_title.map(String::from),
+                artist: Some("Sky".to_string()),
+                arrangement_label: arrangement_label.map(String::from),
+            },
+            tuning: TuningConfig {
+                target_key: 8,
+                accidental_policy: AccidentalPolicy::NearestDiatonic,
+            },
+            duet_clip: DuetClip {
+                scene_mode: Some(ClipSceneMode::SharedMemory),
+                ..DuetClip::default_for_duration(12_000)
+            },
+            tracks: vec![Track {
+                id: "track_piano".to_string(),
+                name: "钢琴主旋律".to_string(),
+                source_kind: SourceKind::Pitched,
+                role: TrackRole::Melody,
+                record_order: 1,
+                is_anchor_track: true,
+                muted: false,
+                mapping: TrackMapping {
+                    mode: MappingMode::Melody15Key,
+                    target_instrument_id: "piano_standard".to_string(),
+                    octave_shift: 0,
+                    lock_octave_shift: true,
+                    drum_simplify_level: None,
+                    drum_map: None,
+                    melody_to_drum_strategy: None,
+                },
+                source_notes: vec![
+                    SourceNote {
+                        time_ms: 200,
+                        duration_ms: 600,
+                        midi: Some(68),
+                        gm_drum: None,
+                        velocity: 100,
+                    },
+                    SourceNote {
+                        time_ms: 900,
+                        duration_ms: 500,
+                        midi: Some(72),
+                        gm_drum: None,
+                        velocity: 100,
+                    },
+                ],
+            }],
+        }
+    }
+
+    #[test]
+    fn test_issue_79_inventory_atomic_export_includes_custom_acoustics_and_drums() {
+        let dir = unique_tmp_dir("issue79_inventory");
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut reg = InstrumentRegistry::load_embedded().unwrap();
+        let custom_profile = InstrumentProfile {
+            id: "custom_starlight_bell".to_string(),
+            name_zh: "星光风铃".to_string(),
+            name_en: "Starlight Bell".to_string(),
+            archetype: InstrumentArchetype::Pitched8Key,
+            key_count: 8,
+            base_octave: 4,
+            min_midi_c: 60,
+            max_midi_c: 72,
+            custom_pitches_c: Some(vec![60, 62, 64, 65, 67, 69, 71, 72]),
+            supports_sustain: false,
+            recommended_roles: vec!["melody".to_string()],
+            synth_timbre: "bell".to_string(),
+            verified_on_steam: false,
+            icon_asset: None,
+        };
+        reg.register_custom(custom_profile);
+
+        // Seed sampled manifest with acousticProfile for piano_standard
+        let piano_dir = dir.join("user_samples/piano_standard");
+        fs::create_dir_all(&piano_dir).unwrap();
+        fs::write(
+            piano_dir.join("manifest.json"),
+            serde_json::json!({
+                "instrumentId": "piano_standard",
+                "keyCount": 15,
+                "acousticProfile": {
+                    "referencePeakDb": -11.4,
+                    "keys": [
+                        {
+                            "keyIndex": 0,
+                            "rawPeakDb": -11.4,
+                            "attackMs": 12.0,
+                            "decay20dbMs": 680.0,
+                            "sustainMidDipDb": -2.5
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Seed sampled manifest WITHOUT acousticProfile (or malformed) for violin_triumph -> must not error
+        let violin_dir = dir.join("user_samples/violin_triumph");
+        fs::create_dir_all(&violin_dir).unwrap();
+        fs::write(violin_dir.join("manifest.json"), "{ invalid json").unwrap();
+
+        let drum_store = DrumProfileStore::new(&dir);
+        let drum_profiles = drum_store.load_profiles().unwrap();
+        let all_instruments: Vec<InstrumentProfile> = reg.list().into_iter().cloned().collect();
+        let custom_ids: HashSet<String> =
+            reg.list_custom_only().into_iter().map(|p| p.id).collect();
+
+        let inv =
+            build_and_write_inventory_atomic(&dir, &all_instruments, &custom_ids, drum_profiles)
+                .unwrap();
+
+        assert_eq!(inv.schema_version, INVENTORY_SCHEMA_VERSION);
+        assert_eq!(inv.sampled_count, 2);
+        assert!(inv.drum_profiles.contains_key("drum_standard"));
+        assert_eq!(
+            inv.drum_profiles["drum_standard"].gm_drum_map.get(&38),
+            Some(&3)
+        );
+
+        let piano = inv
+            .instruments
+            .iter()
+            .find(|i| i.id == "piano_standard")
+            .unwrap();
+        assert!(piano.sampled);
+        assert!(!piano.is_custom);
+        let ac = piano.acoustic_profile.as_ref().unwrap();
+        assert!((ac.reference_peak_db - (-11.4)).abs() < 0.01);
+        assert_eq!(ac.keys.len(), 1);
+        assert_eq!(ac.keys[0].attack_ms, Some(12.0));
+        assert_eq!(ac.keys[0].decay_20db_ms, Some(680.0));
+        assert_eq!(ac.keys[0].sustain_mid_dip_db, Some(-2.5));
+
+        let violin = inv
+            .instruments
+            .iter()
+            .find(|i| i.id == "violin_triumph")
+            .unwrap();
+        assert!(violin.sampled);
+        assert!(violin.acoustic_profile.is_none());
+
+        let custom = inv
+            .instruments
+            .iter()
+            .find(|i| i.id == "custom_starlight_bell")
+            .unwrap();
+        assert!(custom.is_custom);
+        assert!(!custom.sampled);
+        assert_eq!(
+            custom.custom_pitches_c.as_deref(),
+            Some(&[60, 62, 64, 65, 67, 69, 71, 72][..])
+        );
+        assert!(custom.acoustic_profile.is_none());
+
+        // Verify inventory.json was written atomically with explicit null acousticProfile when missing
+        let raw_json = fs::read_to_string(dir.join("inventory.json")).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        let custom_val = val["instruments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "custom_starlight_bell")
+            .unwrap();
+        assert!(custom_val.get("acousticProfile").is_some());
+        assert!(custom_val["acousticProfile"].is_null());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_issue_79_inbox_hot_import_grouping_non_ascii_and_half_write_protection() {
+        let dir = unique_tmp_dir("issue79_inbox");
+        let store = ProjectStore::new(&dir);
+        let inbox = store.ensure_inbox_dir().unwrap();
+
+        // 1. Two valid arrangements (one ASCII filename, one Chinese filename) sharing the same songId
+        let p1 = make_valid_inbox_project(
+            "软糖",
+            Some("song_ruantang"),
+            Some("软糖"),
+            Some("动态合奏版"),
+        );
+        let p2 = make_valid_inbox_project(
+            "软糖 (音乐厅)",
+            Some("song_ruantang"),
+            Some("软糖"),
+            Some("音乐厅 60s"),
+        );
+        write_file_atomic(
+            &inbox.join("ruantang_duet.skyduet"),
+            serde_json::to_string_pretty(&p1).unwrap().as_bytes(),
+        )
+        .unwrap();
+        write_file_atomic(
+            &inbox.join("软糖_音乐厅版.skyduet"),
+            serde_json::to_string_pretty(&p2).unwrap().as_bytes(),
+        )
+        .unwrap();
+
+        // 2. Temp files (.tmp, .part, dotfile) must be ignored and untouched
+        fs::write(inbox.join("writing.skyduet.tmp"), b"{partial").unwrap();
+        fs::write(inbox.join("stream.skyduet.part"), b"{partial").unwrap();
+        fs::write(inbox.join(".hidden.skyduet"), b"{partial").unwrap();
+
+        // 3. Fresh broken JSON (simulating external half-write) must NOT be deleted or moved yet
+        let half_path = inbox.join("half_written.skyduet");
+        fs::write(&half_path, b"{\"schemaVersion\":\"1.2\",\"meta\":").unwrap();
+
+        // Run with default 1000ms stability window
+        let res1 = store.scan_inbox().unwrap();
+        assert_eq!(res1.imported_count, 2);
+        assert_eq!(res1.failed_count, 0);
+        assert_eq!(res1.pending_count, 1);
+        assert_eq!(res1.projects.len(), 2);
+
+        // Both valid inbox files were removed after atomic commit
+        assert!(!inbox.join("ruantang_duet.skyduet").exists());
+        assert!(!inbox.join("软糖_音乐厅版.skyduet").exists());
+
+        // Temp files and fresh half-written file are still intact in inbox/
+        assert!(inbox.join("writing.skyduet.tmp").is_file());
+        assert!(inbox.join("stream.skyduet.part").is_file());
+        assert!(inbox.join(".hidden.skyduet").is_file());
+        assert!(half_path.is_file());
+        assert!(!inbox.join("failed").exists());
+
+        // Both imported projects share song_id == "song_ruantang" and preserve Chinese titles/labels
+        assert!(res1.projects.iter().all(|m| m.song_id == "song_ruantang"));
+        assert!(res1.projects.iter().all(|m| m.song_title == "软糖"));
+        assert!(res1
+            .projects
+            .iter()
+            .all(|m| validate_project_id(&m.id).is_ok()));
+        let labels: HashSet<Option<&str>> = res1
+            .projects
+            .iter()
+            .map(|m| m.arrangement_label.as_deref())
+            .collect();
+        assert!(labels.contains(&Some("动态合奏版")));
+        assert!(labels.contains(&Some("音乐厅 60s")));
+
+        // 4. Stale corrupted file (stability_window = 0ms) moves to inbox/failed/ with .error.txt
+        let res2 = store.scan_inbox_with_stability(Duration::ZERO).unwrap();
+        assert_eq!(res2.imported_count, 0);
+        assert_eq!(res2.failed_count, 1);
+        assert_eq!(res2.failed_files, vec!["half_written.skyduet".to_string()]);
+        assert!(!half_path.exists());
+        assert!(inbox.join("failed/half_written.skyduet").is_file());
+        let err_txt =
+            fs::read_to_string(inbox.join("failed/half_written.skyduet.error.txt")).unwrap();
+        assert!(err_txt.contains("JSON parse error"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_issue_79_inbox_rejects_oversize_and_out_of_range_and_normalizes_chinese_song_id() {
+        let dir = unique_tmp_dir("issue79_inbox_guards");
+        let store = ProjectStore::new(&dir);
+        let inbox = store.ensure_inbox_dir().unwrap();
+
+        // 1. Oversize file (> 16 MiB) must be intercepted and quarantined when stable
+        let big_path = inbox.join("too_big.skyduet");
+        {
+            let f = fs::File::create(&big_path).unwrap();
+            f.set_len(MAX_INBOX_SKYDUET_BYTES + 1024).unwrap();
+        }
+
+        // 2. Out-of-range BPM / MIDI file must be rejected
+        let mut bad_bpm = make_valid_inbox_project("Bad BPM", None, None, None);
+        bad_bpm.meta.bpm = 0.0;
+        write_file_atomic(
+            &inbox.join("bad_bpm.skyduet"),
+            serde_json::to_string(&bad_bpm).unwrap().as_bytes(),
+        )
+        .unwrap();
+
+        // 3. Two files with identical Chinese songId normalize deterministically to same ASCII songId
+        let cn1 =
+            make_valid_inbox_project("晴天", Some("周杰伦 晴天"), Some("晴天"), Some("钢琴独奏"));
+        let cn2 =
+            make_valid_inbox_project("晴天", Some("周杰伦 晴天"), Some("晴天"), Some("合奏版"));
+        write_file_atomic(
+            &inbox.join("晴天_独奏.skyduet"),
+            serde_json::to_string(&cn1).unwrap().as_bytes(),
+        )
+        .unwrap();
+        write_file_atomic(
+            &inbox.join("晴天_合奏.skyduet"),
+            serde_json::to_string(&cn2).unwrap().as_bytes(),
+        )
+        .unwrap();
+
+        let res = store.scan_inbox_with_stability(Duration::ZERO).unwrap();
+        assert_eq!(res.imported_count, 2);
+        assert_eq!(res.failed_count, 2);
+        assert!(inbox.join("failed/too_big.skyduet").is_file());
+        assert!(inbox.join("failed/too_big.skyduet.error.txt").is_file());
+        assert!(inbox.join("failed/bad_bpm.skyduet").is_file());
+        assert!(inbox.join("failed/bad_bpm.skyduet.error.txt").is_file());
+
+        // Both Chinese-songId files grouped under the exact same valid ASCII songId
+        assert_eq!(res.projects.len(), 2);
+        assert_eq!(res.projects[0].song_id, res.projects[1].song_id);
+        assert!(validate_song_id(&res.projects[0].song_id).is_ok());
+        assert_eq!(res.projects[0].song_title, "晴天");
+
+        // 4. Distinct Chinese songIds stay distinct (never collapse)
+        let other_song_id = normalize_external_song_id("林俊杰 江南").unwrap();
+        assert_ne!(res.projects[0].song_id, other_song_id);
+
+        // 5. Additional validation guards: midi > 127, velocity > 127, octaveShift out of range,
+        // drumMap pad > 7, unsupported schemaVersion, empty tracks, inverted dual scene slot
+        let mut bad_midi = make_valid_inbox_project("Bad Midi", None, None, None);
+        bad_midi.tracks[0].source_notes[0].midi = Some(128);
+        assert!(validate_skyduet_project(&bad_midi).is_err());
+
+        let mut bad_vel = make_valid_inbox_project("Bad Vel", None, None, None);
+        bad_vel.tracks[0].source_notes[0].velocity = 200;
+        assert!(validate_skyduet_project(&bad_vel).is_err());
+
+        let mut bad_oct = make_valid_inbox_project("Bad Oct", None, None, None);
+        bad_oct.tracks[0].mapping.octave_shift = 9;
+        assert!(validate_skyduet_project(&bad_oct).is_err());
+
+        let mut bad_drum = make_valid_inbox_project("Bad Drum", None, None, None);
+        bad_drum.tracks[0].mapping.drum_map = Some(BTreeMap::from([(36u8, 8u8)]));
+        assert!(validate_skyduet_project(&bad_drum).is_err());
+
+        let mut bad_ver = make_valid_inbox_project("Bad Ver", None, None, None);
+        bad_ver.schema_version = "9.9".to_string();
+        assert!(validate_skyduet_project(&bad_ver).is_err());
+
+        let mut empty_tracks = make_valid_inbox_project("Empty Tracks", None, None, None);
+        empty_tracks.tracks.clear();
+        assert!(validate_skyduet_project(&empty_tracks).is_err());
+
+        let mut bad_slot = make_valid_inbox_project("Bad Slot", None, None, None);
+        bad_slot.duet_clip.harmony_hall_clip = Some(skyduet_core::model::ClipRange {
+            start_ms: 50_000,
+            end_ms: 20_000,
+        });
+        assert!(validate_skyduet_project(&bad_slot).is_err());
+
+        // 6. inbox/failed/ collision renaming preserves earlier failed file
+        fs::write(inbox.join("bad_bpm.skyduet"), b"{ second corrupt").unwrap();
+        let res_collision = store.scan_inbox_with_stability(Duration::ZERO).unwrap();
+        assert_eq!(res_collision.failed_count, 1);
+        assert_ne!(res_collision.failed_files[0], "bad_bpm.skyduet");
+        assert!(inbox.join("failed/bad_bpm.skyduet").is_file());
+        assert!(inbox
+            .join("failed")
+            .join(&res_collision.failed_files[0])
+            .is_file());
+        assert!(inbox
+            .join("failed")
+            .join(format!("{}.error.txt", res_collision.failed_files[0]))
+            .is_file());
+
+        // 7. Inbox ASCII filename colliding with an existing project ID allocates unique ID without overwriting
+        let existing = make_valid_inbox_project("Original User Edit", Some("song_dup"), None, None);
+        store
+            .save_project(Some("dup_stem"), &existing, "Ab")
+            .unwrap();
+        let incoming = make_valid_inbox_project("Incoming Version", Some("song_dup"), None, None);
+        write_file_atomic(
+            &inbox.join("dup_stem.skyduet"),
+            serde_json::to_string(&incoming).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let res_dup = store.scan_inbox_with_stability(Duration::ZERO).unwrap();
+        assert_eq!(res_dup.imported_count, 1);
+        assert_ne!(res_dup.imported_projects[0].id, "dup_stem");
+        assert_eq!(
+            store.load_project("dup_stem").unwrap().meta.title,
+            "Original User Edit"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

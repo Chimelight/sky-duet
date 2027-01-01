@@ -241,6 +241,102 @@ class InspectScoreTests(unittest.TestCase):
         report = ins.inspect_score_dict(score, self.catalog)
         self.assertAlmostEqual(report["softHotspots"]["polishDiagnostics"]["bass"]["accidentalRatio"], 0.5, places=3)
 
+    def test_v12_inspect_reads_inventory_acoustics_and_respects_native_lock_octave_shift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            inv_path = Path(tmp) / "inventory.json"
+            inv_path.write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": "1.0",
+                        "instruments": [
+                            {
+                                "id": "contrabass",
+                                "name": "低音提琴",
+                                "archetype": "melody_15key_nonsustain",
+                                "keyCount": 15,
+                                "supportsSustain": False,
+                                "baseOctave": 1,
+                                "minMidiC": 24,
+                                "maxMidiC": 48,
+                                "sampled": True,
+                                "acousticProfile": {
+                                    "referencePeakDb": -15.2,
+                                    "keys": [
+                                        {
+                                            "keyIndex": 0,
+                                            "rawPeakDb": -15.2,
+                                            "attackMs": 22.0,
+                                            "decay20dbMs": 740.0,
+                                        }
+                                    ],
+                                },
+                            }
+                        ],
+                        "drumProfiles": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            from skyduet_common import load_inventory
+
+            inv = load_inventory(inv_path)
+            score = {
+                "schemaVersion": "1.2",
+                "meta": {
+                    "title": "低音锁定 v1.2",
+                    "songId": "song_bass_lock",
+                    "songTitle": "低音锁定 v1.2",
+                    "arrangementLabel": "低音独奏",
+                    "sourceType": "midi",
+                    "bpm": 84.0,
+                    "durationMs": 4000,
+                },
+                "tuning": {"targetKey": 8, "accidentalPolicy": "nearest_diatonic"},
+                "duetClip": {
+                    "maxLimitMs": 120000,
+                    "leadBufferMs": 2000,
+                    "tailBufferMs": 3000,
+                    "startMs": 0,
+                    "endMs": 4000,
+                    "sceneMode": "shared_memory",
+                    "sharedMemoryClip": {"startMs": 0, "endMs": 4000},
+                    "harmonyHallClip": {"startMs": 0, "endMs": 3000},
+                },
+                "tracks": [
+                    {
+                        "id": "bass",
+                        "name": "Contrabass",
+                        "sourceKind": "pitched",
+                        "role": "bass",
+                        "recordOrder": 1,
+                        "isAnchorTrack": True,
+                        "muted": False,
+                        "mapping": {
+                            "mode": "melody_15key",
+                            "targetInstrumentId": "contrabass",
+                            "octaveShift": 0,
+                            "lockOctaveShift": True,
+                        },
+                        "sourceNotes": [
+                            {"timeMs": 200, "durationMs": 1000, "midi": 32, "velocity": 100},
+                            {"timeMs": 1200, "durationMs": 1000, "midi": 36, "velocity": 100},
+                        ],
+                    }
+                ],
+            }
+            report = ins.inspect_score_dict(score, self.catalog, inventory=inv)
+            self.assertTrue(report["hardFloorChecks"]["schemaValid"])
+            self.assertEqual(report["meta"]["inputFormat"], "skyduet_v1.2")
+            self.assertEqual(report["meta"]["sceneMode"], "shared_memory")
+            self.assertEqual(report["meta"]["songId"], "song_bass_lock")
+            self.assertFalse(report["meta"]["legacyPlayModePresent"])
+            # Native lockOctaveShift: true eliminates octave hijack risk
+            self.assertEqual(report["softHotspots"]["octaveHijackRisks"], [])
+            # Observational acoustic summary surfaced from inventory.json
+            ac_summary = report["softHotspots"]["inventoryAcousticSummary"]["bass"]
+            self.assertAlmostEqual(ac_summary["referencePeakDb"], -15.2, places=2)
+            self.assertAlmostEqual(ac_summary["medianAttackMs"], 22.0, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()

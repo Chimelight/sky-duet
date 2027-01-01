@@ -6,7 +6,7 @@ Extracts musical reference anchors (BPM, beat/bar grid, 12-major-key candidates,
 bar chord estimates, bar relative energy, upper-voice melody contour with rest-after
 beats, and recommended 120s Shared Memory / 60s Harmony Hall windows) from:
   1. Standard MIDI Files (.mid / .midi) — pure Python stdlib parser
-  2. Existing .skyduet v1.1 project JSON — pure Python stdlib
+  2. Existing .skyduet (v1.0 / v1.1 / v1.2) project JSON — pure Python stdlib
   3. Cached upstream MIR JSON (beat_info / chord_info / vocal_notes) — pure Python stdlib
   4. Audio files (.wav / .mp3 / .flac) — uses optional librosa+numpy when installed,
      with a pure-Python stdlib PCM WAV fallback when optional packages are absent.

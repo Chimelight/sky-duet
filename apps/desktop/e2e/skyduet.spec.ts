@@ -380,6 +380,55 @@ async function installMockTauriRuntime(
             ];
           case "list_saved_projects":
             return savedProjects;
+          case "scan_inbox_projects": {
+            const w = window as unknown as {
+              __MOCK_INBOX_QUEUE__?: Array<Record<string, unknown>>;
+              __MOCK_INBOX_FAILED__?: string[];
+              __MOCK_INBOX_ERROR__?: string | null;
+            };
+            if (w.__MOCK_INBOX_ERROR__) {
+              const msg = w.__MOCK_INBOX_ERROR__;
+              w.__MOCK_INBOX_ERROR__ = null;
+              throw new Error(msg);
+            }
+            const queued = Array.isArray(w.__MOCK_INBOX_QUEUE__)
+              ? w.__MOCK_INBOX_QUEUE__.splice(0)
+              : [];
+            const failed = Array.isArray(w.__MOCK_INBOX_FAILED__)
+              ? w.__MOCK_INBOX_FAILED__.splice(0)
+              : [];
+            for (const item of queued) {
+              const id = String(item.id ?? `inbox_${Date.now()}`);
+              if (!savedProjects.some((p) => p.id === id)) {
+                savedProjects.unshift(item);
+              }
+            }
+            return {
+              importedCount: queued.length,
+              importedProjects: queued,
+              failedCount: failed.length,
+              failedFiles: failed,
+              pendingCount: 0,
+              projects: JSON.parse(JSON.stringify(savedProjects)),
+            };
+          }
+          case "get_arranger_context_paths":
+            return {
+              dataDir: "%APPDATA%/com.chimelight.skyduet",
+              inventoryPath: "%APPDATA%/com.chimelight.skyduet/inventory.json",
+              inboxDir: "%APPDATA%/com.chimelight.skyduet/inbox",
+              samplesDir: "%APPDATA%/com.chimelight.skyduet/user_samples",
+              skillGuideUrl:
+                "https://github.com/Chimelight/sky-duet/blob/main/skills/skyduet-arranger/SKILL.md",
+            };
+          case "refresh_instrument_inventory":
+            return {
+              schemaVersion: "1.0",
+              exportedAtMs: Date.now(),
+              sampledCount: 1,
+              instruments: [],
+              drumProfiles: {},
+            };
           case "get_drum_profiles":
             return {};
           case "get_custom_realm_spots":
@@ -1151,6 +1200,13 @@ test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-13)", () => {
         ).__MOCK_IPC_COUNTS__["get_playback_snapshot"] ?? 0
     );
     expect(mainIdleSnapshotCalls).toBe(0);
+    const mainIdleInboxScanCalls = await page.evaluate(
+      () =>
+        (
+          window as unknown as { __MOCK_IPC_COUNTS__: Record<string, number> }
+        ).__MOCK_IPC_COUNTS__["scan_inbox_projects"] ?? 0
+    );
+    expect(mainIdleInboxScanCalls).toBe(0);
 
     // 2. Settings opacity slider drag: 0 list_custom_instrument_icons calls
     await page.getByTestId("nav-settings-btn").click();
@@ -1675,6 +1731,142 @@ test.describe("SkyDuet Desktop UI E2E (E2E-1 ~ E2E-13)", () => {
     await expect(page.getByTestId("studio-arrangement-select")).toHaveValue(
       "demo_f_major"
     );
+
+    assertZeroErrors(errors);
+  });
+
+  test("E2E-16 (#79): library refresh scans inbox with zero idle polling and settings developer toolbox exposes arranger context bridge", async ({
+    page,
+  }) => {
+    const errors = attachZeroErrorGuards(page);
+    await installMockTauriRuntime(page);
+
+    await page.goto("/");
+    const refreshBtn = page.getByTestId("library-refresh-btn");
+    await expect(refreshBtn).toBeVisible();
+
+    // Queue an external inbox project and trigger manual Library refresh
+    await page.evaluate(() => {
+      (
+        window as unknown as {
+          __MOCK_INBOX_QUEUE__?: Array<Record<string, unknown>>;
+        }
+      ).__MOCK_INBOX_QUEUE__ = [
+        {
+          id: "inbox_ruantang_v12",
+          title: "软糖",
+          songId: "song_ruantang",
+          songTitle: "软糖",
+          arrangementLabel: "动态合奏版",
+          primaryInstruments: ["piano_standard", "violin_triumph"],
+          sourceType: "midi",
+          durationMs: 112000,
+          trackCount: 2,
+          bestKeyName: "Ab",
+          favorite: false,
+          updatedAtMs: Date.now(),
+        },
+      ];
+    });
+
+    await refreshBtn.click();
+    await expect(page.getByTestId("app-toast")).toContainText("已自动入库 1 首");
+    await expect(page.getByText("软糖")).toBeVisible();
+    await expect(page.getByText("动态合奏版")).toBeVisible();
+
+    // Failed inbox file triggers warning toast (inbox/failed/)
+    await page.evaluate(() => {
+      (
+        window as unknown as { __MOCK_INBOX_FAILED__?: string[] }
+      ).__MOCK_INBOX_FAILED__ = ["corrupted.skyduet"];
+    });
+    await refreshBtn.click();
+    await expect(page.getByTestId("app-toast")).toContainText("inbox/failed/");
+
+    // Error during manual scan recovers button spinner & surfaces error toast
+    await page.evaluate(() => {
+      (
+        window as unknown as { __MOCK_INBOX_ERROR__?: string | null }
+      ).__MOCK_INBOX_ERROR__ = "Simulated inbox read error";
+    });
+    await refreshBtn.click();
+    await expect(page.getByTestId("app-toast")).toContainText(
+      "Simulated inbox read error"
+    );
+    await expect(refreshBtn).toBeEnabled();
+    await expect(refreshBtn.locator("svg.animate-spin")).toHaveCount(0);
+
+    // Debounced window focus scan picks up newly delivered arrangement automatically
+    await page.waitForTimeout(1600);
+    await page.evaluate(() => {
+      (
+        window as unknown as {
+          __MOCK_INBOX_QUEUE__?: Array<Record<string, unknown>>;
+        }
+      ).__MOCK_INBOX_QUEUE__ = [
+        {
+          id: "inbox_focus_song",
+          title: "晨岛微光",
+          songId: "song_isle_glow",
+          songTitle: "晨岛微光",
+          arrangementLabel: "钢琴独奏",
+          primaryInstruments: ["piano_standard"],
+          sourceType: "midi",
+          durationMs: 65000,
+          trackCount: 1,
+          bestKeyName: "C",
+          favorite: false,
+          updatedAtMs: Date.now(),
+        },
+      ];
+      window.dispatchEvent(new Event("focus"));
+    });
+    await expect(page.getByText("晨岛微光")).toBeVisible();
+
+    // Normal mode hides developer arranger bridge (NG-4)
+    await page.getByTestId("nav-settings-btn").click();
+    await expect(page.getByTestId("developer-arranger-bridge")).toHaveCount(0);
+
+    // Enable Developer Mode -> reveals arranger context paths, copy context, inventory refresh, and Skill guide
+    await page.getByTestId("developer-mode-toggle").click();
+    const bridgeCard = page.getByTestId("developer-arranger-bridge");
+    await expect(bridgeCard).toBeVisible();
+    await expect(bridgeCard).toContainText("inventory.json");
+    await expect(bridgeCard).toContainText("inbox");
+
+    await page.evaluate(() => {
+      const store = { copied: "" };
+      (window as unknown as { __MOCK_CLIPBOARD__?: { copied: string } }).__MOCK_CLIPBOARD__ = store;
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: async (txt: string) => {
+            store.copied = txt;
+          },
+        },
+      });
+    });
+    await page.getByTestId("copy-arranger-context-btn").click();
+    await expect(page.getByTestId("app-toast")).toContainText("编曲上下文路径");
+    const copiedContext = await page.evaluate(
+      () =>
+        (window as unknown as { __MOCK_CLIPBOARD__?: { copied: string } })
+          .__MOCK_CLIPBOARD__?.copied ?? ""
+    );
+    expect(copiedContext).toContain("inventory.json");
+    expect(copiedContext).toContain("inbox");
+
+    await page.getByTestId("refresh-inventory-btn").click();
+    await expect(page.getByTestId("app-toast")).toContainText("inventory.json");
+
+    await page.getByTestId("open-skill-guide-btn").click();
+    const openExternalCount = await page.evaluate(
+      () =>
+        (
+          window as unknown as { __MOCK_IPC_COUNTS__: Record<string, number> }
+        ).__MOCK_IPC_COUNTS__["open_external_url"] ?? 0
+    );
+    expect(openExternalCount).toBeGreaterThanOrEqual(1);
 
     assertZeroErrors(errors);
   });

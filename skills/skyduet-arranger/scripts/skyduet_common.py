@@ -12,7 +12,8 @@ import wave
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-SCHEMA_VERSION = "1.1"
+SCHEMA_VERSION = "1.2"
+SUPPORTED_SCHEMA_VERSIONS: Tuple[str, ...] = ("1.0", "1.1", "1.2")
 
 MAJOR_SCALE_OFFSETS_15: Tuple[int, ...] = (0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23, 24)
 MAJOR_PITCH_CLASSES: Tuple[int, ...] = (0, 2, 4, 5, 7, 9, 11)
@@ -21,7 +22,8 @@ KEY_NAMES: Tuple[str, ...] = ("C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "
 VALID_MAPPING_MODES = ("melody_15key", "pitched_8key", "gm_drum_8key", "melody_to_drum_8key")
 VALID_ROLES = ("melody", "harmony", "bass", "percussion")
 VALID_SOURCE_KINDS = ("pitched", "gm_percussion")
-VALID_PLAY_MODES = ("solo", "duet")
+VALID_SCENE_MODES = ("full_song", "shared_memory", "harmony_hall", "custom")
+VALID_PLAY_MODES = ("solo", "duet")  # Legacy v1.0/v1.1 read-time migration only
 VALID_ACCIDENTAL_POLICIES = ("nearest_diatonic", "skip", "highlight_only")
 
 DEFAULT_MAX_LIMIT_MS = 120_000
@@ -144,6 +146,58 @@ FALLBACK_INSTRUMENTS: Dict[str, Dict[str, Any]] = {
 }
 
 _ASCII_ID_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+_VALID_SONG_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_WIN_RESERVED_DEVICES = frozenset(
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    }
+)
+
+
+def _is_windows_reserved_device_name(name: str) -> bool:
+    base = name.rstrip(" .").split(".", 1)[0].upper()
+    return base in _WIN_RESERVED_DEVICES
+
+
+def _fnv1a_64(data: bytes) -> int:
+    h = 0xCBF29CE484222325
+    for b in data:
+        h ^= b
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def normalize_external_song_id(raw: str) -> Optional[str]:
+    """
+    Mirror of `crates/skyduet-platform/src/storage.rs::normalize_external_song_id`.
+    Preserves valid non-reserved ASCII IDs (`[A-Za-z0-9_-]{1,128}`) verbatim; deterministically
+    maps Chinese / non-ASCII / space-containing IDs via FNV-1a 64-bit hash to
+    `song_<prefix>_<hash16>` (or `song_<hash16>`) so distinct songs never collide while
+    sibling arrangements sharing the same Chinese `songId` group together.
+    """
+    trimmed = str(raw or "").strip()
+    if not trimmed:
+        return None
+    if _VALID_SONG_ID_RE.match(trimmed) and not _is_windows_reserved_device_name(trimmed):
+        return trimmed
+    ascii_prefix: List[str] = []
+    prev_sep = False
+    for ch in trimmed:
+        if ch.isascii() and ch.isalnum():
+            ascii_prefix.append(ch.lower())
+            prev_sep = False
+        elif (ch in ("_", "-") or ch.isspace()) and ascii_prefix and not prev_sep:
+            ascii_prefix.append("_")
+            prev_sep = True
+        if len(ascii_prefix) >= 24:
+            break
+    cleaned_prefix = "".join(ascii_prefix).strip("_-")
+    digest = _fnv1a_64(trimmed.encode("utf-8"))
+    if not cleaned_prefix:
+        return f"song_{digest:016x}"
+    return f"song_{cleaned_prefix}_{digest:016x}"
 
 
 def atomic_replace_with_retry(
@@ -258,19 +312,50 @@ def find_repo_instruments_json() -> Optional[Path]:
     return None
 
 
-def load_instrument_catalog(instruments_path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
-    """Load built-in instrument profiles from `data/instruments.json`, with safe fallback."""
+def load_instrument_catalog(
+    instruments_path: Optional[Path] = None,
+    inventory_path: Optional[Path] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Load built-in instrument profiles from `data/instruments.json` and merge any custom instruments from `inventory.json`."""
+    catalog: Dict[str, Dict[str, Any]] = {}
     path = instruments_path or find_repo_instruments_json()
     if path and Path(path).is_file():
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         entries = data.get("instruments", []) if isinstance(data, dict) else data
-        catalog: Dict[str, Dict[str, Any]] = {}
         for item in entries:
             if isinstance(item, dict) and item.get("id"):
-                catalog[str(item["id"])] = item
-        if catalog:
-            return catalog
-    return {k: dict(v) for k, v in FALLBACK_INSTRUMENTS.items()}
+                catalog[str(item["id"])] = dict(item)
+    if not catalog:
+        catalog = {k: dict(v) for k, v in FALLBACK_INSTRUMENTS.items()}
+
+    inv = load_inventory(inventory_path) if inventory_path else None
+    if inv:
+        for inst_id, item in inv["instrumentsById"].items():
+            existing = catalog.get(inst_id, {})
+            merged = dict(existing)
+            for field in (
+                "id",
+                "name",
+                "nameZh",
+                "nameEn",
+                "archetype",
+                "keyCount",
+                "baseOctave",
+                "minMidiC",
+                "maxMidiC",
+                "customPitchesC",
+                "supportsSustain",
+                "isCustom",
+                "sampled",
+                "acousticProfile",
+            ):
+                if field in item and item[field] is not None:
+                    merged[field] = item[field]
+            merged.setdefault("id", inst_id)
+            merged.setdefault("nameZh", item.get("name") or inst_id)
+            merged.setdefault("nameEn", item.get("name") or inst_id)
+            catalog[inst_id] = merged
+    return catalog
 
 
 def resolve_instrument(catalog: Dict[str, Dict[str, Any]], instrument_id: str) -> Dict[str, Any]:
@@ -293,29 +378,90 @@ def resolve_instrument(catalog: Dict[str, Dict[str, Any]], instrument_id: str) -
     }
 
 
-def load_inventory_ids(inventory_path: Optional[Path]) -> Optional[set[str]]:
-    """Read owned/sampled instrument IDs from `inventory.json` if provided."""
+def load_inventory(inventory_path: Optional[Path]) -> Optional[Dict[str, Any]]:
+    """
+    Parse `<data_dir>/inventory.json` exported by SkyDuet desktop client, returning:
+      - `instrumentsById`: canonical_id -> full entry dict
+      - `sampledIds`: set of sampled/owned canonical IDs
+      - `availableIds`: set of all registered canonical IDs
+      - `acousticProfiles`: canonical_id -> observational `acousticProfile` dict (if present)
+      - `drumProfiles`: canonical_id -> `{instrumentId, padLabels, gmDrumMap: Dict[int, int]}`
+    """
     if not inventory_path or not Path(inventory_path).is_file():
         return None
     raw = json.loads(Path(inventory_path).read_text(encoding="utf-8"))
-    ids: set[str] = set()
+    instruments_by_id: Dict[str, Dict[str, Any]] = {}
+    sampled_ids: set[str] = set()
+    available_ids: set[str] = set()
+    acoustic_profiles: Dict[str, Dict[str, Any]] = {}
+    drum_profiles: Dict[str, Dict[str, Any]] = {}
+
     if isinstance(raw, dict):
         items = raw.get("instruments") or raw.get("sampledInstruments") or raw.get("ownedInstruments") or []
     elif isinstance(raw, list):
         items = raw
     else:
         items = []
+
     for item in items:
         if isinstance(item, str):
-            ids.add(LEGACY_INSTRUMENT_ALIASES.get(item, item))
+            cid = LEGACY_INSTRUMENT_ALIASES.get(item, item)
+            available_ids.add(cid)
+            sampled_ids.add(cid)
+            instruments_by_id[cid] = {"id": cid, "sampled": True}
         elif isinstance(item, dict) and item.get("id"):
-            sampled = item.get("sampled")
-            owned = item.get("owned")
-            if sampled is False and owned is not True:
+            cid = LEGACY_INSTRUMENT_ALIASES.get(str(item["id"]), str(item["id"]))
+            entry = dict(item)
+            entry["id"] = cid
+            instruments_by_id[cid] = entry
+            available_ids.add(cid)
+            sampled = entry.get("sampled")
+            owned = entry.get("owned")
+            if sampled is not False or owned is True:
+                sampled_ids.add(cid)
+            ac = entry.get("acousticProfile")
+            if isinstance(ac, dict):
+                acoustic_profiles[cid] = ac
+
+    if isinstance(raw, dict) and isinstance(raw.get("drumProfiles"), dict):
+        for raw_id, prof in raw["drumProfiles"].items():
+            if not isinstance(prof, dict):
                 continue
-            inst_id = str(item["id"])
-            ids.add(LEGACY_INSTRUMENT_ALIASES.get(inst_id, inst_id))
-    return ids
+            cid = LEGACY_INSTRUMENT_ALIASES.get(str(raw_id).strip(), str(raw_id).strip())
+            if not cid:
+                continue
+            raw_map = prof.get("gmDrumMap")
+            parsed_map: Dict[int, int] = {}
+            if isinstance(raw_map, dict):
+                for gm_k, pad_v in raw_map.items():
+                    try:
+                        gm_i = int(gm_k)
+                        pad_i = max(0, min(7, int(pad_v)))
+                        parsed_map[gm_i] = pad_i
+                    except (TypeError, ValueError):
+                        continue
+            drum_profiles[cid] = {
+                "instrumentId": cid,
+                "padLabels": list(prof.get("padLabels") or []),
+                "gmDrumMap": parsed_map,
+            }
+
+    return {
+        "schemaVersion": raw.get("schemaVersion") if isinstance(raw, dict) else None,
+        "instrumentsById": instruments_by_id,
+        "sampledIds": sampled_ids,
+        "availableIds": available_ids,
+        "acousticProfiles": acoustic_profiles,
+        "drumProfiles": drum_profiles,
+    }
+
+
+def load_inventory_ids(inventory_path: Optional[Path]) -> Optional[set[str]]:
+    """Read owned/sampled instrument IDs from `inventory.json` if provided."""
+    inv = load_inventory(inventory_path)
+    if inv is None:
+        return None
+    return set(inv["sampledIds"])
 
 
 def key_index_to_midi(key_index: int, min_midi_c: int, target_key: int) -> int:
@@ -395,11 +541,51 @@ def _opt_int(mapping: Dict[str, Any], keys: Tuple[str, ...], default: int) -> in
     return default
 
 
+def _parse_clip_range(raw_clip: Any) -> Optional[Dict[str, int]]:
+    if not isinstance(raw_clip, dict):
+        return None
+    start = raw_clip.get("startMs", raw_clip.get("start_ms"))
+    end = raw_clip.get("endMs", raw_clip.get("end_ms"))
+    if start is None or end is None:
+        return None
+    return {"startMs": max(0, int(start)), "endMs": max(0, int(end))}
+
+
+def _resolve_scene_mode(
+    explicit_scene_mode: Optional[str],
+    legacy_play_mode: Optional[str],
+    track_count: int,
+    max_limit_ms: int,
+) -> str:
+    if explicit_scene_mode is not None:
+        cleaned = str(explicit_scene_mode).strip().lower()
+        if cleaned:
+            return cleaned
+    if legacy_play_mode is not None:
+        lm = str(legacy_play_mode).strip().lower()
+        if lm == "solo":
+            return "full_song"
+        if lm == "duet":
+            if max_limit_ms == DEFAULT_MAX_LIMIT_MS:
+                return "shared_memory"
+            if max_limit_ms == HARMONY_HALL_MAX_LIMIT_MS:
+                return "harmony_hall"
+            return "custom"
+    if track_count > 1:
+        if max_limit_ms == DEFAULT_MAX_LIMIT_MS:
+            return "shared_memory"
+        if max_limit_ms == HARMONY_HALL_MAX_LIMIT_MS:
+            return "harmony_hall"
+        return "custom"
+    return "full_song"
+
+
 def normalize_score_input(
     raw: Dict[str, Any],
     catalog: Dict[str, Dict[str, Any]],
+    inventory: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Normalize either a `.skyduet` v1.1 project or intermediate arranger JSON into a unified structure."""
+    """Normalize a `.skyduet` (v1.0/v1.1/v1.2) project or intermediate arranger JSON into a unified v1.2 structure."""
     if not isinstance(raw, dict):
         raise ValueError("Score root must be a JSON object")
 
@@ -409,6 +595,14 @@ def normalize_score_input(
     extra_tuning_fields: Dict[str, Any] = {}
     extra_duet_clip_fields: Dict[str, Any] = {}
 
+    raw_tracks = raw.get("tracks")
+    if not isinstance(raw_tracks, list):
+        raise ValueError("Score JSON must contain a `tracks` list")
+    track_count = sum(1 for tr in raw_tracks if isinstance(tr, dict))
+
+    had_legacy_play_mode = "playMode" in raw or "play_mode" in raw
+    legacy_play_mode = raw.get("playMode", raw.get("play_mode"))
+
     if is_skyduet:
         meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
         tuning = raw.get("tuning") if isinstance(raw.get("tuning"), dict) else {}
@@ -417,19 +611,53 @@ def normalize_score_input(
         bpm = float(meta.get("bpm") if meta.get("bpm") is not None else 90.0)
         target_key = _opt_int(tuning, ("targetKey",), 0) % 12
         accidental_policy = str(tuning.get("accidentalPolicy") or "nearest_diatonic")
-        play_mode = str(raw.get("playMode") or "duet")
         source_type = str(meta.get("sourceType") or "midi")
+        song_id = meta.get("songId", raw.get("songId"))
+        song_title = meta.get("songTitle")
+        artist = meta.get("artist")
+        arrangement_label = meta.get("arrangementLabel")
         max_limit_ms = _opt_int(duet_clip, ("maxLimitMs",), DEFAULT_MAX_LIMIT_MS)
         lead_buffer_ms = _opt_int(duet_clip, ("leadBufferMs",), DEFAULT_LEAD_BUFFER_MS)
         tail_buffer_ms = _opt_int(duet_clip, ("tailBufferMs",), DEFAULT_TAIL_BUFFER_MS)
         clip_start_ms = _opt_int(duet_clip, ("startMs",), 0)
         clip_end_ms = _opt_int(duet_clip, ("endMs",), 0)
-        highlight_clip = raw.get("highlightClip")
+        explicit_scene_mode = duet_clip.get("sceneMode")
+        shared_memory_clip = _parse_clip_range(duet_clip.get("sharedMemoryClip"))
+        harmony_hall_clip = _parse_clip_range(
+            duet_clip.get("harmonyHallClip") or raw.get("highlightClip")
+        )
 
-        known_root = {"schemaVersion", "meta", "playMode", "tuning", "duetClip", "tracks", "highlightClip"}
-        known_meta = {"title", "sourceType", "bpm", "durationMs"}
+        known_root = {
+            "schemaVersion",
+            "meta",
+            "playMode",
+            "tuning",
+            "duetClip",
+            "tracks",
+            "highlightClip",
+            "songId",
+        }
+        known_meta = {
+            "title",
+            "sourceType",
+            "bpm",
+            "durationMs",
+            "songId",
+            "songTitle",
+            "artist",
+            "arrangementLabel",
+        }
         known_tuning = {"targetKey", "accidentalPolicy"}
-        known_clip = {"maxLimitMs", "leadBufferMs", "tailBufferMs", "startMs", "endMs"}
+        known_clip = {
+            "maxLimitMs",
+            "leadBufferMs",
+            "tailBufferMs",
+            "startMs",
+            "endMs",
+            "sceneMode",
+            "sharedMemoryClip",
+            "harmonyHallClip",
+        }
         extra_root_fields = {k: v for k, v in raw.items() if k not in known_root}
         extra_meta_fields = {k: v for k, v in meta.items() if k not in known_meta}
         extra_tuning_fields = {k: v for k, v in tuning.items() if k not in known_tuning}
@@ -439,20 +667,30 @@ def normalize_score_input(
         bpm = float(raw.get("bpm") if raw.get("bpm") is not None else 90.0)
         target_key = _opt_int(raw, ("targetKey", "target_key"), 0) % 12
         accidental_policy = str(raw.get("accidentalPolicy", "nearest_diatonic"))
-        play_mode = str(raw.get("playMode", raw.get("play_mode", "duet")))
         source_type = str(raw.get("sourceType", raw.get("source_type", "midi")))
+        song_id = raw.get("songId", raw.get("song_id"))
+        song_title = raw.get("songTitle", raw.get("song_title"))
+        artist = raw.get("artist")
+        arrangement_label = raw.get("arrangementLabel", raw.get("arrangement_label"))
         max_limit_ms = _opt_int(raw, ("maxLimitMs", "max_limit_ms"), DEFAULT_MAX_LIMIT_MS)
         lead_buffer_ms = _opt_int(raw, ("leadBufferMs", "lead_buffer_ms"), DEFAULT_LEAD_BUFFER_MS)
         tail_buffer_ms = _opt_int(raw, ("tailBufferMs", "tail_buffer_ms"), DEFAULT_TAIL_BUFFER_MS)
         clip_start_ms = _opt_int(raw, ("startMs", "start_ms"), 0)
         clip_end_ms = _opt_int(raw, ("endMs", "end_ms"), 0)
-        highlight_clip = raw.get("highlightClip")
-        if raw.get("songId") is not None:
-            extra_root_fields["songId"] = raw["songId"]
+        explicit_scene_mode = raw.get("sceneMode", raw.get("scene_mode"))
+        shared_memory_clip = _parse_clip_range(
+            raw.get("sharedMemoryClip", raw.get("shared_memory_clip"))
+        )
+        harmony_hall_clip = _parse_clip_range(
+            raw.get("harmonyHallClip", raw.get("harmony_hall_clip"))
+            or raw.get("highlightClip")
+        )
 
-    raw_tracks = raw.get("tracks")
-    if not isinstance(raw_tracks, list):
-        raise ValueError("Score JSON must contain a `tracks` list")
+    scene_mode = _resolve_scene_mode(
+        explicit_scene_mode, legacy_play_mode, track_count, max_limit_ms
+    )
+
+    inv_drum_profiles = (inventory or {}).get("drumProfiles") or {}
 
     norm_tracks: List[Dict[str, Any]] = []
     for idx, tr in enumerate(raw_tracks):
@@ -489,6 +727,10 @@ def normalize_score_input(
         drum_map: Optional[Dict[int, int]] = None
         if isinstance(drum_map_raw, dict):
             drum_map = {int(k): int(v) for k, v in drum_map_raw.items()}
+        elif is_drum and profile["id"] in inv_drum_profiles:
+            inv_dmap = inv_drum_profiles[profile["id"]].get("gmDrumMap")
+            if isinstance(inv_dmap, dict) and inv_dmap:
+                drum_map = {int(k): int(v) for k, v in inv_dmap.items()}
         drum_simplify = mapping.get("drumSimplifyLevel") or tr.get("drumSimplifyLevel")
         gain = tr.get("gain")
 
@@ -540,7 +782,11 @@ def normalize_score_input(
                     dmap = drum_map or CALIBRATED_GM_TO_DRUM_KEY
                     key_idx = dmap.get(int(gm_drum), 0)
                 if gm_drum is None and key_idx is not None:
-                    gm_drum = CALIBRATED_DRUM_KEY_TO_GM.get(int(key_idx), 36)
+                    if drum_map:
+                        rev = {int(v): int(k) for k, v in drum_map.items()}
+                        gm_drum = rev.get(int(key_idx), CALIBRATED_DRUM_KEY_TO_GM.get(int(key_idx), 36))
+                    else:
+                        gm_drum = CALIBRATED_DRUM_KEY_TO_GM.get(int(key_idx), 36)
                 if key_idx is None:
                     continue
                 events.append(
@@ -664,17 +910,28 @@ def normalize_score_input(
         "is_skyduet_input": is_skyduet,
         "schema_version": str(raw.get("schemaVersion") or SCHEMA_VERSION),
         "title": title,
+        "song_id": str(song_id).strip() if song_id is not None and str(song_id).strip() else None,
+        "song_title": str(song_title).strip() if song_title is not None and str(song_title).strip() else None,
+        "artist": str(artist).strip() if artist is not None and str(artist).strip() else None,
+        "arrangement_label": (
+            str(arrangement_label).strip()
+            if arrangement_label is not None and str(arrangement_label).strip()
+            else None
+        ),
         "bpm": bpm,
         "target_key": target_key,
         "accidental_policy": accidental_policy,
-        "play_mode": play_mode,
+        "had_legacy_play_mode": had_legacy_play_mode,
+        "legacy_play_mode": str(legacy_play_mode) if legacy_play_mode is not None else None,
+        "scene_mode": scene_mode,
+        "shared_memory_clip": shared_memory_clip,
+        "harmony_hall_clip": harmony_hall_clip,
         "source_type": source_type,
         "max_limit_ms": max_limit_ms,
         "lead_buffer_ms": lead_buffer_ms,
         "tail_buffer_ms": tail_buffer_ms,
         "clip_start_ms": clip_start_ms,
         "clip_end_ms": clip_end_ms,
-        "highlight_clip": highlight_clip,
         "extra_root_fields": extra_root_fields,
         "extra_meta_fields": extra_meta_fields,
         "extra_tuning_fields": extra_tuning_fields,

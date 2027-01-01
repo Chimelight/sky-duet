@@ -4,6 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AppSettings,
   ArrangementMetaUpdate,
+  ArrangerContextPaths,
   AudioDeviceInfo,
   AutoSampleResult,
   CalibrationResponse,
@@ -14,6 +15,8 @@ import type {
   GithubTokenStatus,
   HotkeyAction,
   HotkeyRegistrationStatus,
+  InboxScanSummary,
+  InstrumentInventory,
   InstrumentProfile,
   InstrumentSamplePackResponse,
   KeyTestDoneEvent,
@@ -395,6 +398,18 @@ export async function getActiveProjectPath(): Promise<string | null> {
 
 export async function reloadActiveProjectFromDisk(): Promise<ProjectAnalysisResponse> {
   return invokeWithTimeout("reload_active_project_from_disk");
+}
+
+export async function refreshInstrumentInventory(): Promise<InstrumentInventory> {
+  return invokeWithTimeout("refresh_instrument_inventory");
+}
+
+export async function getArrangerContextPaths(): Promise<ArrangerContextPaths> {
+  return invokeWithTimeout("get_arranger_context_paths");
+}
+
+export async function scanInboxProjects(): Promise<InboxScanSummary> {
+  return invokeWithTimeout("scan_inbox_projects");
 }
 
 export async function getGithubTokenStatus(): Promise<GithubTokenStatus> {

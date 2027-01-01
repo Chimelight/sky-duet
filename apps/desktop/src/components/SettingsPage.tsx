@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpCircle,
+  BookOpen,
   Bug,
   CheckCircle2,
   ChevronDown,
@@ -32,6 +33,7 @@ import {
   formatBytes,
   KEY_NAMES,
   type AppSettings,
+  type ArrangerContextPaths,
   type AudioDeviceInfo,
   type CalibrationResponse,
   type GithubTokenStatus,
@@ -45,6 +47,7 @@ import {
 } from "../types";
 import {
   formatIpcError,
+  getArrangerContextPaths,
   getDataDirPath,
   getHotkeyStatuses,
   isRunningAsAdmin,
@@ -66,6 +69,8 @@ interface SettingsPageProps {
   onSaveGithubToken: (token: string) => Promise<boolean>;
   onOpenFeedback: () => void;
   onCopyDiagnosticSummary: () => Promise<void>;
+  onCopyArrangerContext?: (paths: ArrangerContextPaths | null) => Promise<void>;
+  onRefreshInventory?: () => Promise<void>;
   appVersion: string;
   updateInfo: UpdateCheckResult | null;
   updateChecking: boolean;
@@ -86,6 +91,8 @@ interface SettingsPageProps {
 const GITHUB_REPO_URL = "https://github.com/Chimelight/sky-duet";
 const RELEASES_FALLBACK_URL =
   "https://github.com/Chimelight/sky-duet/releases";
+const SKILL_GUIDE_FALLBACK_URL =
+  "https://github.com/Chimelight/sky-duet/blob/main/skills/skyduet-arranger/SKILL.md";
 
 const UPDATE_STAGE_KEYS: Record<UpdateProgressStage, TranslationKey> = {
   fetching_checksums: "settings.updates.stage.fetching_checksums",
@@ -145,6 +152,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onSaveGithubToken,
   onOpenFeedback,
   onCopyDiagnosticSummary,
+  onCopyArrangerContext,
+  onRefreshInventory,
   appVersion,
   updateInfo,
   updateChecking,
@@ -187,6 +196,18 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [diagMsg, setDiagMsg] = useState<string | null>(null);
   const [githubTokenInput, setGithubTokenInput] = useState("");
   const [savingGithubToken, setSavingGithubToken] = useState(false);
+  const [arrangerPaths, setArrangerPaths] =
+    useState<ArrangerContextPaths | null>(null);
+  const [copyingArrangerContext, setCopyingArrangerContext] = useState(false);
+  const [refreshingInventory, setRefreshingInventory] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const developerMode = Boolean(settings.developerMode);
 
@@ -211,6 +232,19 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       .then(setDataDirPath)
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (!developerMode || !isTauriRuntime()) return;
+    let cancelled = false;
+    void getArrangerContextPaths()
+      .then((paths) => {
+        if (!cancelled) setArrangerPaths(paths);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [developerMode]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1370,6 +1404,126 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             <span className="font-mono-num truncate text-[var(--text-primary)]">
               {dataDirPath || t("settings.diag.dirDesktopOnly")}
             </span>
+          </div>
+
+          {/* External Arranger Context & Skill Bridge (Developer Mode only, NG-4) */}
+          <div
+            data-testid="developer-arranger-bridge"
+            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 space-y-2.5 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="space-y-0.5 min-w-0 flex-1">
+                <div className="font-medium text-[var(--text-primary)] flex items-center gap-1.5">
+                  <BookOpen className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
+                  <span>{t("settings.arranger.title")}</span>
+                </div>
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  {t("settings.arranger.desc")}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  data-testid="copy-arranger-context-btn"
+                  disabled={copyingArrangerContext}
+                  onClick={async () => {
+                    if (!onCopyArrangerContext) return;
+                    setCopyingArrangerContext(true);
+                    try {
+                      await onCopyArrangerContext(arrangerPaths);
+                    } finally {
+                      setCopyingArrangerContext(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] px-3 py-1.5 font-medium hover:opacity-90 transition cursor-pointer disabled:opacity-50"
+                >
+                  {copyingArrangerContext ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <ClipboardCopy className="w-3.5 h-3.5" />
+                  )}
+                  {t("settings.arranger.copyContextBtn")}
+                </button>
+                <button
+                  type="button"
+                  data-testid="refresh-inventory-btn"
+                  disabled={refreshingInventory}
+                  onClick={async () => {
+                    if (!onRefreshInventory) return;
+                    setRefreshingInventory(true);
+                    try {
+                      await onRefreshInventory();
+                      if (isTauriRuntime()) {
+                        const latest = await getArrangerContextPaths().catch(
+                          () => null
+                        );
+                        if (latest && mountedRef.current) {
+                          setArrangerPaths(latest);
+                        }
+                      }
+                    } finally {
+                      if (mountedRef.current) {
+                        setRefreshingInventory(false);
+                      }
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1.5 font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${
+                      refreshingInventory ? "animate-spin" : ""
+                    }`}
+                  />
+                  {t("settings.arranger.refreshInventoryBtn")}
+                </button>
+                <button
+                  type="button"
+                  data-testid="open-skill-guide-btn"
+                  onClick={() =>
+                    void onOpenExternalUrl(
+                      arrangerPaths?.skillGuideUrl || SKILL_GUIDE_FALLBACK_URL
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1.5 font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer"
+                >
+                  <BookOpen className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                  <span>{t("settings.arranger.openSkillGuideBtn")}</span>
+                  <ExternalLink className="w-3 h-3 text-[var(--text-muted)]" />
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-1 text-[11px]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[var(--text-muted)] shrink-0">
+                  {t("settings.arranger.dataDirLabel")}
+                </span>
+                <span className="font-mono-num truncate text-[var(--text-primary)]">
+                  {arrangerPaths?.dataDir ||
+                    dataDirPath ||
+                    t("settings.arranger.desktopOnly")}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[var(--text-muted)] shrink-0">
+                  {t("settings.arranger.inventoryLabel")}
+                </span>
+                <span className="font-mono-num truncate text-[var(--text-primary)]">
+                  {arrangerPaths?.inventoryPath ||
+                    t("settings.arranger.desktopOnly")}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[var(--text-muted)] shrink-0">
+                  {t("settings.arranger.inboxLabel")}
+                </span>
+                <span className="font-mono-num truncate text-[var(--text-primary)]">
+                  {arrangerPaths?.inboxDir ||
+                    t("settings.arranger.desktopOnly")}
+                </span>
+              </div>
+            </div>
           </div>
 
           {/* Full GitHub Issue Direct Submit Entry */}

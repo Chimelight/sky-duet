@@ -39,14 +39,16 @@ use skyduet_platform::scheduler::{
     build_action_timeline, run_timeline_blocking, PlaybackSnapshot, PlaybackState, ScheduledAction,
 };
 use skyduet_platform::storage::{
-    write_file_atomic, AppLogger, ArrangementMetaUpdate, CustomRealmSpot, DrumInstrumentProfile,
-    DrumProfileStore, InstrumentIconStore, ProjectStore, RealmSpotStore, SavedProjectMeta,
+    build_and_write_inventory_atomic, validate_skyduet_project, write_file_atomic, AppLogger,
+    ArrangementMetaUpdate, ArrangerContextPaths, CustomRealmSpot, DrumInstrumentProfile,
+    DrumProfileStore, InboxScanSummary, InstrumentIconStore, InstrumentInventory, ProjectStore,
+    RealmSpotStore, SavedProjectMeta, DEFAULT_SKILL_GUIDE_URL,
 };
 use skyduet_platform::updater::{
     check_for_updates as fetch_latest_release, download_and_verify_update, UpdateCheckResult,
     UpdateProgressEvent,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -870,6 +872,7 @@ pub struct SharedAppState {
     pub hotkey_shutdown: Arc<AtomicBool>,
     pub overlay_window_lock: Arc<Mutex<()>>,
     pub config_write_lock: Arc<Mutex<()>>,
+    pub inventory_export_lock: Arc<Mutex<()>>,
     pub data_dir: PathBuf,
     pub logger: Arc<AppLogger>,
     pub project_store: Arc<ProjectStore>,
@@ -997,6 +1000,7 @@ impl SharedAppState {
             hotkey_shutdown: Arc::new(AtomicBool::new(false)),
             overlay_window_lock: Arc::new(Mutex::new(())),
             config_write_lock: Arc::new(Mutex::new(())),
+            inventory_export_lock: Arc::new(Mutex::new(())),
             data_dir,
             logger,
             project_store,
@@ -1239,6 +1243,7 @@ fn register_custom_instrument_in_state(
     state
         .logger
         .info(&format!("Registered custom instrument: {}", trimmed_id));
+    export_inventory_best_effort(state, "register_custom_instrument");
     Ok(all)
 }
 
@@ -1320,6 +1325,7 @@ fn update_instrument_sustain_in_state(
             resolved_id, supports_sustain
         ));
     }
+    export_inventory_best_effort(state, "update_instrument_sustain");
     Ok(all)
 }
 
@@ -2406,7 +2412,130 @@ fn parse_and_validate_skyduet_json(raw: &str) -> Result<SkyDuetProject, String> 
             "外部编辑的 .skyduet 未包含任何轨道 tracks（当前内存工程已保留未受破坏）".to_string(),
         );
     }
+    validate_skyduet_project(&project).map_err(|e| {
+        format!(
+            "外部编辑的 .skyduet 字段或数值范围无效（当前内存工程已保留未受破坏）: {}",
+            e
+        )
+    })?;
     Ok(project)
+}
+
+fn export_inventory_snapshot_blocking(
+    state: &SharedAppState,
+) -> Result<InstrumentInventory, String> {
+    // Serialize inventory.json writes under dedicated `inventory_export_lock` so concurrent
+    // triggers (startup, sampler, custom instrument, drum profile) cannot overwrite a newer
+    // snapshot with an older one. `registry` is briefly locked to clone a read-only snapshot
+    // and released before any disk I/O (INV-4).
+    let _export_guard = state
+        .inventory_export_lock
+        .lock()
+        .map_err(|e| e.to_string())?;
+    let (instruments, custom_ids): (Vec<InstrumentProfile>, HashSet<String>) = {
+        let reg = state.registry.lock().map_err(|e| e.to_string())?;
+        let instruments = reg.list().into_iter().cloned().collect::<Vec<_>>();
+        let custom_ids = reg
+            .list_custom_only()
+            .into_iter()
+            .map(|p| p.id)
+            .collect::<HashSet<_>>();
+        (instruments, custom_ids)
+    };
+    let drum_profiles = state
+        .drum_profile_store
+        .load_profiles()
+        .map_err(|e| format!("读取打击乐档案失败: {}", e))?;
+    build_and_write_inventory_atomic(&state.data_dir, &instruments, &custom_ids, drum_profiles)
+        .map_err(|e| format!("导出 inventory.json 失败: {}", e))
+}
+
+fn export_inventory_best_effort(state: &SharedAppState, reason: &str) {
+    match export_inventory_snapshot_blocking(state) {
+        Ok(inv) => {
+            state.logger.info(&format!(
+                "Exported inventory.json ({}, instruments={}, sampled={})",
+                reason,
+                inv.instruments.len(),
+                inv.sampled_count
+            ));
+        }
+        Err(err) => {
+            state.logger.warn(&format!(
+                "Failed to export inventory.json ({}): {}",
+                reason, err
+            ));
+        }
+    }
+}
+
+fn build_arranger_context_paths(state: &SharedAppState) -> Result<ArrangerContextPaths, String> {
+    let inbox_dir = state
+        .project_store
+        .ensure_inbox_dir()
+        .map_err(|e| format!("初始化 inbox 目录失败: {}", e))?;
+    let inventory_path = state.data_dir.join("inventory.json");
+    if !inventory_path.is_file() {
+        if let Err(err) = export_inventory_snapshot_blocking(state) {
+            state.logger.warn(&format!(
+                "build_arranger_context_paths: fallback inventory.json export failed: {}",
+                err
+            ));
+        }
+    }
+    Ok(ArrangerContextPaths {
+        data_dir: state.data_dir.to_string_lossy().to_string(),
+        inventory_path: inventory_path.to_string_lossy().to_string(),
+        inbox_dir: inbox_dir.to_string_lossy().to_string(),
+        samples_dir: state.samples_dir().to_string_lossy().to_string(),
+        skill_guide_url: DEFAULT_SKILL_GUIDE_URL.to_string(),
+    })
+}
+
+#[tauri::command]
+async fn refresh_instrument_inventory(
+    state: State<'_, SharedAppState>,
+) -> Result<InstrumentInventory, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let inv = export_inventory_snapshot_blocking(&st)?;
+        st.logger.info(&format!(
+            "Refreshed inventory.json via explicit command (instruments={}, sampled={})",
+            inv.instruments.len(),
+            inv.sampled_count
+        ));
+        Ok(inv)
+    })
+    .await
+    .map_err(|e| format!("刷新乐器清单 inventory.json 任务异常: {}", e))?
+}
+
+#[tauri::command]
+async fn get_arranger_context_paths(
+    state: State<'_, SharedAppState>,
+) -> Result<ArrangerContextPaths, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || build_arranger_context_paths(&st))
+        .await
+        .map_err(|e| format!("获取编曲上下文路径任务异常: {}", e))?
+}
+
+#[tauri::command]
+async fn scan_inbox_projects(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+) -> Result<InboxScanSummary, String> {
+    let st = state.inner().clone();
+    let summary = tauri::async_runtime::spawn_blocking(move || {
+        st.project_store.scan_inbox().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("扫描 inbox 目录任务异常: {}", e))??;
+
+    if summary.imported_count > 0 {
+        let _ = app.emit("skyduet://projects-updated", &summary.projects);
+    }
+    Ok(summary)
 }
 
 fn load_validated_active_project_from_disk(
@@ -2631,24 +2760,31 @@ async fn get_drum_profiles(
         .map_err(|e| format!("读取打击乐映射配置任务异常: {}", e))?
 }
 
+fn save_drum_profile_in_state(
+    state: &SharedAppState,
+    profile: DrumInstrumentProfile,
+) -> Result<BTreeMap<String, DrumInstrumentProfile>, String> {
+    let inst_id = profile.instrument_id.clone();
+    let updated = state
+        .drum_profile_store
+        .save_profile(profile)
+        .map_err(|e| e.to_string())?;
+    state
+        .logger
+        .info(&format!("Saved drum profile for instrument: {}", inst_id));
+    export_inventory_best_effort(state, "save_drum_profile");
+    Ok(updated)
+}
+
 #[tauri::command]
 async fn save_drum_profile(
     profile: DrumInstrumentProfile,
     state: State<'_, SharedAppState>,
 ) -> Result<BTreeMap<String, DrumInstrumentProfile>, String> {
     let st = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let inst_id = profile.instrument_id.clone();
-        let updated = st
-            .drum_profile_store
-            .save_profile(profile)
-            .map_err(|e| e.to_string())?;
-        st.logger
-            .info(&format!("Saved drum profile for instrument: {}", inst_id));
-        Ok(updated)
-    })
-    .await
-    .map_err(|e| format!("保存打击乐映射配置任务异常: {}", e))?
+    tauri::async_runtime::spawn_blocking(move || save_drum_profile_in_state(&st, profile))
+        .await
+        .map_err(|e| format!("保存打击乐映射配置任务异常: {}", e))?
 }
 
 #[tauri::command]
@@ -3588,6 +3724,8 @@ async fn run_auto_sampler_cmd(
             };
 
         drop(sampler_guard);
+
+        export_inventory_best_effort(&st, "auto_sampler");
 
         if custom_updated {
             let _ = app_for_task.emit("skyduet://instruments-updated", ());
@@ -4999,6 +5137,12 @@ pub fn run() {
                 });
             }
 
+            let state_for_inventory = state.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = state_for_inventory.project_store.ensure_inbox_dir();
+                export_inventory_best_effort(&state_for_inventory, "startup");
+            });
+
             app.manage(state);
             Ok(())
         })
@@ -5053,6 +5197,9 @@ pub fn run() {
             export_active_project_json,
             get_active_project_path,
             reload_active_project_from_disk,
+            refresh_instrument_inventory,
+            get_arranger_context_paths,
+            scan_inbox_projects,
             get_github_token_status,
             save_github_token_cmd,
             prepare_diagnostic_issue_draft,
@@ -8496,6 +8643,89 @@ mod tests {
             .projects
             .iter()
             .all(|m| m.song_id == "song_ver_a" && m.song_title == "晨岛终章"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_issue_79_inventory_export_triggers_and_arranger_context_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_issue79_inventory_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+
+        // 1. build_arranger_context_paths initializes inbox/ and exports inventory.json when absent
+        let ctx = build_arranger_context_paths(&state).expect("build arranger context paths");
+        assert!(Path::new(&ctx.inbox_dir).is_dir());
+        assert!(Path::new(&ctx.inventory_path).is_file());
+        assert_eq!(ctx.skill_guide_url, DEFAULT_SKILL_GUIDE_URL);
+
+        // 2. Registering a custom instrument refreshes inventory.json automatically
+        let custom_inst = InstrumentProfile {
+            id: "custom_aurora_harp".to_string(),
+            name_zh: "欧若拉竖琴".to_string(),
+            name_en: "Aurora Harp".to_string(),
+            archetype: InstrumentArchetype::Melody15KeyNonsustain,
+            key_count: 15,
+            base_octave: 4,
+            min_midi_c: 60,
+            max_midi_c: 84,
+            custom_pitches_c: None,
+            supports_sustain: false,
+            recommended_roles: vec!["melody".to_string()],
+            synth_timbre: "harp".to_string(),
+            verified_on_steam: false,
+            icon_asset: None,
+        };
+        register_custom_instrument_in_state(&state, custom_inst)
+            .expect("register custom instrument");
+
+        let inv_after_register: InstrumentInventory = serde_json::from_str(
+            &fs::read_to_string(dir.join("inventory.json")).expect("read inventory.json"),
+        )
+        .expect("parse inventory.json");
+        let custom_entry = inv_after_register
+            .instruments
+            .iter()
+            .find(|i| i.id == "custom_aurora_harp")
+            .expect("custom instrument must appear in inventory.json");
+        assert!(custom_entry.is_custom);
+        assert!(!custom_entry.supports_sustain);
+
+        // 3. Updating instrument sustain refreshes inventory.json automatically
+        update_instrument_sustain_in_state(&state, "custom_aurora_harp", true)
+            .expect("update custom sustain");
+        let inv_after_sustain: InstrumentInventory = serde_json::from_str(
+            &fs::read_to_string(dir.join("inventory.json")).expect("read inventory.json"),
+        )
+        .expect("parse inventory.json after sustain update");
+        let updated_entry = inv_after_sustain
+            .instruments
+            .iter()
+            .find(|i| i.id == "custom_aurora_harp")
+            .expect("custom instrument must remain in inventory.json");
+        assert!(updated_entry.supports_sustain);
+
+        // 4. Saving drum profile via save_drum_profile_in_state automatically refreshes inventory.json
+        let mut drum_profile = state
+            .drum_profile_store
+            .load_profiles()
+            .unwrap()
+            .remove("drum_standard")
+            .unwrap();
+        drum_profile.pad_labels[0] = "重低鼓".to_string();
+        save_drum_profile_in_state(&state, drum_profile).expect("save drum profile in state");
+        let inv_after_drum: InstrumentInventory = serde_json::from_str(
+            &fs::read_to_string(dir.join("inventory.json"))
+                .expect("read inventory.json after drum save"),
+        )
+        .expect("parse inventory.json after drum save");
+        assert_eq!(
+            inv_after_drum.drum_profiles["drum_standard"].pad_labels[0],
+            "重低鼓"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

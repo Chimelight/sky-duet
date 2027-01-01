@@ -62,6 +62,65 @@ export interface SavedProjectMeta {
   updatedAtMs: number;
 }
 
+export interface KeyAcousticProfile {
+  keyIndex: number;
+  rawPeakDb: number;
+  attackMs?: number;
+  decay20dbMs?: number;
+  sustainMidDipDb?: number;
+}
+
+export interface InstrumentAcousticProfile {
+  referencePeakDb: number;
+  keys: KeyAcousticProfile[];
+}
+
+export interface InventoryInstrumentEntry {
+  id: string;
+  name: string;
+  nameZh: string;
+  nameEn: string;
+  archetype:
+    | "melody_15key_nonsustain"
+    | "melody_15key_sustain"
+    | "unpitched_8key_percussion"
+    | "pitched_8key";
+  keyCount: number;
+  supportsSustain: boolean;
+  baseOctave: number;
+  minMidiC: number;
+  maxMidiC: number;
+  customPitchesC?: number[];
+  isCustom: boolean;
+  sampled: boolean;
+  acousticProfile: InstrumentAcousticProfile | null;
+}
+
+export interface InstrumentInventory {
+  schemaVersion: string;
+  exportedAtMs: number;
+  sampledCount: number;
+  instruments: InventoryInstrumentEntry[];
+  drumProfiles: Record<string, DrumInstrumentProfile>;
+}
+
+export interface ArrangerContextPaths {
+  dataDir: string;
+  inventoryPath: string;
+  inboxDir: string;
+  samplesDir: string;
+  skillGuideUrl: string;
+}
+
+export interface InboxScanSummary {
+  importedCount: number;
+  importedProjects: SavedProjectMeta[];
+  failedCount: number;
+  failedFiles: string[];
+  pendingCount: number;
+  projects: SavedProjectMeta[];
+}
+
 export interface DrumInstrumentProfile {
   instrumentId: string;
   padLabels: [string, string, string, string, string, string, string, string];

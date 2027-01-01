@@ -12,7 +12,12 @@ pub use sampler::{
     AutoSampleResult, AutoSamplerOptions, InstrumentAcousticProfile, KeyAcousticProfile,
     SamplerProgressEvent,
 };
-pub use storage::write_file_atomic;
+pub use storage::{
+    build_and_write_inventory_atomic, normalize_external_song_id, validate_skyduet_project,
+    write_file_atomic, ArrangerContextPaths, InboxScanSummary, InstrumentInventory,
+    InventoryInstrumentEntry, DEFAULT_SKILL_GUIDE_URL, INBOX_STABLE_MTIME_MS,
+    MAX_INBOX_SKYDUET_BYTES,
+};
 
 #[cfg(test)]
 mod tests {

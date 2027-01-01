@@ -35,7 +35,7 @@
 | 维度 | 实机实测上限 | 编曲与导出建议 |
 | :--- | :--- | :--- |
 | 普通共享记忆留影时长 | **120 秒**（`maxLimitMs: 120000`） | 有效音乐窗 `<= 115s`（默认 `leadBufferMs: 2000`、`tailBufferMs: 3000`） |
-| 音乐厅留影时长 | **60 秒**（`maxLimitMs: 60000`） | 同步规划 `<= 55s` 自洽高光切片（`highlightClip`），起止落在完整乐句边界 |
+| 音乐厅留影时长 | **60 秒**（`maxLimitMs: 60000`） | 同步规划 `<= 55s` 自洽高光切片并写入 `duetClip.harmonyHallClip`，起止落在完整乐句边界 |
 | 同场景留影合奏轨数 | **最多 3 轨**（第 4 轨游戏不让录） | 留影合奏默认 `<= 3` 轨；若用户声明做 4 人实时联机合奏可放开 |
 | 锚点轨第 1 音起拍隔离 | 音频对拍采用约 `25ms` 窗窄带频点 SNR | 锚点轨（`isAnchorTrack: true`）首音到第 2 音间隔建议 **`>= 150ms`**，避免首拍 `30–40ms` 滚奏同时激发多个频点干扰对拍锁定 |
 | 不同八度乐器频点基线 | 由乐器 `baseOctave` / `minMidiC` 决定（如 `piano_winter` Oct 5 vs `piano_standard` Oct 4 vs `contrabass` Oct 1） | 明确每轨目标乐器音域，低音轨极低频（`< 60Hz`）尽量不作为音频对拍锚点轨 |
@@ -75,12 +75,11 @@ SkyDuet 自动采音录制的 `<data_dir>/user_samples/<instrument_id>/key_XX.wa
 | `key_06` | 开镲 / 碎镲（Open Hi-Hat / Splash） | `46`（/ `55`） | 段落切入、间奏呼吸感 |
 | `key_07` | 铃声重镲（Crash / Bell Accent） | `49`（/ `57`, `53`, `51`） | 终段高潮重音、大段落落点 |
 
-> **兼容提示**：在客户端默认鼓映射表更新前，导出 `.skyduet` 时应在打击乐轨 `mapping.drumMap` 显式写入该映射表，并设置 `drumSimplifyLevel: "full"`，即可在现行客户端 100% 精准击中目标真实键位。
+> **映射真源说明**：SkyDuet 桌面端现已原生采用上述校准后的 `drum_standard` 默认映射，并在 `<data_dir>/inventory.json` 的 `drumProfiles` 字段同步导出用户全部打击乐自定义映射。脚本传入 `--inventory` 时会自动优先读取用户的 `drumProfiles`。
 
 ---
 
-## 五、锁八度兼容机制（`lockOctaveShift`）
+## 五、原生锁八度机制（`lockOctaveShift`）与观察型声学档案（`acousticProfile`）
 
-- 现行 `skyduet-core` 的 `map_melody_15key` 在 `octaveShift == 0` 时会调用 `choose_best_octave_shift` 自动居中寻优。对于 `contrabass`（`baseOctave=1`，`minMidiC=24`）等低音域轨道，当音符集中在下八度（如 `key 0..7`）时，自动居中会将其**静默抬高 `+1` 八度**。
-- **标准前向兼容导出**：在 `mapping` 中写入 `"lockOctaveShift": true`（与 `#74` 契约对齐；现行客户端 serde 反序列化会自动忽略未知字段、零报错，待 `#74` 合入后立即原生生效）。
-- **现行客户端即时锁低音选项**：若需在 `#74` 合入前的客户端直接实机演奏低音提琴且锁死下八度，可在调用 `render_and_compile.py` 时开启 `--legacy-octave-lock`：当检测到当前 `choose_best_octave_shift` 会劫持该轨八度时，将 `sourceNotes` 统一抬 `+12` 半音并写入 `"octaveShift": -1, "lockOctaveShift": true`，在旧版与新版客户端上均可 100% 稳锁目标八度。
+- **原生锁八度（Schema v1.2）**：`skyduet-core` 的 `map_melody_15key` 在 `octaveShift == 0` 且未锁定时会调用 `choose_best_octave_shift` 自动居中寻优。对于 `contrabass`（`baseOctave=1`，`minMidiC=24`）等低音域轨道，在 `mapping` 中写入 `"lockOctaveShift": true` 即可在现行 v1.2 客户端原生锁死设定八度、不再静默抬高（仅兼容极早期历史版本时才需 `--legacy-octave-lock`）。
+- **观察型声学档案（`acousticProfile`）**：SkyDuet 自动采音会在 `user_samples/<id>/manifest.json` 与 `<data_dir>/inventory.json` 中导出归一化前的观察型声学特征（`referencePeakDb` 及逐键 `rawPeakDb` / `attackMs` / `decay20dbMs` / `sustainMidDipDb`，缺失时为 `null`）。`render_and_compile.py` 读取该字段以还原不同乐器在游戏内的真实相对响度，且严格不触碰 `supportsSustain` 固定属性（`INV-3`）。
