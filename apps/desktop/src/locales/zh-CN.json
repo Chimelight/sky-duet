@@ -386,6 +386,7 @@
   "settings.keybinds.test8Btn": "3 秒后向游戏发送 8 键自检",
   "settings.keybinds.testDesktopOnly": "请在 Tauri 桌面客户端中执行实机键位自检。",
   "settings.keybinds.testStarted": "{{msg}}：请立即切回光遇 Steam 窗口核对每个琴键是否依次亮起（随时可按 F10 急停）。",
+  "settings.keybinds.testStartedNow": "已开始 {{keyCount}} 键逐键测试",
   "settings.keybinds.testFailed": "键位自检启动失败：{{error}}",
   "settings.keybinds.testDoneTitle": "键位自检已完成（{{count}} 键）",
   "settings.keybinds.testStoppedTitle": "键位自检已提前终止",

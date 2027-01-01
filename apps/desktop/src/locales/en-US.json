@@ -386,6 +386,7 @@
   "settings.keybinds.test8Btn": "Test 8-Key Sequence (3s delay)",
   "settings.keybinds.testDesktopOnly": "Run inside the Tauri desktop app to test live key input.",
   "settings.keybinds.testStarted": "{{msg}} — Switch to the Sky window now to verify each key lights up in order (press F10 anytime to stop).",
+  "settings.keybinds.testStartedNow": "{{keyCount}}-key sequence test started",
   "settings.keybinds.testFailed": "Failed to start key test: {{error}}",
   "settings.keybinds.testDoneTitle": "Key test finished ({{count}} keys)",
   "settings.keybinds.testStoppedTitle": "Key test stopped early",

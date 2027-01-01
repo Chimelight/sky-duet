@@ -77,6 +77,31 @@ export function formatHighlightReason(
     : trimmed;
 }
 
+export function formatKeyTestStartMessage(
+  rawMsg: string,
+  grid: "15" | "8",
+  t: (key: TranslationKey, vars?: Record<string, string | number>) => string,
+  lang: SupportedLang
+): string {
+  const trimmed = rawMsg.trim();
+  if (lang === "zh-CN") {
+    return trimmed || t("settings.keybinds.testStartedNow", { keyCount: Number(grid) });
+  }
+  if (trimmed && !CJK_CHAR_RE.test(trimmed)) {
+    return trimmed;
+  }
+  const secMatch = trimmed.match(/(\d+)\s*秒/);
+  if (secMatch) {
+    const seconds = Number(secMatch[1]);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return t("overlay.status.keyTestCountdown", { seconds });
+    }
+  }
+  const keyMatch = trimmed.match(/(\d+)\s*键/);
+  const keyCount = keyMatch ? Number(keyMatch[1]) : Number(grid);
+  return t("settings.keybinds.testStartedNow", { keyCount });
+}
+
 export function formatKeyTestDoneMessage(
   done: Pick<KeyTestDoneEvent, "completed" | "keyCount" | "message">,
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string,

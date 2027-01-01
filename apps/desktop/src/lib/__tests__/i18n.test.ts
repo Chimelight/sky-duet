@@ -14,6 +14,7 @@ import {
   I18nProvider,
   formatHighlightReason,
   formatKeyTestDoneMessage,
+  formatKeyTestStartMessage,
   resolveLang,
   useI18n,
   type I18nContextValue,
@@ -351,5 +352,39 @@ describe("I18nProvider, useI18n & resolveLang runtime behavior", () => {
       expect(localized.trim().length).toBeGreaterThan(0);
       expect(localized, `CJK leak for keyTest '${tc.message}'`).not.toMatch(cjkRe);
     }
+
+    // Backend clamps delay_sec (e.g. 3 -> 1s or 0s); en-US start banner must reflect actual seconds
+    expect(
+      formatKeyTestStartMessage(
+        "已切回游戏并启动 15 键逐键测试，将在 1 秒后依次轻按各键",
+        "15",
+        ctx.t,
+        "en-US"
+      )
+    ).toBe("Key test starting in 1s...");
+    expect(
+      formatKeyTestStartMessage(
+        "已切回游戏并开始 8 键逐键测试",
+        "8",
+        ctx.t,
+        "en-US"
+      )
+    ).toBe("8-key sequence test started");
+    expect(
+      formatKeyTestStartMessage(
+        "Key test starting in 2s...",
+        "15",
+        ctx.t,
+        "en-US"
+      )
+    ).toBe("Key test starting in 2s...");
+    expect(
+      formatKeyTestStartMessage(
+        "已切回游戏并启动 15 键逐键测试，将在 1 秒后依次轻按各键",
+        "15",
+        ctx.t,
+        "zh-CN"
+      )
+    ).toBe("已切回游戏并启动 15 键逐键测试，将在 1 秒后依次轻按各键");
   });
 });

@@ -59,6 +59,7 @@ import {
 } from "../lib/bridge";
 import {
   formatKeyTestDoneMessage,
+  formatKeyTestStartMessage,
   useI18n,
   type TranslationKey,
 } from "../lib/i18n";
@@ -334,10 +335,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setKeyTestDone(null);
     try {
       const msg = await testKeySequence(grid, 3);
-      const localizedMsg =
-        lang === "en-US" && /[\u4e00-\u9fff]/.test(msg)
-          ? t("overlay.status.keyTestCountdown", { seconds: 3 })
-          : msg;
+      const localizedMsg = formatKeyTestStartMessage(msg, grid, t, lang);
       setKeyTestMsg(t("settings.keybinds.testStarted", { msg: localizedMsg }));
     } catch (err) {
       setKeyTestMsg(
