@@ -53,7 +53,7 @@ import {
   resolveCanonicalInstrumentId,
   resolveInstrument,
 } from "../lib/instrumentResolve";
-import { useI18n, type TranslationKey } from "../lib/i18n";
+import { formatHighlightReason, useI18n, type TranslationKey } from "../lib/i18n";
 import { InstrumentIcon } from "./InstrumentIcon";
 
 type PickerFilter = "all" | "15key" | "8key" | "sustain" | "sampled";
@@ -202,7 +202,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   onSaveDrumProfile,
   onOpenOverlay,
 }) => {
-  const { t, instrumentName, drumPadLabel } = useI18n();
+  const { lang, t, instrumentName, drumPadLabel } = useI18n();
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
   const [checkedMergeIds, setCheckedMergeIds] = useState<string[]>([]);
   const [soloTrackId, setSoloTrackId] = useState<string | null>(null);
@@ -271,6 +271,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   useEffect(() => {
     if (projectSignature === lastProjectSignatureRef.current) return;
     lastProjectSignatureRef.current = projectSignature;
+    auditionEngine.stop();
     setEditingTitle(false);
     setDraftTitle("");
     setRenameError(null);
@@ -436,7 +437,10 @@ export const StudioPage: React.FC<StudioPageProps> = ({
 
   // Sync tracks into AuditionEngine when song structure / instrument / key changes
   useEffect(() => {
-    if (!analysis || !project) return;
+    if (!analysis || !project) {
+      auditionEngine.stop();
+      return;
+    }
     const isClipWindow = getEffectiveSceneMode(project) !== "full_song";
     const clipDur = Math.max(
       1000,
@@ -1442,7 +1446,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                           </span>
                         </div>
                         <div className="text-[11px] text-[var(--text-muted)] line-clamp-1">
-                          {h.reason}
+                          {formatHighlightReason(h.reason, t, lang)}
                         </div>
                       </button>
                     );

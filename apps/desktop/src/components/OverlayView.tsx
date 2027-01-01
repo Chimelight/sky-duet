@@ -98,6 +98,8 @@ const PLAYBACK_BANNER_CODES = new Set<string>([
   "armed_anchor_unpitched",
   "armed_anchor_invalid_pitch",
   "armed_timeout_octave_mismatch",
+  "armed_timeout",
+  "armed_cancelled",
 ]);
 
 function isClientIpcTransportError(err: unknown): boolean {
@@ -163,7 +165,11 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   const isMountedRef = useRef(true);
   const isOverlayVisibleRef = useRef(true);
   const autoLockSessionEpochRef = useRef(0);
+  const autoLockObservedActiveRef = useRef(false);
+  const autoLockIdleFallbackTimerRef = useRef<number | null>(null);
   const prevSnapshotStateRef = useRef<PlaybackSnapshot["state"]>(snapshot.state);
+  const snapshotStateRef = useRef<PlaybackSnapshot["state"]>(snapshot.state);
+  snapshotStateRef.current = snapshot.state;
   const noticeTimerRef = useRef<number | null>(null);
   const samplerClearTimerRef = useRef<number | null>(null);
   const structuredBannerSeqRef = useRef(0);
@@ -182,6 +188,20 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       ),
     [t]
   );
+
+  const clearAutoLockFallbackTimer = useCallback(() => {
+    if (autoLockIdleFallbackTimerRef.current !== null) {
+      window.clearTimeout(autoLockIdleFallbackTimerRef.current);
+      autoLockIdleFallbackTimerRef.current = null;
+    }
+  }, []);
+
+  const releaseAutoLock = useCallback(() => {
+    clearAutoLockFallbackTimer();
+    autoLockObservedActiveRef.current = false;
+    autoLockSessionEpochRef.current += 1;
+    setAutoLocked(false);
+  }, [clearAutoLockFallbackTimer]);
 
   const clearSamplerProgress = useCallback(() => {
     if (samplerClearTimerRef.current !== null) {
@@ -236,8 +256,9 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
         window.clearTimeout(samplerClearTimerRef.current);
         samplerClearTimerRef.current = null;
       }
+      clearAutoLockFallbackTimer();
     };
-  }, []);
+  }, [clearAutoLockFallbackTimer]);
 
   const project = analysis?.project ?? null;
   const tracks = project?.tracks ?? [];
@@ -392,6 +413,9 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
         if (cancelled) return;
         if (payload.code) {
           structuredBannerSeqRef.current += 1;
+          if (PLAYBACK_BANNER_CODES.has(payload.code)) {
+            releaseAutoLock();
+          }
         }
         if (payload.code?.startsWith("sampler_")) {
           clearSamplerProgress();
@@ -411,9 +435,8 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
         if (cancelled) return;
         isOverlayVisibleRef.current = visible;
         if (!visible) {
-          autoLockSessionEpochRef.current += 1;
+          releaseAutoLock();
           setManualLocked(false);
-          setAutoLocked(false);
         }
       });
       if (cancelled) {
@@ -427,21 +450,58 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
       cancelled = true;
       for (const fn of unlisteners) fn();
     };
-  }, [clearBannerNotice, clearSamplerProgress, showBannerNotice]);
+  }, [
+    clearBannerNotice,
+    clearSamplerProgress,
+    releaseAutoLock,
+    showBannerNotice,
+  ]);
 
   const effectiveCustomIcons = customInstrumentIcons ?? EMPTY_CUSTOM_ICONS;
 
-  // Auto-release temporary overdub click-through when returning to idle without touching manualLocked
+  // Auto-release temporary overdub click-through when returning to idle or when an armed start
+  // fast-fails back into idle without a separately observed active snapshot (never touches manualLocked)
   useEffect(() => {
     const prev = prevSnapshotStateRef.current;
     prevSnapshotStateRef.current = snapshot.state;
+    const isActive =
+      snapshot.state === "armed" ||
+      snapshot.state === "playing" ||
+      snapshot.state === "paused";
     const wasActive =
       prev === "armed" || prev === "playing" || prev === "paused";
-    if (wasActive && snapshot.state === "idle") {
-      autoLockSessionEpochRef.current += 1;
-      setAutoLocked(false);
+
+    if (isActive) {
+      autoLockObservedActiveRef.current = true;
+      clearAutoLockFallbackTimer();
+      return;
     }
-  }, [snapshot.state]);
+
+    if (snapshot.state === "idle") {
+      if (wasActive || autoLockObservedActiveRef.current) {
+        releaseAutoLock();
+        return;
+      }
+      if (autoLocked && autoLockIdleFallbackTimerRef.current === null) {
+        const sessionEpoch = autoLockSessionEpochRef.current;
+        autoLockIdleFallbackTimerRef.current = window.setTimeout(() => {
+          autoLockIdleFallbackTimerRef.current = null;
+          if (
+            !isMountedRef.current ||
+            autoLockSessionEpochRef.current !== sessionEpoch
+          ) {
+            return;
+          }
+          if (
+            snapshotStateRef.current === "idle" &&
+            !autoLockObservedActiveRef.current
+          ) {
+            releaseAutoLock();
+          }
+        }, 1200);
+      }
+    }
+  }, [snapshot.state, autoLocked, clearAutoLockFallbackTimer, releaseAutoLock]);
 
   // Only enable OS click-through when manually locked or temporarily auto-locked for overdub sync
   useEffect(() => {
@@ -575,26 +635,42 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
         speed,
         armedAudioSync: isDuetOverdub,
       });
+      let markRecorded = true;
       if (isDuetOverdub) {
+        const hadFastFailureBanner =
+          structuredBannerSeqRef.current !== bannerSeqBefore &&
+          activeBannerCodeRef.current !== null &&
+          PLAYBACK_BANNER_CODES.has(activeBannerCodeRef.current);
+        if (hadFastFailureBanner) {
+          markRecorded = false;
+        }
         if (
+          !hadFastFailureBanner &&
           isMountedRef.current &&
           isOverlayVisibleRef.current &&
           autoLockSessionEpochRef.current === lockEpochBefore &&
           !latestRef.current.manualLocked
         ) {
+          const curState = snapshotStateRef.current;
+          autoLockObservedActiveRef.current =
+            curState === "armed" ||
+            curState === "playing" ||
+            curState === "paused";
           setAutoLocked(true);
         }
-        flashNotice(
-          t("overlay.notice.armed", { track: activeSelectionName }),
-          "info"
-        );
+        if (!hadFastFailureBanner) {
+          flashNotice(
+            t("overlay.notice.armed", { track: activeSelectionName }),
+            "info"
+          );
+        }
       } else {
         flashNotice(
           t("overlay.notice.started", { track: activeSelectionName }),
           "success"
         );
       }
-      if (isMultiTrack && activeTrack) {
+      if (markRecorded && isMultiTrack && activeTrack) {
         setRecordedIds((prev) => new Set(prev).add(activeTrack.id));
       }
     } catch (err) {
@@ -619,8 +695,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
   const handleEmergencyStop = async () => {
     try {
       await onEmergencyStop();
-      autoLockSessionEpochRef.current += 1;
-      setAutoLocked(false);
+      releaseAutoLock();
       flashNotice(t("overlay.notice.stoppedManual"), "success");
     } catch (err) {
       const errText = formatError(err);
@@ -686,9 +761,8 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
           break;
         case "recover_overlay":
           isOverlayVisibleRef.current = true;
-          autoLockSessionEpochRef.current += 1;
+          releaseAutoLock();
           setManualLocked(false);
-          setAutoLocked(false);
           setExpanded(true);
           break;
         case "toggle_overlay":
@@ -697,9 +771,8 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
         case "toggle_click_through":
           if (!isOverlayVisibleRef.current) break;
           if (cur.manualLocked || cur.autoLocked) {
-            autoLockSessionEpochRef.current += 1;
+            releaseAutoLock();
             setManualLocked(false);
-            setAutoLocked(false);
           } else {
             setManualLocked(true);
           }
@@ -708,8 +781,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({
           void cur.handlePrimaryAction();
           break;
         case "emergency_stop":
-          autoLockSessionEpochRef.current += 1;
-          setAutoLocked(false);
+          releaseAutoLock();
           cur.flashNotice(cur.t("overlay.notice.emergencyStop"), "danger");
           if (cur.onRefreshSnapshot) {
             void cur.onRefreshSnapshot();

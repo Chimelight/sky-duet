@@ -57,7 +57,12 @@ import {
   readRecentLogs,
   testKeySequence,
 } from "../lib/bridge";
-import { useI18n, type TranslationKey } from "../lib/i18n";
+import {
+  formatKeyTestDoneMessage,
+  formatKeyTestStartMessage,
+  useI18n,
+  type TranslationKey,
+} from "../lib/i18n";
 import { ReleaseNotesView } from "./ReleaseNotesView";
 
 interface SettingsPageProps {
@@ -330,7 +335,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setKeyTestDone(null);
     try {
       const msg = await testKeySequence(grid, 3);
-      setKeyTestMsg(t("settings.keybinds.testStarted", { msg }));
+      const localizedMsg = formatKeyTestStartMessage(msg, grid, t, lang);
+      setKeyTestMsg(t("settings.keybinds.testStarted", { msg: localizedMsg }));
     } catch (err) {
       setKeyTestMsg(
         t("settings.keybinds.testFailed", { error: formatError(err) })
@@ -646,7 +652,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               </div>
               {keyTestDone.message && (
                 <div className="text-[11px] opacity-90">
-                  {keyTestDone.message}
+                  {formatKeyTestDoneMessage(keyTestDone, t, lang)}
                 </div>
               )}
               <div className="text-[11px] opacity-90">
