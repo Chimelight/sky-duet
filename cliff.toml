@@ -30,7 +30,9 @@ commit_parsers = [
   { message = "^docs", group = "Documentation" },
   { message = "^test", group = "Testing" },
   { message = "^ci", group = "CI / Build" },
+  { message = "^build", group = "CI / Build" },
   { message = "^chore", group = "Miscellaneous" },
+  { message = "^style", group = "Miscellaneous" },
 ]
 protect_breaking_commits = false
 filter_commits = false

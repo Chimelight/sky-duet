@@ -43,6 +43,126 @@ jobs:
       - name: Run commit validator self-test
         run: node scripts/check-commit-msg.mjs --self-test
 
+      - name: Run PR governance validator self-test
+        run: node scripts/check-pr-governance.mjs --self-test
+
+      - name: Run Issue governance validator self-test
+        run: node scripts/check-issue-governance.mjs --self-test
+
+      - name: Run SkyDuet arranger skill Python unit tests
+        run: python3 -m unittest discover -s skills/skyduet-arranger/tests -v
+
+      - name: Validate bilingual release notes and CHANGELOG (tag releases)
+        shell: bash
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            IS_TAG="true"
+          else
+            TAG="${INPUT_TAG:-v0.1.0-dev}"
+            IS_TAG="false"
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format (expected semver vX.Y.Z[-prerelease]): ${TAG}" >&2
+            exit 1
+          fi
+          if [ "$IS_TAG" != "true" ]; then
+            echo "Manual dispatch for '${TAG}'; skipping tag-only bilingual release notes gate."
+            exit 0
+          fi
+
+          RELEASE_TAG="$TAG" node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+
+            const tag = process.env.RELEASE_TAG || "";
+            const isPrerelease = tag.includes("-");
+            const version = tag.replace(/^v/, "");
+            const notesPath = path.join("docs", "releases", `${tag}.md`);
+            const changelogPath = "CHANGELOG.md";
+
+            const stripStandaloneHtmlComments = (raw) => {
+              const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+              const kept = [];
+              let i = 0;
+              while (i < lines.length) {
+                const trimmed = lines[i].trim();
+                if (trimmed.startsWith("<!--")) {
+                  if (trimmed.includes("-->")) {
+                    i += 1;
+                    continue;
+                  }
+                  i += 1;
+                  while (i < lines.length && !lines[i].includes("-->")) {
+                    i += 1;
+                  }
+                  if (i < lines.length) {
+                    i += 1;
+                  }
+                  continue;
+                }
+                kept.push(lines[i]);
+                i += 1;
+              }
+              return kept.join("\n").trim();
+            };
+
+            const issues = [];
+
+            if (!fs.existsSync(notesPath)) {
+              issues.push(`Missing bilingual release notes file: ${notesPath}`);
+            } else {
+              const rawNotes = fs.readFileSync(notesPath, "utf8").replace(/\r\n?/g, "\n");
+              const langRe = /<!--\s*lang:(zh-CN|en-US)\s*-->([\s\S]*?)<!--\s*\/lang:\1\s*-->/gi;
+              const found = new Set();
+              let match;
+              while ((match = langRe.exec(rawNotes)) !== null) {
+                const lang = match[1].toLowerCase() === "en-us" ? "en-US" : "zh-CN";
+                if (stripStandaloneHtmlComments(match[2])) {
+                  found.add(lang);
+                }
+              }
+              if (!found.has("zh-CN")) {
+                issues.push(`${notesPath} is missing a non-empty <!-- lang:zh-CN -->...<!-- /lang:zh-CN --> section.`);
+              }
+              if (!found.has("en-US")) {
+                issues.push(`${notesPath} is missing a non-empty <!-- lang:en-US -->...<!-- /lang:en-US --> section.`);
+              }
+            }
+
+            if (!fs.existsSync(changelogPath)) {
+              issues.push("Missing CHANGELOG.md at repository root.");
+            } else {
+              const changelog = fs.readFileSync(changelogPath, "utf8");
+              const escapedVer = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              const headingRe = new RegExp(`^##[ \\t]+(?:\\[v?${escapedVer}\\]|v?${escapedVer}(?=[ \\t]|$))`, "m");
+              if (!headingRe.test(changelog)) {
+                issues.push(`CHANGELOG.md does not contain a release heading for ${tag} (expected e.g. "## [${version}]").`);
+              }
+            }
+
+            if (issues.length === 0) {
+              console.log(`Bilingual release notes (${notesPath}) and CHANGELOG.md entry verified for ${tag}.`);
+              process.exit(0);
+            }
+
+            if (isPrerelease) {
+              for (const msg of issues) {
+                console.log(`::warning title=Pre-release documentation reminder::${msg} (prerelease tag ${tag} will fall back to git-cliff if custom notes are absent)`);
+              }
+              process.exit(0);
+            }
+
+            for (const msg of issues) {
+              console.error(`::error title=Stable release documentation gate::${msg}`);
+            }
+            console.error(`Stable release tag ${tag} blocked: prepare bilingual ${notesPath} (zh-CN + en-US) and update CHANGELOG.md before publishing.`);
+            process.exit(1);
+          '
+
       - name: Scan repository for leaked local absolute user paths
         shell: bash
         run: |
@@ -97,7 +217,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          DOC_TARGETS=(AGENTS.md CLAUDE.md CONTRIBUTING.md CONTRIBUTING.en.md README.md README.en.md .agents/skills docs)
+          DOC_TARGETS=(AGENTS.md CLAUDE.md CONTRIBUTING.md CONTRIBUTING.en.md README.md README.en.md CHANGELOG.md THIRD_PARTY_NOTICES.md .agents/skills skills docs .github)
           EXISTING=()
           for p in "${DOC_TARGETS[@]}"; do
             if [ -e "$p" ]; then
@@ -110,7 +230,7 @@ jobs:
           fi
 
           NUMERIC_NOREPLY=$(git grep -n -E '\b[0-9]+\+[A-Za-z0-9._-]+@users\.noreply\.github\.com\b' -- "${EXISTING[@]}" || true)
-          PERSONAL_EMAIL=$(git grep -n -i -E '[A-Za-z0-9._%+-]+@(gmail|qq|163|126|outlook|hotmail|live|icloud|me|yahoo|foxmail|sina)\.com\b' -- "${EXISTING[@]}" || true)
+          PERSONAL_EMAIL=$(git grep -n -i -E '[A-Za-z0-9._%+-]+@((gmail|qq|163|126|outlook|hotmail|live|icloud|me|yahoo|foxmail|sina|protonmail|aliyun|msn|zoho|fastmail)\.com|(proton|pm)\.me|yeah\.net|(hotmail|gmail)\.co\.uk|live\.cn)\b' -- "${EXISTING[@]}" || true)
 
           if [ -n "$NUMERIC_NOREPLY" ] || [ -n "$PERSONAL_EMAIL" ]; then
             echo "Public docs must use generic placeholders (<id>+<username>@users.noreply.github.com) instead of hardcoded personal IDs/emails:"
@@ -394,14 +514,36 @@ jobs:
         shell: pwsh
         env:
           BODY_PATH: ${{ steps.custom_notes.outputs.body_path }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           $ErrorActionPreference = "Stop"
           $cliffFile = "cliff-changelog.md"
-          if (-not (Test-Path -LiteralPath $cliffFile -PathType Leaf)) {
-            throw "Expected git-cliff output file '$cliffFile' was not generated."
+          $cliffExists = Test-Path -LiteralPath $cliffFile -PathType Leaf
+          $fallback = ""
+          if ($cliffExists) {
+            $fallback = Get-Content -LiteralPath $cliffFile -Raw -Encoding UTF8
+            Remove-Item -LiteralPath $cliffFile -Force -ErrorAction SilentlyContinue
           }
-          $fallback = Get-Content -LiteralPath $cliffFile -Raw -Encoding UTF8
-          Remove-Item -LiteralPath $cliffFile -Force -ErrorAction SilentlyContinue
+          if ([string]::IsNullOrWhiteSpace($fallback)) {
+            if (-not $cliffExists) {
+              Write-Host "::warning::git-cliff did not generate '$cliffFile'; using minimal bilingual fallback release notes."
+            } else {
+              Write-Host "::warning::git-cliff output for '$($env:RELEASE_TAG)' was empty; using minimal bilingual fallback release notes."
+            }
+            $fallback = @(
+              "<!-- lang:zh-CN -->"
+              "## SkyDuet $($env:RELEASE_TAG)"
+              ""
+              "本次发布未检测到相对上一标签的新增提交记录，完整变更见仓库 [CHANGELOG.md](https://github.com/Chimelight/sky-duet/blob/main/CHANGELOG.md)。"
+              "<!-- /lang:zh-CN -->"
+              ""
+              "<!-- lang:en-US -->"
+              "## SkyDuet $($env:RELEASE_TAG)"
+              ""
+              "No new commits were detected relative to the previous tag. See [CHANGELOG.md](https://github.com/Chimelight/sky-duet/blob/main/CHANGELOG.md) for full details."
+              "<!-- /lang:en-US -->"
+            ) -join "`n"
+          }
           [System.IO.File]::WriteAllText($env:BODY_PATH, $fallback, [System.Text.UTF8Encoding]::new($false))
 
       - name: Upload build artifacts

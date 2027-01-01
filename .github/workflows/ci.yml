@@ -44,6 +44,9 @@ jobs:
       - name: Run Issue governance validator self-test
         run: node scripts/check-issue-governance.mjs --self-test
 
+      - name: Run SkyDuet arranger skill Python unit tests
+        run: python3 -m unittest discover -s skills/skyduet-arranger/tests -v
+
       - name: Check commit messages and PR title policy
         shell: bash
         env:
@@ -153,7 +156,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          DOC_TARGETS=(AGENTS.md CLAUDE.md CONTRIBUTING.md CONTRIBUTING.en.md README.md README.en.md CHANGELOG.md THIRD_PARTY_NOTICES.md .agents/skills docs .github)
+          DOC_TARGETS=(AGENTS.md CLAUDE.md CONTRIBUTING.md CONTRIBUTING.en.md README.md README.en.md CHANGELOG.md THIRD_PARTY_NOTICES.md .agents/skills skills docs .github)
           EXISTING=()
           for p in "${DOC_TARGETS[@]}"; do
             if [ -e "$p" ]; then

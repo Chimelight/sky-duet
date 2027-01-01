@@ -5,7 +5,7 @@ description: Tauri 2 + Windows desktop concurrency, anti-freeze, resource lifecy
 
 # SkyDuet Tauri 桌面并发、工程契约与测试防漏规范
 
-更新：2026-12-31
+更新：2027-01-01
 
 适用范围：`Chimelight/sky-duet` 全仓开发与独立审校（Helium / Reviewer）。本规范吸收高星 Tauri 2 桌面项目工程实践（`clash-verge-rev/clash-verge-rev` 167k⭐、`cjpais/Handy` 44k⭐、`mediar-ai/screenpipe` 22.9k⭐）并结合本仓 Windows 实机复盘沉淀。凡改动 `apps/desktop/src-tauri/`、`crates/skyduet-platform/`、`apps/desktop/src/lib/bridge.ts` 或桌面窗口/热键/子进程/音频链路时，开发与审校均须逐条核对。
 
@@ -67,9 +67,10 @@ description: Tauri 2 + Windows desktop concurrency, anti-freeze, resource lifecy
 
 ## 五、独立审校（Helium）检查清单
 
-委派独立只读审校时，须逐条核对以下 5 项并按严重度给出带文件行号的结论（无问题时亦须写明尚未覆盖的原生验证缺口）：
+委派独立只读审校时，须逐条核对以下 6 项并按严重度给出带文件行号的结论（无问题时亦须写明尚未覆盖的原生验证缺口）：
 1. 新增或修改的 `#[tauri::command]`、热键与窗口回调是否全部遵守异步、固定锁序、挂起前释锁与无 `.lock().unwrap()` 要求；
 2. 持久化与跨窗事件是否正确处理旧数据迁移、重启存活及跨窗状态同步；
 3. 前端是否引入无超时 `invoke`、未清理的定时器/事件监听、模态框锁死或静默吞错；
 4. 新增双语文案（`zh-CN.json` / `en-US.json`）键集合是否 100% 一致、措辞自然克制且无内部 key 泄露；
-5. 每个修复的实机 Bug 是否具备能复现原缺陷的自动化回归测试，而非仅覆盖快乐路径。
+5. 每个修复的实机 Bug 是否具备能复现原缺陷的自动化回归测试，而非仅覆盖快乐路径；
+6. 凡新增外部输入解析（如 `inbox/`、JSON / MIDI / 清单文件或外部命令参数），必核查全部数值字段是否有界、下游是否用于数组分配或除法（防 OOM / 除零 / 溢出）；凡修改默认标签、增益、阈值或枚举定义，必执行 `git grep` 核对未改动的全部下游消费文件是否存在语义漂移。
