@@ -23,11 +23,13 @@ import {
 const bridgeMocks = vi.hoisted(() => ({
   hotkeyListeners: new Set<(action: HotkeyAction) => void>(),
   visibilityListeners: new Set<(visible: boolean) => void>(),
+  bannerListeners: new Set<(payload: { message: string; tone?: "info" | "success" | "danger"; code?: string }) => void>(),
   listInstruments: vi.fn(),
   getSettings: vi.fn(),
   saveSettings: vi.fn(),
   getActiveAnalysis: vi.fn(),
   getActiveProjectPath: vi.fn(),
+  startPlayback: vi.fn(),
   emergencyStop: vi.fn(),
   setOverlayVisibility: vi.fn(),
   setOverlayClickThrough: vi.fn(),
@@ -113,7 +115,7 @@ vi.mock("../../lib/bridge", () => ({
   updateInstrumentSustain: vi.fn(),
   calibrateSceneKey: vi.fn(),
   runAutoSampler: vi.fn(),
-  startPlayback: vi.fn().mockResolvedValue(undefined),
+  startPlayback: (...args: unknown[]) => bridgeMocks.startPlayback(...args),
   togglePause: vi.fn().mockResolvedValue(undefined),
   emergencyStop: (...args: unknown[]) => bridgeMocks.emergencyStop(...args),
   setOverlayVisibility: (...args: unknown[]) =>
@@ -137,7 +139,22 @@ vi.mock("../../lib/bridge", () => ({
   onInstrumentsUpdated: vi.fn().mockResolvedValue(() => {}),
   onInstrumentIconsUpdated: vi.fn().mockResolvedValue(() => {}),
   onPlaybackSnapshot: vi.fn().mockResolvedValue(() => {}),
-  onOverlayBanner: vi.fn().mockResolvedValue(() => {}),
+  onOverlayBanner: vi
+    .fn()
+    .mockImplementation(
+      async (
+        cb: (payload: {
+          message: string;
+          tone?: "info" | "success" | "danger";
+          code?: string;
+        }) => void
+      ) => {
+        bridgeMocks.bannerListeners.add(cb);
+        return () => {
+          bridgeMocks.bannerListeners.delete(cb);
+        };
+      }
+    ),
   onSamplerProgress: vi.fn().mockResolvedValue(() => {}),
   onUpdateProgress: vi.fn().mockResolvedValue(() => {}),
   onOverlayVisibility: vi
@@ -217,6 +234,16 @@ function emitHotkey(action: HotkeyAction) {
   }
 }
 
+function emitOverlayBanner(payload: {
+  message: string;
+  tone?: "info" | "success" | "danger";
+  code?: string;
+}) {
+  for (const cb of bridgeMocks.bannerListeners) {
+    cb(payload);
+  }
+}
+
 function renderStandaloneOverlayView(overrides?: {
   enableGlobalHotkeys?: boolean;
   onEmergencyStop?: () => Promise<void>;
@@ -258,6 +285,8 @@ describe("Overlay cross-window state sync & error handling (GitHub Issue #49)", 
     window.history.pushState({}, "", "/");
     bridgeMocks.hotkeyListeners.clear();
     bridgeMocks.visibilityListeners.clear();
+    bridgeMocks.bannerListeners.clear();
+    bridgeMocks.startPlayback.mockReset().mockResolvedValue(undefined);
     bridgeMocks.listInstruments.mockReset().mockResolvedValue([SAMPLE_PIANO]);
     bridgeMocks.getSettings.mockReset().mockResolvedValue(SAMPLE_SETTINGS);
     bridgeMocks.saveSettings
@@ -1166,5 +1195,158 @@ describe("Overlay click-through dual-lock & hotkey decoupling (GitHub Issue #96)
       "data-tone",
       "danger"
     );
+  });
+
+  it("releases autoLocked on fast armed failure banner or idle fallback without touching manualLocked (#113)", async () => {
+    const onStartTrack = vi.fn().mockResolvedValue(undefined);
+    const { rerenderSnapshot } = renderDuetOverlay({ onStartTrack });
+
+    await waitFor(() => {
+      expect(bridgeMocks.bannerListeners.size).toBeGreaterThan(0);
+    });
+
+    // 1. Arm overdub track -> enters autoLocked, then immediate armed_stream_failed banner arrives while still idle
+    fireEvent.click(screen.getByText("对拍副轨"));
+    fireEvent.click(screen.getByTestId("overlay-mini-play-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("overlay-lock-badge")).toHaveAttribute(
+        "data-lock-source",
+        "auto"
+      );
+    });
+
+    act(() => {
+      emitOverlayBanner({
+        message: "audio loopback failed",
+        tone: "danger",
+        code: "armed_stream_failed",
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("overlay-lock-badge")).not.toBeInTheDocument();
+      expect(screen.getByTestId("overlay-lock-btn")).toBeInTheDocument();
+      expect(bridgeMocks.setOverlayClickThrough).toHaveBeenLastCalledWith(false);
+    });
+
+    // 2. If backend fast-fails back into idle without a separate armed render or banner,
+    // the bounded idle fallback clears autoLocked while preserving manualLocked when set
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("overlay-mini-play-btn"));
+        await Promise.resolve();
+      });
+      expect(screen.getByTestId("overlay-lock-badge")).toHaveAttribute(
+        "data-lock-source",
+        "auto"
+      );
+
+      act(() => {
+        vi.advanceTimersByTime(1250);
+      });
+      expect(screen.queryByTestId("overlay-lock-badge")).not.toBeInTheDocument();
+      expect(screen.getByTestId("overlay-lock-btn")).toBeInTheDocument();
+
+      // Manual lock must remain untouched across armed banner failure and idle fallback
+      fireEvent.click(screen.getByTestId("overlay-lock-btn"));
+      expect(screen.getByTestId("overlay-lock-badge")).toHaveAttribute(
+        "data-lock-source",
+        "manual"
+      );
+      act(() => {
+        emitOverlayBanner({
+          message: "audio loopback failed",
+          tone: "danger",
+          code: "armed_stream_failed",
+        });
+        rerenderSnapshot({ ...makeMockIdleSnapshot(), state: "idle" });
+        vi.advanceTimersByTime(1500);
+      });
+      expect(screen.getByTestId("overlay-lock-badge")).toHaveAttribute(
+        "data-lock-source",
+        "manual"
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("throws when App::handleStartTrack cannot find target track report so overlay never sticks in autoLocked (#113)", async () => {
+    window.history.pushState({}, "", "/?window=overlay");
+    const missingReportAnalysis = makeMockAnalysis({
+      project: makeMockProject({
+        tracks: [
+          {
+            id: "t1",
+            name: "基准主轨",
+            sourceKind: "pitched",
+            role: "melody",
+            recordOrder: 1,
+            isAnchorTrack: true,
+            muted: false,
+            mapping: {
+              mode: "melody_15key",
+              targetInstrumentId: "piano_standard",
+              octaveShift: 0,
+            },
+            sourceNotes: [],
+          },
+          {
+            id: "t2_missing_report",
+            name: "缺失映射轨",
+            sourceKind: "pitched",
+            role: "harmony",
+            recordOrder: 2,
+            isAnchorTrack: false,
+            muted: false,
+            mapping: {
+              mode: "melody_15key",
+              targetInstrumentId: "piano_standard",
+              octaveShift: 0,
+            },
+            sourceNotes: [],
+          },
+        ],
+      }),
+      // Intentionally omit t2_missing_report from mappedTracks
+      mappedTracks: [
+        {
+          trackId: "t1",
+          trackName: "基准主轨",
+          instrumentId: "piano_standard",
+          mode: "melody_15key",
+          totalSourceNotes: 1,
+          mappedNotes: 1,
+          accidentalCount: 0,
+          foldedCount: 0,
+          foldRatio: 0,
+          chosenOctaveShift: 0,
+          events: [
+            {
+              timeMs: 0,
+              durationMs: 300,
+              keyIndex: 0,
+              sourceMidi: 60,
+              wasFolded: false,
+              wasAccidental: false,
+              velocity: 100,
+            },
+          ],
+        },
+      ],
+    });
+    bridgeMocks.getActiveAnalysis.mockResolvedValue(missingReportAnalysis);
+
+    render(<App />);
+    const missingTrackBtn = await screen.findByText("缺失映射轨");
+    fireEvent.click(missingTrackBtn);
+    fireEvent.click(screen.getByTestId("overlay-mini-play-btn"));
+
+    const errBanner = await screen.findByTestId("overlay-banner");
+    expect(errBanner).toHaveAttribute("data-tone", "danger");
+    expect(bridgeMocks.startPlayback).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("overlay-lock-badge")).not.toBeInTheDocument();
+    expect(screen.getByTestId("overlay-lock-btn")).toBeInTheDocument();
   });
 });

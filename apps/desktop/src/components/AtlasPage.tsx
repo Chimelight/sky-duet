@@ -15,6 +15,8 @@ import {
   X,
 } from "lucide-react";
 import {
+  DEFAULT_DRUM_PAD_LABELS,
+  DEFAULT_DRUM_STANDARD_PAD_LABELS,
   DEFAULT_REALM_SPOTS,
   DRUM_ROLE_PRESETS,
   KEY_NAMES,
@@ -67,7 +69,14 @@ interface AtlasPageProps {
   onSaveCustomSpots: (spots: CustomRealmSpot[]) => Promise<boolean>;
 }
 
-const PRESET_ROLE_SET = new Set<string>(DRUM_ROLE_PRESETS);
+const DRUM_WIZARD_ROLE_OPTIONS: readonly string[] = Array.from(
+  new Set<string>([
+    ...DRUM_ROLE_PRESETS,
+    ...DEFAULT_DRUM_PAD_LABELS,
+    ...DEFAULT_DRUM_STANDARD_PAD_LABELS,
+  ])
+);
+const PRESET_ROLE_SET = new Set<string>(DRUM_WIZARD_ROLE_OPTIONS);
 
 const DEFAULT_KEYS_15 = [
   "Y",
@@ -1499,7 +1508,7 @@ export const AtlasPage: React.FC<AtlasPageProps> = ({
                         }}
                         className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2 py-1 text-xs"
                       >
-                        {DRUM_ROLE_PRESETS.map((role) => (
+                        {DRUM_WIZARD_ROLE_OPTIONS.map((role) => (
                           <option key={role} value={role}>
                             {drumPadLabel(role)}
                           </option>

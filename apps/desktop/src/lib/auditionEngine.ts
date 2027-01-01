@@ -215,6 +215,8 @@ export class AuditionEngine {
   private trackGainNodes = new Map<string, GainNode>();
   private trackMix = new Map<string, TrackMixConfig>();
   private trackGainValues = new Map<string, number>();
+  private masterLimiter: DynamicsCompressorNode | null = null;
+  private masterLimiterCtx: AudioContext | null = null;
 
   private samplePackCache = new Map<string, CachedSamplePack>();
   private missingSamplePacks = new Set<string>();
@@ -291,6 +293,55 @@ export class AuditionEngine {
     }
   }
 
+  private ensureMasterDestination(ctx: AudioContext): AudioNode {
+    if (this.masterLimiter && this.masterLimiterCtx === ctx) {
+      return this.masterLimiter;
+    }
+    this.disconnectMasterLimiter();
+    if (typeof ctx.createDynamicsCompressor !== "function") {
+      return ctx.destination;
+    }
+    try {
+      const limiter = ctx.createDynamicsCompressor();
+      const now = ctx.currentTime;
+      const setParam = (param: AudioParam | undefined, val: number) => {
+        if (!param) return;
+        try {
+          if (typeof param.setValueAtTime === "function") {
+            param.setValueAtTime(val, now);
+          } else {
+            param.value = val;
+          }
+        } catch {
+          param.value = val;
+        }
+      };
+      setParam(limiter.threshold, -6);
+      setParam(limiter.knee, 10);
+      setParam(limiter.ratio, 12);
+      setParam(limiter.attack, 0.003);
+      setParam(limiter.release, 0.12);
+      limiter.connect(ctx.destination);
+      this.masterLimiter = limiter;
+      this.masterLimiterCtx = ctx;
+      return limiter;
+    } catch {
+      return ctx.destination;
+    }
+  }
+
+  private disconnectMasterLimiter(): void {
+    if (this.masterLimiter) {
+      try {
+        this.masterLimiter.disconnect();
+      } catch {
+        // ignore already disconnected master limiter
+      }
+      this.masterLimiter = null;
+      this.masterLimiterCtx = null;
+    }
+  }
+
   private ensureTrackGainNode(ctx: AudioContext, trackId: string): GainNode {
     const existing = this.trackGainNodes.get(trackId);
     if (existing) return existing;
@@ -298,7 +349,7 @@ export class AuditionEngine {
     const gainNode = ctx.createGain();
     const initialGain = this.trackGainValues.get(trackId) ?? 1;
     this.setGainImmediate(gainNode, initialGain, ctx.currentTime);
-    gainNode.connect(ctx.destination);
+    gainNode.connect(this.ensureMasterDestination(ctx));
     this.trackGainNodes.set(trackId, gainNode);
     return gainNode;
   }
@@ -784,7 +835,7 @@ export class AuditionEngine {
     this.resumeContextIfSuspended(ctx);
     await this.loadSamplePack(inst.id);
     const now = ctx.currentTime + 0.008;
-    const previewDest = ctx.destination;
+    const previewDest = this.ensureMasterDestination(ctx);
     const prevKey = this.targetKey;
     this.targetKey = targetKey;
     try {
@@ -797,7 +848,7 @@ export class AuditionEngine {
         keyIndex,
         undefined,
         durationMs,
-        0.78
+        0.58
       );
     } finally {
       this.targetKey = prevKey;
@@ -811,6 +862,7 @@ export class AuditionEngine {
     this.stop();
     this.clearIdleSuspendTimer();
     this.disconnectAllTrackGains();
+    this.disconnectMasterLimiter();
     this.clearSampleCache();
     this.listeners.clear();
     const ctx = this.ctx;
@@ -1034,7 +1086,7 @@ export class AuditionEngine {
         : when + Math.min(3.5, sampleBuf.duration || 1.2);
 
       const loudnessComp = dbToClampedLinearGain(cachedPack?.keyGainDb.get(keyIndex));
-      const effectiveGain = Math.min(1.5, gainLevel * 1.15 * loudnessComp);
+      const effectiveGain = Math.min(1.05, gainLevel * 1.15 * loudnessComp);
 
       env.gain.setValueAtTime(effectiveGain, when);
       if (inst?.supportsSustain) {

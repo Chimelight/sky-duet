@@ -2004,7 +2004,9 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
     speed: number;
     armedAudioSync: boolean;
   }) => {
-    if (!activeAnalysis) return;
+    if (!activeAnalysis) {
+      throw new Error("No active project loaded");
+    }
     const isMultiTrack = activeAnalysis.project.tracks.length > 1;
     const hasSoloMixdown =
       isMultiTrack && Boolean(activeAnalysis.soloMixdownReport);
@@ -2014,7 +2016,9 @@ const AppContent: React.FC<AppContentProps> = ({ onLocaleChange }) => {
         ? activeAnalysis.soloMixdownReport
         : activeAnalysis.mappedTracks[0]
       : activeAnalysis.mappedTracks.find((r) => r.trackId === params.trackId);
-    if (!report) return;
+    if (!report) {
+      throw new Error(`Target track report not found: ${params.trackId}`);
+    }
 
     const anchorReport = activeAnalysis.mappedTracks.find(
       (r) => r.trackId === activeAnalysis.anchorTrackId

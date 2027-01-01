@@ -1006,4 +1006,90 @@ describe("AuditionEngine (V1 & V2)", () => {
     expect(getDefaultGmDrumMap("drum_fortune")).toEqual(DEFAULT_GM_DRUM_MAP);
     expect(getDefaultGmDrumMap("drum_prophecy")).toEqual(DEFAULT_GM_DRUM_MAP);
   });
+
+  it("inserts master DynamicsCompressorNode soft limiter before ctx.destination, clamps +6 dB previewKey gain, and cleans up on dispose (#113)", async () => {
+    const harness = createMockAudioContext("running");
+    const createdCompressors: Array<{
+      threshold: MockAudioParam;
+      knee: MockAudioParam;
+      ratio: MockAudioParam;
+      attack: MockAudioParam;
+      release: MockAudioParam;
+      connectedTo: unknown[];
+      disconnected: boolean;
+      connect: ReturnType<typeof vi.fn>;
+      disconnect: ReturnType<typeof vi.fn>;
+    }> = [];
+
+    (
+      harness.ctx as unknown as {
+        createDynamicsCompressor?: () => unknown;
+      }
+    ).createDynamicsCompressor = vi.fn(() => {
+      const comp = {
+        threshold: createMockAudioParam(-24),
+        knee: createMockAudioParam(30),
+        ratio: createMockAudioParam(12),
+        attack: createMockAudioParam(0.003),
+        release: createMockAudioParam(0.25),
+        connectedTo: [] as unknown[],
+        disconnected: false,
+        connect: vi.fn((dest: unknown) => {
+          comp.connectedTo.push(dest);
+          return dest;
+        }),
+        disconnect: vi.fn(() => {
+          comp.disconnected = true;
+        }),
+      };
+      createdCompressors.push(comp);
+      return comp;
+    });
+
+    const engine = createEngine(harness);
+    await engine.loadSamplePack("loud_piano", {
+      instrumentId: "loud_piano",
+      sampleRate: 48000,
+      keyWavsBase64: { 0: "UklGRg==" },
+      keyGainDb: { 0: 6 },
+      referencePeakDb: -12,
+    });
+
+    const inst = makeInstrument({ id: "loud_piano" });
+    const prevGainCount = harness.gainNodes.length;
+    await engine.previewKey(inst, 0, 0, 300);
+
+    // Master limiter created once and wired straight to ctx.destination
+    expect(createdCompressors).toHaveLength(1);
+    const limiter = createdCompressors[0];
+    expect(limiter.connectedTo).toContain(harness.ctx.destination);
+    expect(limiter.threshold.value).toBe(-6);
+    expect(limiter.ratio.value).toBe(12);
+
+    // Preview voice connects to master limiter and clamps max gain <= 1.05 (0.85 * 1.05 = 0.8925 < 1.0)
+    const previewEnv = harness.gainNodes[prevGainCount];
+    expect(previewEnv.connectedTo).toContain(limiter);
+    const appliedGain = previewEnv.gain.valueCalls[0]?.value ?? 0;
+    expect(appliedGain).toBeCloseTo(1.05, 5);
+
+    // Multi-track playback also routes through the same master limiter (no duplicate compressors)
+    engine.load({
+      durationMs: 1000,
+      tracks: [
+        makeTrack("t1", [{ timeMs: 0, durationMs: 200, keyIndex: 0, velocity: 127 }], {
+          instrumentId: "loud_piano",
+          instrument: inst,
+        }),
+      ],
+    });
+    await engine.play();
+    expect(createdCompressors).toHaveLength(1);
+    expect(
+      harness.gainNodes.some((g) => g.connectedTo.includes(limiter))
+    ).toBe(true);
+
+    // Dispose disconnects master limiter cleanly
+    engine.dispose();
+    expect(limiter.disconnected).toBe(true);
+  });
 });

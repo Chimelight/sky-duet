@@ -4,9 +4,16 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import zhCN from "../../locales/zh-CN.json";
 import enUS from "../../locales/en-US.json";
-import type { InstrumentProfile, LocaleMode } from "../../types";
+import {
+  DEFAULT_DRUM_PAD_LABELS,
+  DEFAULT_DRUM_STANDARD_PAD_LABELS,
+  type InstrumentProfile,
+  type LocaleMode,
+} from "../../types";
 import {
   I18nProvider,
+  formatHighlightReason,
+  formatKeyTestDoneMessage,
   resolveLang,
   useI18n,
   type I18nContextValue,
@@ -309,5 +316,40 @@ describe("I18nProvider, useI18n & resolveLang runtime behavior", () => {
     expect(ctx.quietnessLabel("中")).toBe("Medium");
     expect(ctx.quietnessLabel("低")).toBe("Low");
     expect(ctx.quietnessLabel("unknown_level")).toBe("unknown_level");
+
+    // Issue #113: all default drum pad labels (generic & calibrated drum_standard),
+    // highlight reasons, and key-test completion messages have zero CJK leakage in en-US
+    const cjkRe = /[\u4e00-\u9fff]/;
+    for (const lbl of [
+      ...DEFAULT_DRUM_PAD_LABELS,
+      ...DEFAULT_DRUM_STANDARD_PAD_LABELS,
+    ]) {
+      const translated = ctx.drumPadLabel(lbl);
+      expect(translated.trim().length).toBeGreaterThan(0);
+      expect(translated, `CJK leak for drum label '${lbl}'`).not.toMatch(cjkRe);
+    }
+
+    const sampleReasons = [
+      "整曲时长已在留影安全窗内，建议完整录制",
+      "高复现副歌段落，多轨合奏层次丰满，主旋律活跃抓耳，起止乐句完整",
+      "节奏稳定、适合留影录制",
+      "未知中文原因兜底测试",
+    ];
+    for (const reason of sampleReasons) {
+      const localized = formatHighlightReason(reason, ctx.t, "en-US");
+      expect(localized.trim().length).toBeGreaterThan(0);
+      expect(localized, `CJK leak for reason '${reason}'`).not.toMatch(cjkRe);
+    }
+
+    const keyTestCases = [
+      { completed: true, keyCount: 15, message: "15 键逐键测试完成" },
+      { completed: false, keyCount: 15, message: "已取消键位逐键测试" },
+      { completed: false, keyCount: 8, message: "已急停并中止键位测试" },
+    ];
+    for (const tc of keyTestCases) {
+      const localized = formatKeyTestDoneMessage(tc, ctx.t, "en-US");
+      expect(localized.trim().length).toBeGreaterThan(0);
+      expect(localized, `CJK leak for keyTest '${tc.message}'`).not.toMatch(cjkRe);
+    }
   });
 });
