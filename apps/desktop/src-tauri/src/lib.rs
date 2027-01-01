@@ -29,7 +29,7 @@ use skyduet_platform::diagnostics::{
 };
 use skyduet_platform::driver::{
     create_default_audio_source, create_default_key_driver, is_process_elevated, AudioDeviceInfo,
-    PlatformError, SafeKeyGuard,
+    AudioLoopbackSource, KeyOutputDriver, PlatformError, SafeKeyGuard,
 };
 use skyduet_platform::hotkeys::{parse_hotkey_spec, HotkeyGuardState, HotkeyModifiers};
 use skyduet_platform::sampler::{
@@ -155,8 +155,8 @@ fn overlay_window_spec() -> OverlayWindowSpec {
 }
 
 fn ensure_overlay_allowed(state: &SharedAppState) -> Result<(), String> {
-    if state.app_shutting_down.load(Ordering::SeqCst) {
-        return Err("应用正在退出，已拒绝创建悬浮窗".to_string());
+    if state.is_runtime_blocked_for_shutdown() {
+        return Err("应用正在退出或更新，已拒绝创建悬浮窗".to_string());
     }
     Ok(())
 }
@@ -182,9 +182,9 @@ fn ensure_overlay_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String
             .build()
             .map_err(|e| e.to_string())?;
     if let Some(state) = app.try_state::<SharedAppState>() {
-        if state.app_shutting_down.load(Ordering::SeqCst) {
+        if state.is_runtime_blocked_for_shutdown() {
             let _ = win.destroy();
-            return Err("应用正在退出，已销毁新建悬浮窗".to_string());
+            return Err("应用正在退出或更新，已销毁新建悬浮窗".to_string());
         }
         state
             .logger
@@ -218,12 +218,15 @@ fn shutdown_runtime_before_exit(
     }
 }
 
-/// Two-phase NSIS update launch sequence guarded by `overlay_window_lock`:
-/// 1. Reversibly quiesces active runtime tasks (playback/AI/sampler) and destroys any existing
-///    overlay window BEFORE spawning the installer, without latching irreversible shutdown flags.
-/// 2. Spawns the installer while `overlay_window_lock` prevents concurrent overlay creation.
+/// Two-phase NSIS update launch sequence guarded by RAII `update_launching`:
+/// 1. Sets `update_launching` (automatically cleared on drop) so `is_runtime_blocked_for_shutdown()`
+///    immediately blocks concurrent overlay creation, playback, key testing, calibration, sampling,
+///    file dialogs, and non-emergency-stop hotkeys during the launch window.
+/// 2. Reversibly quiesces active runtime tasks and acquires `overlay_window_lock` ONLY around
+///    `destroy_overlay()` (never across `Command::spawn()`).
 /// 3. Latches irreversible `mark_shutting_down` ONLY after `spawn_installer` succeeds; if spawn
-///    fails (e.g., Defender/SmartScreen block), the live app remains fully functional.
+///    fails (e.g., Defender/SmartScreen block), `_launching_guard` resets `update_launching` so
+///    the live app remains fully functional.
 fn quiesce_and_spawn_update_installer<D, S, E>(
     state: &SharedAppState,
     reason: &str,
@@ -234,9 +237,14 @@ where
     D: FnOnce(),
     S: FnOnce() -> Result<(), E>,
 {
-    let _overlay_guard = state.overlay_window_lock.lock().ok();
+    state.update_launching.store(true, Ordering::SeqCst);
+    let _launching_guard = AtomicFlagGuard(Arc::clone(&state.update_launching));
+
     state.quiesce_runtime_for_update_launch(reason);
-    destroy_overlay();
+    {
+        let _overlay_guard = state.overlay_window_lock.lock().ok();
+        destroy_overlay();
+    }
     spawn_installer()?;
     state.mark_shutting_down(reason);
     Ok(())
@@ -862,8 +870,10 @@ pub struct SharedAppState {
     pub playback_run_id: Arc<AtomicU64>,
     pub pause_flag: Arc<AtomicBool>,
     pub app_shutting_down: Arc<AtomicBool>,
+    pub update_launching: Arc<AtomicBool>,
     pub sampler_running: Arc<AtomicBool>,
     pub sampler_cancel_flag: Arc<AtomicBool>,
+    pub calibration_cancel_flag: Arc<AtomicBool>,
     pub update_cancel: Arc<AtomicBool>,
     pub update_running: Arc<AtomicBool>,
     pub file_dialog_open: Arc<AtomicBool>,
@@ -990,8 +1000,10 @@ impl SharedAppState {
             playback_run_id: Arc::new(AtomicU64::new(0)),
             pause_flag: Arc::new(AtomicBool::new(false)),
             app_shutting_down: Arc::new(AtomicBool::new(false)),
+            update_launching: Arc::new(AtomicBool::new(false)),
             sampler_running: Arc::new(AtomicBool::new(false)),
             sampler_cancel_flag: Arc::new(AtomicBool::new(false)),
+            calibration_cancel_flag: Arc::new(AtomicBool::new(false)),
             update_cancel: Arc::new(AtomicBool::new(false)),
             update_running: Arc::new(AtomicBool::new(false)),
             file_dialog_open: Arc::new(AtomicBool::new(false)),
@@ -1014,28 +1026,42 @@ impl SharedAppState {
         self.data_dir.join("user_samples")
     }
 
-    fn begin_new_playback_run(&self) -> (u64, Arc<AtomicBool>) {
+    fn is_runtime_blocked_for_shutdown(&self) -> bool {
+        self.app_shutting_down.load(Ordering::SeqCst)
+            || self.update_launching.load(Ordering::SeqCst)
+    }
+
+    fn begin_new_playback_run(&self) -> Result<(u64, Arc<AtomicBool>), String> {
+        if self.is_runtime_blocked_for_shutdown() {
+            return Err("应用正在退出或更新，已拒绝启动演奏任务".to_string());
+        }
         let new_stop = Arc::new(AtomicBool::new(false));
-        let (run_id, prev_stop) = if let Ok(mut guard) = self.active_run_stop.lock() {
+        let (run_id, prev_stop) = {
+            let mut guard = self
+                .active_run_stop
+                .lock()
+                .map_err(|_| "演奏状态锁异常，无法启动新任务".to_string())?;
+            if self.is_runtime_blocked_for_shutdown() {
+                return Err("应用正在退出或更新，已拒绝启动演奏任务".to_string());
+            }
             let next_id = self
                 .playback_run_id
                 .fetch_add(1, Ordering::SeqCst)
                 .wrapping_add(1);
             let prev = guard.replace(Arc::clone(&new_stop));
+            self.stop_flag.store(false, Ordering::SeqCst);
+            self.pause_flag.store(false, Ordering::SeqCst);
             (next_id, prev)
-        } else {
-            let next_id = self
-                .playback_run_id
-                .fetch_add(1, Ordering::SeqCst)
-                .wrapping_add(1);
-            (next_id, None)
         };
         if let Some(prev) = prev_stop {
             prev.store(true, Ordering::SeqCst);
         }
-        self.stop_flag.store(false, Ordering::SeqCst);
-        self.pause_flag.store(false, Ordering::SeqCst);
-        (run_id, new_stop)
+        if self.is_runtime_blocked_for_shutdown() {
+            new_stop.store(true, Ordering::SeqCst);
+            self.stop_flag.store(true, Ordering::SeqCst);
+            return Err("应用正在退出或更新，已拒绝启动演奏任务".to_string());
+        }
+        Ok((run_id, new_stop))
     }
 
     fn is_playback_run_current(&self, run_id: u64) -> bool {
@@ -1101,6 +1127,7 @@ impl SharedAppState {
         self.stop_flag.store(true, Ordering::SeqCst);
         self.pause_flag.store(false, Ordering::SeqCst);
         self.sampler_cancel_flag.store(true, Ordering::SeqCst);
+        self.calibration_cancel_flag.store(true, Ordering::SeqCst);
         if let Ok(mut st) = self.playback_state.lock() {
             *st = PlaybackState::Idle;
         }
@@ -1113,6 +1140,7 @@ impl SharedAppState {
 
     fn quiesce_runtime_for_update_launch(&self, reason: &str) {
         self.sampler_cancel_flag.store(true, Ordering::SeqCst);
+        self.calibration_cancel_flag.store(true, Ordering::SeqCst);
         self.trigger_emergency_stop(reason);
     }
 
@@ -1121,12 +1149,13 @@ impl SharedAppState {
         self.hotkey_shutdown.store(true, Ordering::SeqCst);
         self.update_cancel.store(true, Ordering::SeqCst);
         self.sampler_cancel_flag.store(true, Ordering::SeqCst);
+        self.calibration_cancel_flag.store(true, Ordering::SeqCst);
         self.trigger_emergency_stop(reason);
     }
 
     fn try_acquire_sampler(&self) -> Result<AtomicFlagGuard, String> {
-        if self.app_shutting_down.load(Ordering::SeqCst) {
-            return Err("应用正在退出，已取消自动采音".to_string());
+        if self.is_runtime_blocked_for_shutdown() {
+            return Err("应用正在退出或更新，已取消自动采音".to_string());
         }
         if self
             .sampler_running
@@ -1137,10 +1166,10 @@ impl SharedAppState {
         }
         let guard = AtomicFlagGuard(Arc::clone(&self.sampler_running));
         self.sampler_cancel_flag.store(false, Ordering::SeqCst);
-        if self.app_shutting_down.load(Ordering::SeqCst) {
+        if self.is_runtime_blocked_for_shutdown() {
             self.sampler_cancel_flag.store(true, Ordering::SeqCst);
             drop(guard);
-            return Err("应用正在退出，已取消自动采音".to_string());
+            return Err("应用正在退出或更新，已取消自动采音".to_string());
         }
         Ok(guard)
     }
@@ -1441,7 +1470,14 @@ impl Drop for FileDialogGuard {
 }
 
 fn try_acquire_file_dialog(state: &SharedAppState, zh: bool) -> Result<FileDialogGuard, String> {
-    state
+    if state.is_runtime_blocked_for_shutdown() {
+        return Err(if zh {
+            "应用正在退出或更新，无法打开文件选择窗口".to_string()
+        } else {
+            "SkyDuet is shutting down or updating; cannot open a file dialog.".to_string()
+        });
+    }
+    let guard = state
         .file_dialog_open
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .map(|_| FileDialogGuard {
@@ -1453,7 +1489,16 @@ fn try_acquire_file_dialog(state: &SharedAppState, zh: bool) -> Result<FileDialo
             } else {
                 "A file dialog is already open. Please finish or close it first.".to_string()
             }
-        })
+        })?;
+    if state.is_runtime_blocked_for_shutdown() {
+        drop(guard);
+        return Err(if zh {
+            "应用正在退出或更新，无法打开文件选择窗口".to_string()
+        } else {
+            "SkyDuet is shutting down or updating; cannot open a file dialog.".to_string()
+        });
+    }
+    Ok(guard)
 }
 
 #[cfg(windows)]
@@ -2875,6 +2920,9 @@ async fn test_key_sequence(
 ) -> Result<String, String> {
     let st = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if st.is_runtime_blocked_for_shutdown() {
+            return Err("应用正在退出或更新，已拒绝启动键位测试".to_string());
+        }
         let settings = st.settings.lock().map_err(|e| e.to_string())?.clone();
         let lower = grid.trim().to_lowercase();
         let (normalized_grid, key_labels): (String, Vec<String>) =
@@ -2902,13 +2950,17 @@ async fn test_key_sequence(
             return Err(err);
         }
 
+        if st.is_runtime_blocked_for_shutdown() {
+            return Err("应用正在退出或更新，已取消键位测试".to_string());
+        }
+
         // Automatically focused Sky.exe already; keep countdown at most 1s
         let clamped_delay = delay_sec.min(1);
         let key_count = key_labels.len();
 
         // Issue #45: assign an isolated per-run stop token + monotonic run ID
         // (stops any previous run immediately without racy 25ms flag toggling).
-        let (my_run_id, run_stop) = st.begin_new_playback_run();
+        let (my_run_id, run_stop) = st.begin_new_playback_run()?;
 
         let active_keys = Arc::clone(&st.live_active_keys);
         let progress_ms = Arc::clone(&st.live_progress_ms);
@@ -2994,7 +3046,9 @@ async fn test_key_sequence(
 
             let driver = SafeKeyGuard::new(BoxedKeyDriver(create_default_key_driver()));
             for (idx, label) in key_labels.iter().enumerate() {
-                if run_stop.load(Ordering::SeqCst) {
+                if run_stop.load(Ordering::SeqCst)
+                    || st_for_thread.is_runtime_blocked_for_shutdown()
+                {
                     driver.release_all_pressed();
                     let stop_msg = "已急停并中止键位测试".to_string();
                     if st_for_thread.finish_playback_run_if_current(
@@ -3315,6 +3369,41 @@ fn analyze_and_store_new(
     Ok(res)
 }
 
+fn run_calibration_capture_with_session<D: KeyOutputDriver>(
+    state: &SharedAppState,
+    audio_source: &dyn AudioLoopbackSource,
+    device_id: Option<&str>,
+    key_driver: &SafeKeyGuard<D>,
+    key0: &str,
+) -> Result<(Vec<f32>, u32), PlatformError> {
+    if state.is_runtime_blocked_for_shutdown() {
+        return Err(PlatformError::AudioLoopback("自动识调已取消".to_string()));
+    }
+    state.calibration_cancel_flag.store(false, Ordering::SeqCst);
+    if state.is_runtime_blocked_for_shutdown() {
+        state.calibration_cancel_flag.store(true, Ordering::SeqCst);
+        return Err(PlatformError::AudioLoopback("自动识调已取消".to_string()));
+    }
+
+    let mut session = audio_source.open_loopback_session(device_id)?;
+    let capture_res = session.capture_window_with_action(
+        750,
+        80,
+        Some(state.calibration_cancel_flag.as_ref()),
+        &mut || {
+            if state.is_runtime_blocked_for_shutdown()
+                || state.calibration_cancel_flag.load(Ordering::SeqCst)
+            {
+                return Err(PlatformError::AudioLoopback("自动识调已取消".to_string()));
+            }
+            key_driver.press(key0)
+        },
+    );
+    let _ = key_driver.release(key0);
+    key_driver.release_all_pressed();
+    capture_res
+}
+
 #[tauri::command]
 async fn calibrate_scene_key(
     app: AppHandle,
@@ -3325,6 +3414,9 @@ async fn calibrate_scene_key(
     let app_for_task = app.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
+        if st.is_runtime_blocked_for_shutdown() {
+            return Err("应用正在退出或更新，已拒绝自动识调".to_string());
+        }
         let settings = st.settings.lock().map_err(|e| e.to_string())?.clone();
         let ref_inst = if let Some(ref_id) = reference_instrument_id
             .as_deref()
@@ -3357,6 +3449,10 @@ async fn calibrate_scene_key(
         }
         thread::sleep(Duration::from_millis(150));
 
+        if st.is_runtime_blocked_for_shutdown() {
+            return Err("应用正在退出或更新，已取消自动识调".to_string());
+        }
+
         if let Ok(mut pst) = st.playback_state.lock() {
             *pst = PlaybackState::Calibrating;
         }
@@ -3365,24 +3461,39 @@ async fn calibrate_scene_key(
 
         let audio_source = create_default_audio_source();
         let key0 = settings.keys_15[0].clone();
-        let capture_res = audio_source.capture_mono_pcm_with_action(
+        let capture_res = run_calibration_capture_with_session(
+            &st,
+            audio_source.as_ref(),
             settings.sync.audio_device_id.as_deref(),
-            750,
-            80,
-            &mut || key_driver.press(&key0),
+            &key_driver,
+            &key0,
         );
-        let _ = key_driver.release(&key0);
-        key_driver.release_all_pressed();
 
+        let was_cancelled = st.is_runtime_blocked_for_shutdown()
+            || st.calibration_cancel_flag.load(Ordering::SeqCst);
         if let Ok(mut pst) = st.playback_state.lock() {
             *pst = PlaybackState::Idle;
         }
-        st.set_live_status("待机中", "idle", None);
-        emit_playback_snapshot(&app_for_task, &st);
+        if !was_cancelled {
+            st.set_live_status("待机中", "idle", None);
+            emit_playback_snapshot(&app_for_task, &st);
+        }
 
         let (pcm, sr) = match capture_res {
-            Ok(res) => res,
+            Ok(res) => {
+                if was_cancelled {
+                    let cancel_msg = "自动识调已取消".to_string();
+                    st.logger.info("calibrate_scene_key: cancelled");
+                    return Err(cancel_msg);
+                }
+                res
+            }
             Err(err) => {
+                if was_cancelled {
+                    let cancel_msg = "自动识调已取消".to_string();
+                    st.logger.info("calibrate_scene_key: cancelled");
+                    return Err(cancel_msg);
+                }
                 let raw_err = format_platform_error(err);
                 let err_msg = format!("系统音频回环采集失败：{}", raw_err);
                 st.logger
@@ -3644,7 +3755,7 @@ async fn run_auto_sampler_cmd(
             );
             return Err(msg);
         }
-        if st.sampler_cancel_flag.load(Ordering::SeqCst) {
+        if st.sampler_cancel_flag.load(Ordering::SeqCst) || st.is_runtime_blocked_for_shutdown() {
             drop(sampler_guard);
             emit_overlay_banner(
                 &app_for_task,
@@ -3656,6 +3767,17 @@ async fn run_auto_sampler_cmd(
             return Err("自动采音已取消".to_string());
         }
         thread::sleep(Duration::from_millis(150));
+        if st.sampler_cancel_flag.load(Ordering::SeqCst) || st.is_runtime_blocked_for_shutdown() {
+            drop(sampler_guard);
+            emit_overlay_banner(
+                &app_for_task,
+                "自动采音已取消",
+                "danger",
+                "sampler_cancelled",
+                None,
+            );
+            return Err("自动采音已取消".to_string());
+        }
 
         let audio = create_default_audio_source();
         let fast_mode = !cfg!(target_os = "windows");
@@ -3779,6 +3901,9 @@ async fn start_playback_cmd(
 ) -> Result<(), String> {
     let st = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if st.is_runtime_blocked_for_shutdown() {
+            return Err("应用正在退出或更新，已拒绝启动演奏".to_string());
+        }
         let settings = st.settings.lock().map_err(|e| e.to_string())?.clone();
 
         // Issue #75: resolve anchor track's actual instrument & target frequency BEFORE focusing
@@ -3879,9 +4004,13 @@ async fn start_playback_cmd(
             return Err(err);
         }
 
+        if st.is_runtime_blocked_for_shutdown() {
+            return Err("应用正在退出或更新，已取消启动演奏".to_string());
+        }
+
         // Issue #45: assign an isolated per-run stop token + monotonic run ID
         // (stops any previous run immediately without racy 25ms flag toggling).
-        let (my_run_id, run_stop) = st.begin_new_playback_run();
+        let (my_run_id, run_stop) = st.begin_new_playback_run()?;
 
         let inst_name = {
             let reg = st.registry.lock().map_err(|e| e.to_string())?;
@@ -4513,8 +4642,8 @@ async fn download_and_install_update(
     sha256sums_url: String,
     auto_launch: bool,
 ) -> Result<String, String> {
-    if state.app_shutting_down.load(Ordering::SeqCst) {
-        return Err("应用正在退出，无法启动更新下载".to_string());
+    if state.is_runtime_blocked_for_shutdown() {
+        return Err("应用正在退出或更新，无法启动更新下载".to_string());
     }
     if state
         .update_running
@@ -4525,10 +4654,10 @@ async fn download_and_install_update(
     }
     let running_guard = AtomicFlagGuard(Arc::clone(&state.update_running));
     state.update_cancel.store(false, Ordering::SeqCst);
-    if state.app_shutting_down.load(Ordering::SeqCst) {
+    if state.is_runtime_blocked_for_shutdown() {
         state.update_cancel.store(true, Ordering::SeqCst);
         drop(running_guard);
-        return Err("应用正在退出，无法启动更新下载".to_string());
+        return Err("应用正在退出或更新，无法启动更新下载".to_string());
     }
 
     let st = state.inner().clone();
@@ -4609,8 +4738,9 @@ async fn download_and_install_update(
                     };
                     let _ = app_for_task.emit("skyduet://update-progress", &launching_event);
 
-                    // Phase 1 (reversible): quiesce playback/sampler/AI and destroy overlay window
-                    // while holding overlay_window_lock BEFORE spawning the NSIS installer.
+                    // Phase 1 (reversible): guard launch window with RAII `update_launching`,
+                    // quiesce playback/sampler/calibration, and narrow `overlay_window_lock` to
+                    // only wrap `destroy_overlay()` BEFORE spawning the NSIS installer.
                     // Phase 2: latch irreversible app_shutting_down & hotkey_shutdown ONLY after
                     // spawn() succeeds, so a blocked/failed spawn keeps the live app usable.
                     if let Err(e) = quiesce_and_spawn_update_installer(
@@ -4913,7 +5043,18 @@ fn default_global_shortcuts() -> [(&'static str, Shortcut, &'static str); 7] {
     ]
 }
 
+fn should_dispatch_hotkey_action(state: &SharedAppState, action: &str) -> bool {
+    action == "emergency_stop" || !state.is_runtime_blocked_for_shutdown()
+}
+
 fn dispatch_hotkey_action(app: &AppHandle, action: &str) {
+    if action != "emergency_stop" {
+        if let Some(state) = app.try_state::<SharedAppState>() {
+            if !should_dispatch_hotkey_action(&state, action) {
+                return;
+            }
+        }
+    }
     match action {
         "emergency_stop" => {
             // Highest priority: stop directly in Rust backend before emitting event
@@ -4935,7 +5076,7 @@ fn dispatch_hotkey_action(app: &AppHandle, action: &str) {
                     .try_state::<SharedAppState>()
                     .map(|st| st.inner().clone());
                 if let Some(ref st) = state_opt {
-                    if st.app_shutting_down.load(Ordering::SeqCst) {
+                    if st.is_runtime_blocked_for_shutdown() {
                         return;
                     }
                 }
@@ -4948,7 +5089,7 @@ fn dispatch_hotkey_action(app: &AppHandle, action: &str) {
                     let _guard = lock_opt.as_ref().and_then(|l| l.lock().ok());
                     if state_opt
                         .as_ref()
-                        .is_some_and(|st| st.app_shutting_down.load(Ordering::SeqCst))
+                        .is_some_and(|st| st.is_runtime_blocked_for_shutdown())
                     {
                         return;
                     }
@@ -4968,6 +5109,12 @@ fn dispatch_hotkey_action(app: &AppHandle, action: &str) {
                             }
                         }
                     }
+                }
+                if state_opt
+                    .as_ref()
+                    .is_some_and(|st| st.is_runtime_blocked_for_shutdown())
+                {
+                    return;
                 }
                 if showed_overlay {
                     let _ = app_handle.emit("skyduet://overlay-visibility", true);
@@ -6584,7 +6731,7 @@ mod tests {
         let state = SharedAppState::new(dir.clone());
 
         // Start Run 1
-        let (run1_id, token1) = state.begin_new_playback_run();
+        let (run1_id, token1) = state.begin_new_playback_run().expect("run 1 starts");
         assert_eq!(run1_id, 1);
         assert!(!token1.load(Ordering::SeqCst));
         assert!(state.is_playback_run_current(run1_id));
@@ -6593,7 +6740,7 @@ mod tests {
         state.set_live_status("Run 1 playing", "playing", None);
 
         // Immediately start Run 2 without any sleep -> Run 1's token is signalled while Run 2 stays false
-        let (run2_id, token2) = state.begin_new_playback_run();
+        let (run2_id, token2) = state.begin_new_playback_run().expect("run 2 starts");
         assert_eq!(run2_id, 2);
         assert!(
             token1.load(Ordering::SeqCst),
@@ -6632,7 +6779,7 @@ mod tests {
         assert!(state.live_active_keys.lock().unwrap().is_empty());
 
         // Start Run 3 and finish normally while still current -> resets state cleanly
-        let (run3_id, token3) = state.begin_new_playback_run();
+        let (run3_id, token3) = state.begin_new_playback_run().expect("run 3 starts");
         assert_eq!(run3_id, 3);
         assert!(!token3.load(Ordering::SeqCst));
         *state.playback_state.lock().unwrap() = PlaybackState::Playing;
@@ -7018,8 +7165,8 @@ mod tests {
             .expect("cancel_update_download must follow download_and_install_update");
         let update_src = &runtime_src[update_start..update_end];
         assert!(
-            update_src.contains("app_shutting_down.load(Ordering::SeqCst)"),
-            "download_and_install_update must reject starting a download while app_shutting_down is true"
+            update_src.contains("is_runtime_blocked_for_shutdown()"),
+            "download_and_install_update must reject starting a download while shutting down or launching update"
         );
         let quiesce_call_pos = update_src
             .find("quiesce_and_spawn_update_installer(")
@@ -7057,12 +7204,12 @@ mod tests {
         let build_pos = ensure_src.find(".build()").expect(".build() must exist");
         assert!(
             ensure_src[..build_pos].contains("ensure_overlay_allowed("),
-            "ensure_overlay_window must check app_shutting_down BEFORE .build()"
+            "ensure_overlay_window must check shutdown/update guard BEFORE .build()"
         );
         assert!(
-            ensure_src[build_pos..].contains("app_shutting_down.load(Ordering::SeqCst)")
+            ensure_src[build_pos..].contains("is_runtime_blocked_for_shutdown()")
                 && ensure_src[build_pos..].contains("win.destroy()"),
-            "ensure_overlay_window must re-check app_shutting_down AFTER .build() and destroy window if shutting down"
+            "ensure_overlay_window must re-check shutdown/update guard AFTER .build() and destroy window if shutting down"
         );
     }
 
@@ -7765,7 +7912,7 @@ mod tests {
         assert!(stopped.status_params.is_none());
 
         // 3. Parameterized status (key test pressing) serializes statusParams cleanly
-        let (run_id, _token) = state.begin_new_playback_run();
+        let (run_id, _token) = state.begin_new_playback_run().expect("run starts");
         state.set_live_status(
             "键位测试 3/15：轻按 [I]",
             "key_test_pressing",
@@ -8725,6 +8872,246 @@ mod tests {
         assert_eq!(
             inv_after_drum.drum_profiles["drum_standard"].pad_labels[0],
             "重低鼓"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_issue_112_shutdown_and_update_launching_guards_block_runtime_actions() {
+        use skyduet_platform::driver::MockPlatformDriver;
+
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_issue112_shutdown_guards_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+        let mock_driver = MockPlatformDriver::new();
+        let key_guard = SafeKeyGuard::new(mock_driver.clone());
+
+        // 1. During quiesce_and_spawn_update_installer's spawn_installer window:
+        //    - update_launching is true -> is_runtime_blocked_for_shutdown() is true
+        //    - overlay_window_lock is ALREADY released (narrowed to destroy_overlay only)
+        //    - playback, file dialog, overlay, sampler, calibration, and non-F10 hotkeys are blocked
+        //    - emergency_stop hotkey remains allowed
+        let spawn_err = quiesce_and_spawn_update_installer(
+            &state,
+            "simulated update launch window",
+            || {},
+            || -> Result<(), &str> {
+                assert!(state.update_launching.load(Ordering::SeqCst));
+                assert!(state.is_runtime_blocked_for_shutdown());
+                assert!(
+                    state.overlay_window_lock.try_lock().is_ok(),
+                    "overlay_window_lock must NOT be held across spawn_installer()"
+                );
+                assert!(state.begin_new_playback_run().is_err());
+                assert!(try_acquire_file_dialog(&state, true).is_err());
+                assert!(try_acquire_file_dialog(&state, false).is_err());
+                assert!(ensure_overlay_allowed(&state).is_err());
+                assert!(state.try_acquire_sampler().is_err());
+                assert!(run_calibration_capture_with_session(
+                    &state,
+                    &mock_driver,
+                    None,
+                    &key_guard,
+                    "Y",
+                )
+                .is_err());
+                assert!(mock_driver.recorded_events().is_empty());
+
+                assert!(should_dispatch_hotkey_action(&state, "emergency_stop"));
+                assert!(!should_dispatch_hotkey_action(&state, "toggle_overlay"));
+                assert!(!should_dispatch_hotkey_action(&state, "play_pause"));
+                assert!(!should_dispatch_hotkey_action(&state, "next_track"));
+                Err("simulated spawn failure")
+            },
+        );
+        assert!(spawn_err.is_err());
+
+        // 2. RAII rollback after failed spawn_installer clears update_launching -> app stays usable
+        assert!(!state.update_launching.load(Ordering::SeqCst));
+        assert!(!state.app_shutting_down.load(Ordering::SeqCst));
+        assert!(!state.is_runtime_blocked_for_shutdown());
+        assert!(state.begin_new_playback_run().is_ok());
+        assert!(try_acquire_file_dialog(&state, true).is_ok());
+        assert!(ensure_overlay_allowed(&state).is_ok());
+        assert!(should_dispatch_hotkey_action(&state, "toggle_overlay"));
+
+        // 3. Permanent shutdown latch blocks all runtime actions except emergency_stop
+        state.mark_shutting_down("test permanent shutdown");
+        assert!(state.is_runtime_blocked_for_shutdown());
+        assert!(state.calibration_cancel_flag.load(Ordering::SeqCst));
+        assert!(state.begin_new_playback_run().is_err());
+        assert!(try_acquire_file_dialog(&state, true).is_err());
+        assert!(ensure_overlay_allowed(&state).is_err());
+        assert!(state.try_acquire_sampler().is_err());
+        assert!(should_dispatch_hotkey_action(&state, "emergency_stop"));
+        assert!(!should_dispatch_hotkey_action(&state, "play_pause"));
+        assert!(!should_dispatch_hotkey_action(&state, "toggle_overlay"));
+
+        // 4. Source contract checks for entry + post-focus shutdown guards and calibration session use
+        let src = include_str!("lib.rs");
+        let runtime_src = src.split("#[cfg(test)]").next().unwrap();
+
+        for (fn_sig, next_sig, focus_call) in [
+            (
+                "async fn test_key_sequence(",
+                "fn normalize_project_instrument_aliases(",
+                "focus_game_window_before_input(",
+            ),
+            (
+                "async fn calibrate_scene_key(",
+                "fn resolve_sampler_target(",
+                "focus_target_window(",
+            ),
+            (
+                "async fn start_playback_cmd(",
+                "fn build_playback_snapshot(",
+                "focus_game_window_before_input(",
+            ),
+        ] {
+            let start = runtime_src
+                .find(fn_sig)
+                .unwrap_or_else(|| panic!("{} must exist", fn_sig));
+            let end = runtime_src[start..]
+                .find(next_sig)
+                .map(|off| start + off)
+                .unwrap_or_else(|| panic!("{} must follow {}", next_sig, fn_sig));
+            let body = &runtime_src[start..end];
+            let focus_pos = body
+                .find(focus_call)
+                .unwrap_or_else(|| panic!("{} must call {}", fn_sig, focus_call));
+            assert!(
+                body[..focus_pos].contains("is_runtime_blocked_for_shutdown()"),
+                "{} must check is_runtime_blocked_for_shutdown() BEFORE focusing game window",
+                fn_sig
+            );
+            assert!(
+                body[focus_pos..].contains("is_runtime_blocked_for_shutdown()"),
+                "{} must re-check is_runtime_blocked_for_shutdown() AFTER focusing game window",
+                fn_sig
+            );
+        }
+
+        let cal_start = runtime_src
+            .find("async fn calibrate_scene_key(")
+            .expect("calibrate_scene_key must exist");
+        let cal_end = runtime_src[cal_start..]
+            .find("fn resolve_sampler_target(")
+            .map(|off| cal_start + off)
+            .unwrap_or(runtime_src.len());
+        let cal_body = &runtime_src[cal_start..cal_end];
+        assert!(
+            cal_body.contains("run_calibration_capture_with_session(")
+                && !cal_body.contains("capture_mono_pcm_with_action("),
+            "calibrate_scene_key must use open_loopback_session via run_calibration_capture_with_session"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_issue_112_calibration_session_cancels_promptly_on_shutdown_and_releases_keys() {
+        use skyduet_platform::driver::{AudioLoopbackSession, MockPlatformDriver};
+
+        struct CancelableCalibrationSession;
+
+        impl AudioLoopbackSession for CancelableCalibrationSession {
+            fn sample_rate(&self) -> u32 {
+                48_000
+            }
+
+            fn capture_window_with_action(
+                &mut self,
+                duration_ms: u64,
+                _pre_action_delay_ms: u64,
+                cancel_flag: Option<&AtomicBool>,
+                on_stream_ready: &mut (dyn FnMut() -> Result<(), PlatformError> + Send),
+            ) -> Result<(Vec<f32>, u32), PlatformError> {
+                on_stream_ready()?;
+                let deadline = Instant::now() + Duration::from_millis(duration_ms);
+                while Instant::now() < deadline {
+                    if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+                        return Err(PlatformError::AudioLoopback("自动识调已取消".to_string()));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Ok((vec![0.0; 1024], 48_000))
+            }
+        }
+
+        struct CancelableCalibrationSource;
+
+        impl AudioLoopbackSource for CancelableCalibrationSource {
+            fn list_output_devices(&self) -> Result<Vec<AudioDeviceInfo>, PlatformError> {
+                Ok(Vec::new())
+            }
+
+            fn capture_mono_pcm(
+                &self,
+                _device_id: Option<&str>,
+                _duration_ms: u64,
+            ) -> Result<(Vec<f32>, u32), PlatformError> {
+                Err(PlatformError::AudioLoopback(
+                    "unexpected single-shot capture".to_string(),
+                ))
+            }
+
+            fn open_loopback_session<'a>(
+                &'a self,
+                _device_id: Option<&str>,
+            ) -> Result<Box<dyn AudioLoopbackSession + 'a>, PlatformError> {
+                Ok(Box::new(CancelableCalibrationSession))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_desktop_issue112_cal_cancel_{}",
+            now_epoch_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SharedAppState::new(dir.clone());
+        let mock_driver = MockPlatformDriver::new();
+        let key_guard = SafeKeyGuard::new(mock_driver.clone());
+
+        let state_bg = state.clone();
+        let killer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(35));
+            state_bg.mark_shutting_down("shutdown during calibration");
+        });
+
+        let started = Instant::now();
+        let res = run_calibration_capture_with_session(
+            &state,
+            &CancelableCalibrationSource,
+            None,
+            &key_guard,
+            "Y",
+        );
+        let elapsed = started.elapsed();
+        let _ = killer.join();
+
+        assert!(
+            res.is_err(),
+            "calibration must abort when mark_shutting_down fires mid-capture"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "calibration cancel must respond promptly instead of waiting 750ms, took {:?}",
+            elapsed
+        );
+        let events = mock_driver.recorded_events();
+        assert!(
+            events.iter().any(|(k, is_down)| k == "Y" && *is_down),
+            "calibration should have pressed key Y before cancel, got {:?}",
+            events
+        );
+        assert!(
+            events.iter().any(|(k, is_down)| k == "Y" && !*is_down),
+            "calibration MUST release key Y immediately upon shutdown cancel, got {:?}",
+            events
         );
 
         let _ = fs::remove_dir_all(&dir);

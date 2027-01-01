@@ -118,6 +118,48 @@ pub fn downmix_pcm_bytes_to_mono(
     mono
 }
 
+/// Reads available raw PCM packets from a capture callback into `raw_queue`, propagating any
+/// stream/device read failure immediately instead of swallowing errors into silence, then
+/// downmixes complete frames into mono `f32`.
+#[cfg(any(target_os = "windows", test))]
+fn read_available_mono_from_reader<E, F>(
+    raw_queue: &mut std::collections::VecDeque<u8>,
+    scratch: &mut Vec<u8>,
+    channels: usize,
+    bits_per_sample: u16,
+    is_float: bool,
+    frame_bytes: usize,
+    mut read_into_deque: F,
+) -> Result<Vec<f32>, PlatformError>
+where
+    E: std::fmt::Display,
+    F: FnMut(&mut std::collections::VecDeque<u8>) -> Result<(), E>,
+{
+    read_into_deque(raw_queue)
+        .map_err(|e| PlatformError::AudioLoopback(format!("音频采集流中断或设备失效: {}", e)))?;
+    if frame_bytes == 0 {
+        return Ok(Vec::new());
+    }
+    let avail_frames = raw_queue.len() / frame_bytes;
+    if avail_frames == 0 {
+        return Ok(Vec::new());
+    }
+    let take_bytes = avail_frames * frame_bytes;
+    scratch.clear();
+    scratch.reserve(take_bytes);
+    for _ in 0..take_bytes {
+        if let Some(b) = raw_queue.pop_front() {
+            scratch.push(b);
+        }
+    }
+    Ok(downmix_pcm_bytes_to_mono(
+        scratch,
+        channels,
+        bits_per_sample,
+        is_float,
+    ))
+}
+
 /// Returns `true` when the current process is running with Administrator elevation on Windows.
 /// Always returns `false` on non-Windows platforms.
 pub fn is_process_elevated() -> bool {
@@ -457,8 +499,8 @@ pub fn create_default_audio_source() -> Box<dyn AudioLoopbackSource> {
 #[cfg(target_os = "windows")]
 pub mod windows_impl {
     use super::{
-        downmix_pcm_bytes_to_mono, AudioDeviceInfo, AudioLoopbackSession, AudioLoopbackSource,
-        KeyOutputDriver, PlatformError,
+        read_available_mono_from_reader, AudioDeviceInfo, AudioLoopbackSession,
+        AudioLoopbackSource, KeyOutputDriver, PlatformError,
     };
     use std::collections::VecDeque;
     use std::ffi::c_void;
@@ -834,21 +876,20 @@ pub mod windows_impl {
             &self,
             raw_queue: &mut VecDeque<u8>,
             scratch: &mut Vec<u8>,
-        ) -> Vec<f32> {
-            let _ = self.capture_client.read_from_device_to_deque(raw_queue);
-            let avail_frames = raw_queue.len() / self.frame_bytes;
-            if avail_frames == 0 {
-                return Vec::new();
-            }
-            let take_bytes = avail_frames * self.frame_bytes;
-            scratch.clear();
-            scratch.reserve(take_bytes);
-            for _ in 0..take_bytes {
-                if let Some(b) = raw_queue.pop_front() {
-                    scratch.push(b);
-                }
-            }
-            downmix_pcm_bytes_to_mono(scratch, self.channels, self.bits_per_sample, self.is_float)
+        ) -> Result<Vec<f32>, PlatformError> {
+            read_available_mono_from_reader(
+                raw_queue,
+                scratch,
+                self.channels,
+                self.bits_per_sample,
+                self.is_float,
+                self.frame_bytes,
+                |queue| {
+                    self.capture_client
+                        .read_from_device_to_deque(queue)
+                        .map(|_| ())
+                },
+            )
         }
     }
 
@@ -876,19 +917,22 @@ pub mod windows_impl {
             })
         }
 
-        fn drain_stale_packets(&mut self) {
+        fn drain_stale_packets(&mut self) -> Result<(), PlatformError> {
             self.raw_queue.clear();
             for _ in 0..64 {
                 let before = self.raw_queue.len();
-                let _ = self
-                    .client
+                self.client
                     .capture_client
-                    .read_from_device_to_deque(&mut self.raw_queue);
+                    .read_from_device_to_deque(&mut self.raw_queue)
+                    .map_err(|e| {
+                        PlatformError::AudioLoopback(format!("音频采集流中断或设备失效: {}", e))
+                    })?;
                 if self.raw_queue.len() == before {
                     break;
                 }
                 self.raw_queue.clear();
             }
+            Ok(())
         }
 
         fn capture_window_inner(
@@ -904,7 +948,7 @@ pub mod windows_impl {
             }
 
             // Flush any audio buffered in the ring buffer between keys so this capture starts live.
-            self.drain_stale_packets();
+            self.drain_stale_packets()?;
 
             let sr = self.client.sample_rate;
             let stream_start = Instant::now();
@@ -939,7 +983,7 @@ pub mod windows_impl {
 
                 let mono = self
                     .client
-                    .read_available_mono(&mut self.raw_queue, &mut self.scratch);
+                    .read_available_mono(&mut self.raw_queue, &mut self.scratch)?;
                 if !mono.is_empty() {
                     let remaining = target_samples.saturating_sub(out.len());
                     out.extend(mono.into_iter().take(remaining));
@@ -1084,7 +1128,7 @@ pub mod windows_impl {
                     break;
                 }
 
-                let mono = client.read_available_mono(&mut raw_queue, &mut scratch);
+                let mono = client.read_available_mono(&mut raw_queue, &mut scratch)?;
                 if !mono.is_empty() {
                     chunk_buf.extend(mono);
                 }
@@ -1309,5 +1353,241 @@ mod tests {
             .open_loopback_session(None)
             .expect("reopening WASAPI session after Drop must succeed");
         assert_eq!(reopen.sample_rate(), sr);
+    }
+
+    #[test]
+    fn test_issue_112_wasapi_read_error_propagates_instead_of_yielding_silence() {
+        let mut raw_queue = std::collections::VecDeque::new();
+        let mut scratch = Vec::new();
+
+        // 1. Valid stereo Float32 frame decodes cleanly
+        let samples = read_available_mono_from_reader(
+            &mut raw_queue,
+            &mut scratch,
+            2,
+            32,
+            true,
+            8,
+            |q| -> Result<(), &'static str> {
+                for &v in &[0.8f32, 0.2f32] {
+                    q.extend(v.to_le_bytes());
+                }
+                Ok(())
+            },
+        )
+        .expect("valid PCM read succeeds");
+        assert_eq!(samples.len(), 1);
+        assert!((samples[0] - 0.5).abs() < 1e-6);
+
+        // 2. Empty packet (AUDCLNT_S_BUFFER_EMPTY -> 0 frames written, Ok(())) yields empty Vec
+        let empty = read_available_mono_from_reader(
+            &mut raw_queue,
+            &mut scratch,
+            2,
+            32,
+            true,
+            8,
+            |_q| -> Result<(), &'static str> { Ok(()) },
+        )
+        .expect("empty buffer succeeds with empty vec");
+        assert!(empty.is_empty());
+
+        // 3. Device disconnect / invalidation error MUST propagate immediately instead of yielding silence
+        let err = read_available_mono_from_reader(
+            &mut raw_queue,
+            &mut scratch,
+            2,
+            32,
+            true,
+            8,
+            |_q| -> Result<(), &'static str> { Err("AUDCLNT_E_DEVICE_INVALIDATED (0x88890004)") },
+        )
+        .expect_err("device invalidation error must not be swallowed");
+        assert!(
+            err.to_string().contains("AUDCLNT_E_DEVICE_INVALIDATED"),
+            "unexpected error: {}",
+            err
+        );
+
+        // 4. Source contract: windows_impl must propagate read_from_device_to_deque errors everywhere
+        let src = include_str!("driver.rs");
+        let runtime_src = src.split("#[cfg(test)]").next().unwrap();
+        let read_fn_start = runtime_src
+            .find("fn read_available_mono(")
+            .expect("read_available_mono must exist");
+        let read_fn_end = runtime_src[read_fn_start..]
+            .find("impl Drop for InitializedWasapiLoopback")
+            .map(|off| read_fn_start + off)
+            .expect("Drop impl must follow read_available_mono");
+        let read_fn_src = &runtime_src[read_fn_start..read_fn_end];
+        assert!(
+            read_fn_src.contains("-> Result<Vec<f32>, PlatformError>"),
+            "read_available_mono must return Result<Vec<f32>, PlatformError>"
+        );
+        assert!(
+            !read_fn_src.contains("let _ = self.capture_client.read_from_device_to_deque"),
+            "read_available_mono must never swallow read_from_device_to_deque errors"
+        );
+        let drain_start = runtime_src
+            .find("fn drain_stale_packets(")
+            .expect("drain_stale_packets must exist");
+        let drain_end = runtime_src[drain_start..]
+            .find("fn capture_window_inner(")
+            .map(|off| drain_start + off)
+            .expect("capture_window_inner must follow drain_stale_packets");
+        let drain_src = &runtime_src[drain_start..drain_end];
+        assert!(
+            drain_src.contains("-> Result<(), PlatformError>")
+                && !drain_src.contains("let _ = self"),
+            "drain_stale_packets must propagate device read failures"
+        );
+        let capture_end = runtime_src[drain_end..]
+            .find("impl AudioLoopbackSession for WasapiLoopbackSession")
+            .map(|off| drain_end + off)
+            .expect("AudioLoopbackSession impl must follow capture_window_inner");
+        let capture_src = &runtime_src[drain_end..capture_end];
+        assert!(
+            capture_src.contains("self.drain_stale_packets()?;")
+                && capture_src
+                    .contains(".read_available_mono(&mut self.raw_queue, &mut self.scratch)?;"),
+            "capture_window_inner must propagate drain_stale_packets and read_available_mono errors via ?"
+        );
+        let mon_start = runtime_src
+            .find("fn monitor_mono_pcm_stream(")
+            .and_then(|first| {
+                runtime_src[first + 1..]
+                    .find("fn monitor_mono_pcm_stream(")
+                    .map(|off| first + 1 + off)
+            })
+            .expect("windows_impl monitor_mono_pcm_stream must exist");
+        let mon_src = &runtime_src[mon_start..];
+        assert!(
+            mon_src.contains("client.read_available_mono(&mut raw_queue, &mut scratch)?;"),
+            "windows_impl monitor_mono_pcm_stream must propagate read_available_mono errors via ?"
+        );
+    }
+
+    #[test]
+    fn test_issue_112_sampler_aborts_immediately_on_mid_stream_audio_device_failure() {
+        use crate::sampler::{run_auto_sampler_with_options, AutoSamplerOptions};
+        use std::sync::atomic::AtomicUsize;
+
+        struct FailingMidStreamSession {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl AudioLoopbackSession for FailingMidStreamSession {
+            fn sample_rate(&self) -> u32 {
+                48_000
+            }
+
+            fn capture_window_with_action(
+                &mut self,
+                duration_ms: u64,
+                _pre_action_delay_ms: u64,
+                _cancel_flag: Option<&AtomicBool>,
+                on_stream_ready: &mut (dyn FnMut() -> Result<(), PlatformError> + Send),
+            ) -> Result<(Vec<f32>, u32), PlatformError> {
+                on_stream_ready()?;
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                if idx >= 1 {
+                    return Err(PlatformError::AudioLoopback(
+                        "音频采集流中断或设备失效: AUDCLNT_E_DEVICE_INVALIDATED".to_string(),
+                    ));
+                }
+                let n = ((48_000u64 * duration_ms) / 1000) as usize;
+                let pcm: Vec<f32> = (0..n)
+                    .map(|i| {
+                        let t = i as f32 / 48_000.0;
+                        0.4 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                    })
+                    .collect();
+                Ok((pcm, 48_000))
+            }
+        }
+
+        struct FailingMidStreamSource {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl AudioLoopbackSource for FailingMidStreamSource {
+            fn list_output_devices(&self) -> Result<Vec<AudioDeviceInfo>, PlatformError> {
+                Ok(Vec::new())
+            }
+
+            fn capture_mono_pcm(
+                &self,
+                _device_id: Option<&str>,
+                _duration_ms: u64,
+            ) -> Result<(Vec<f32>, u32), PlatformError> {
+                Err(PlatformError::AudioLoopback(
+                    "unexpected single-shot fallback".to_string(),
+                ))
+            }
+
+            fn open_loopback_session<'a>(
+                &'a self,
+                _device_id: Option<&str>,
+            ) -> Result<Box<dyn AudioLoopbackSession + 'a>, PlatformError> {
+                Ok(Box::new(FailingMidStreamSession {
+                    calls: Arc::clone(&self.calls),
+                }))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "skyduet_issue112_wasapi_disconnect_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let key_mock = MockPlatformDriver::new();
+        let guard = SafeKeyGuard::new(key_mock.clone());
+        let audio = FailingMidStreamSource {
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let keys: Vec<String> = ["Y", "U", "I", "O", "P", "H", "J", "K"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        let err = run_auto_sampler_with_options(
+            "drum_prophecy",
+            &keys,
+            &guard,
+            &audio,
+            None,
+            &dir,
+            true,
+            AutoSamplerOptions {
+                known_supports_sustain: Some(false),
+                detect_pitch: false,
+                cancel_flag: None,
+            },
+            |_| {},
+        )
+        .expect_err("mid-stream device disconnect must abort auto-sampler with error");
+
+        assert!(
+            err.to_string().contains("AUDCLNT_E_DEVICE_INVALIDATED"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(
+            !dir.join("drum_prophecy").join("manifest.json").exists(),
+            "failed capture must never commit manifest.json with silent WAVs"
+        );
+        let events = key_mock.recorded_events();
+        let downs = events.iter().filter(|(_, is_down)| *is_down).count();
+        let ups = events.iter().filter(|(_, is_down)| !*is_down).count();
+        assert_eq!(
+            downs, ups,
+            "all pressed keys must be released on disconnect"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
