@@ -8,6 +8,7 @@ Thank you for your interest in **SkyDuet**. This project is built for *Sky: Chil
 
 - Rust stable (recommended via `rustup`, following the root `rust-toolchain.toml`)
 - Node.js 22+ and `pnpm` 9+
+- Python 3 (standard library only, for running `skills/skyduet-arranger/` unit tests)
 - Windows 10/11 (64-bit) if you need live integration testing for Win32 `SendInput` and WASAPI audio loopback
 
 After cloning the repository, running `pnpm install` under `apps/desktop` automatically invokes the `prepare` script in `apps/desktop/package.json` to set `git config core.hooksPath .githooks`—no manual hook command to remember (if you only touch Rust or docs without installing frontend dependencies, you can run `git config core.hooksPath .githooks` manually).
@@ -24,10 +25,11 @@ git config user.email "<id>+<username>@users.noreply.github.com"
 ## 2. Local Development & Checks
 
 ```bash
-# 1. Run governance and privacy checker self-tests
+# 1. Run governance checker self-tests and arranger skill Python unit tests
 node scripts/check-commit-msg.mjs --self-test
 node scripts/check-pr-governance.mjs --self-test
 node scripts/check-issue-governance.mjs --self-test
+python3 -m unittest discover -s skills/skyduet-arranger/tests -v
 
 # 2. Run all Rust workspace unit tests
 cargo test --workspace
@@ -56,7 +58,7 @@ cd apps/desktop && pnpm tauri build --no-bundle
 cd apps/desktop && pnpm test:desktop:win
 ```
 
-- **Data safety**: The script aborts immediately if an existing `skyduet-desktop.exe` process is running to protect your active session. Before launching, it snapshots core config files under `%APPDATA%\com.chimelight.skyduet`, restores them on exit or `SIGINT`/`SIGTERM`, and removes only temporary project/diagnostic files created during the audit.
+- **Data isolation & safety**: The audit runs against fully isolated temporary `SKYDUET_DATA_DIR` and `WEBVIEW2_USER_DATA_FOLDER` directories under `os.tmpdir()`. It never touches the user's real `%APPDATA%\com.chimelight.skyduet` or unrelated running `skyduet-desktop.exe` instances, and automatically removes its temporary directories on exit or `SIGINT`/`SIGTERM`.
 - **Verification scope**: This audit (and the manual `Windows Desktop Proactive Audit` workflow) covers the compiled Tauri + WebView2 runtime, cross-window sync, restart persistence, diagnostic redaction, bilingual and Atlas icon checks, 8-cycle resource stability, and multi-state clean exit (zero lingering processes). It does not replace local live testing with *Sky* running for in-game WASAPI loopback auto-sampling, game-window focus and `SendInput` key delivery, or global hotkey handling while the game holds foreground focus.
 
 ## 3. Commit Convention, Attribution & Branch Workflow

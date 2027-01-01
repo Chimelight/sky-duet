@@ -8,6 +8,7 @@
 
 - Rust stable（建议通过 `rustup` 安装，遵循根目录 `rust-toolchain.toml`）
 - Node.js 22+ 与 `pnpm` 9+
+- Python 3（仅需标准库，用于运行 `skills/skyduet-arranger/` 编曲 Skill 单元测试）
 - 如需在 Windows 实机联调 `SendInput` 与 WASAPI 回环，使用 Windows 10/11 64 位环境
 
 首次克隆仓库后，在 `apps/desktop` 执行 `pnpm install` 时，`package.json` 中的 `prepare` 脚本会自动配置 `git config core.hooksPath .githooks`，无需手工记忆 Hook 命令（若仅修改 Rust 或文档而不安装前端依赖，可手动运行一次 `git config core.hooksPath .githooks`）。
@@ -24,10 +25,11 @@ git config user.email "<id>+<username>@users.noreply.github.com"
 ## 二、本地开发与检查
 
 ```bash
-# 1. 运行治理校验脚本自测
+# 1. 运行治理校验脚本自测与外置编曲 Skill Python 单测
 node scripts/check-commit-msg.mjs --self-test
 node scripts/check-pr-governance.mjs --self-test
 node scripts/check-issue-governance.mjs --self-test
+python3 -m unittest discover -s skills/skyduet-arranger/tests -v
 
 # 2. 运行全量 Rust 单元测试
 cargo test --workspace
@@ -56,7 +58,7 @@ cd apps/desktop && pnpm tauri build --no-bundle
 cd apps/desktop && pnpm test:desktop:win
 ```
 
-- **数据保护**：运行前若检测到已有 `skyduet-desktop.exe` 实例，脚本会直接退出以保护当前会话；执行前会备份 `%APPDATA%\com.chimelight.skyduet` 下的核心配置文件，并在结束或收到 `SIGINT`/`SIGTERM` 中断时恢复原状、仅清理巡检期间新产生的临时工程与诊断文件。
+- **数据隔离与保护**：巡检进程通过系统临时目录（`os.tmpdir()`）完全隔离 `SKYDUET_DATA_DIR` 与 `WEBVIEW2_USER_DATA_FOLDER`，绝不触碰用户真实的 `%APPDATA%\com.chimelight.skyduet` 或其他正在运行的 `skyduet-desktop.exe` 实例；结束或收到 `SIGINT`/`SIGTERM` 中断时自动清理临时巡检目录。
 - **验证边界**：该巡检与手动触发的 `Windows Desktop Proactive Audit` 工作流覆盖真实 Tauri + WebView2 运行时、跨窗同步、重启持久化、诊断脱敏、双语与图鉴图标加载、8 轮资源稳定性及多状态退出（零残留进程）；但无法替代在 Windows 本机开启《光·遇》后的联机实测（如游戏内 WASAPI 回环自动采音、前台窗口聚焦与 `SendInput` 硬件按键投递、游戏前台全局热键响应）。
 
 ## 三、Commit 规范、署名与分支协作

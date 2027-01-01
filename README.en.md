@@ -6,14 +6,14 @@ A desktop auto-player and solo Shared Memory multi-track duet assistant for *Sky
 
 ## Key Features
 
-- **Multi-Format Score Import & External AI Arrangement**: Drop standard MIDI (`.mid` / `.midi`), Sky Studio sheets (`.json` / `.txt`), or `.skyduet` projects directly into the Library. High-quality transcription and multi-track arrangement connect via external AI Agent workflows, paired with Studio's `.skyduet` path copy and safe hot-reload from disk. Legacy `audio_ai` projects remain fully readable and playable (if you previously installed the legacy offline AI environment, you may manually delete `%LOCALAPPDATA%\SkyDuet-AI` to reclaim disk space; SkyDuet never deletes it silently).
-- **37 Built-In Playable Sky Instruments with In-Game Icons**: Ships with range and sustain profiles plus bundled in-game icons (attributed in `THIRD_PARTY_NOTICES.md`) for all 37 playable Sky instruments, along with runtime custom instrument registration, custom local icon upload, and an 8-key drum pad calibration wizard. On Windows, the WASAPI Loopback Auto-Sampler records each key from your own in-game instruments, and local audition automatically prefers your recorded samples.
-- **Dual Play Modes**: Switch seamlessly between **Public Solo** (no duration limit; melody-first mixdown to a single 15-key track) and **Shared Memory Duets** (configurable 60s / 30s recording window for layered solo overdubs).
-- **Lossless Track Arrangement & Melody-to-Drum**: The `.skyduet` v1.1 format separates original `sourceNotes` from dynamic mapping rules. Split, duplicate, merge, or delete tracks freely, and hot-swap between 4 mapping modes: `melody_15key`, `pitched_8key`, `gm_drum_8key`, and `melody_to_drum_8key` (play a full melody line on an 8-key drum).
-- **Automatic Highlight Picker**: Scores candidate slices by melodic density, chorus self-similarity, multi-track richness, and phrase boundaries to surface the Top 3 clips within your Shared Memory window.
-- **Pitch-Based Scene Key Calibration & Loopback Auto-Sync**: Uses YIN pitch detection and narrowband harmonic onset detection via system key input and WASAPI audio loopback to identify the current realm key and lock overdub tracks in sync, without reading or injecting into game memory.
-- **Dual-Window Bilingual Desktop UI**: Built with Tauri 2, React, TypeScript, and Tailwind CSS. Supports System / Light / Dark themes, real-time **English / 简体中文** switching (synchronized across both the main Studio window and the in-game 3-state click-through overlay).
-- **Local Project Workflow, In-App Updates & Redacted Feedback**: Copy the local `.skyduet` path directly from Studio and safely hot-reload edits from disk (preserving in-memory state if the file is malformed) for external editors or local AI tools; check GitHub Releases directly inside the app (with an optional Alpha pre-release channel), verify downloaded installers against `SHA256SUMS.txt`, and launch upgrades in place; generate redacted diagnostic reports and submit GitHub Issues via browser pre-fill or an optional local PAT.
+- **Multi-Format Score Import & External AI Arrangement Bridge**: Drop standard MIDI (`.mid` / `.midi`), Sky Studio sheets (`.json` / `.txt`), or `.skyduet` projects directly into the Library. High-quality audio transcription and native multi-track arrangement connect via the bundled external AI Agent Skill suite ([`skills/skyduet-arranger/`](skills/skyduet-arranger/SKILL.md)): SkyDuet atomically exports `inventory.json` (instrument catalog, sampled acoustic profiles, and drum mappings) and validates incoming `.skyduet` drops from `inbox/` without any background polling thread, paired with Studio's `.skyduet` path copy and safe hot-reload from disk. Legacy `audio_ai` projects remain fully readable and playable (if you previously installed the legacy offline AI environment, you may manually delete `%LOCALAPPDATA%\SkyDuet-AI` to reclaim disk space; SkyDuet never deletes it silently).
+- **37 Built-In Playable Sky Instruments with In-Game Icons**: Ships with range and sustain profiles plus bundled in-game icons (attributed in `THIRD_PARTY_NOTICES.md`) for all 37 playable Sky instruments, along with runtime custom instrument registration, custom local icon upload, and an 8-key drum pad calibration wizard (including calibrated `drum_standard` mapping). On Windows, the single-session WASAPI Loopback Auto-Sampler records each key from your own in-game instruments and persists per-key acoustic profiles in `manifest.json`; local audition automatically prefers your recorded samples.
+- **Song-Aggregated Library & Dual-Scene Shared Memory Duets**: Groups multiple arrangements under each song (`songId`) in the Library with instant version switching in Studio, replacing the legacy play-mode split. `.skyduet` v1.2 provides independent **Public Shared Memory (120s)** and **Harmony Hall (60s)** scene slots with 3-track overdub guidance hints for both full solos and layered multi-track duets.
+- **Lossless Track Arrangement, Octave Lock & Melody-to-Drum**: The `.skyduet` v1.2 format separates original `sourceNotes` from dynamic mapping rules. Split, duplicate, merge, or delete tracks freely, lock bass tracks to their original octave (`lockOctaveShift`), and hot-swap between 4 mapping modes: `melody_15key`, `pitched_8key`, `gm_drum_8key`, and `melody_to_drum_8key` (play a full melody line on an 8-key drum).
+- **Automatic Highlight Picker**: Scores candidate slices by melodic density, chorus self-similarity, multi-track richness, and phrase boundaries to surface the Top 3 clips within your active scene window (120s / 60s).
+- **Pitch-Based Scene Key Calibration & Loopback Auto-Sync**: Uses YIN pitch detection and narrowband harmonic onset detection (with anchor-track instrument octave conversion) via system key input and WASAPI audio loopback to identify the current realm key and lock overdub tracks in sync, without reading or injecting into game memory.
+- **Dual-Window Bilingual UI & Independent Click-Through Lock**: Built with Tauri 2, React, TypeScript, and Tailwind CSS. Supports System / Light / Dark themes and real-time **English / 简体中文** switching across the main Studio window, the 3-state transparent in-game overlay, and in-app release notes; separates manual click-through lock (`Alt+L`) from automatic playback lock; uses native file dialogs that work reliably even under Windows UAC elevation.
+- **In-App Updates & Redacted Feedback**: Check GitHub Releases directly inside the app (with an optional Alpha pre-release channel), verify downloaded installers against `SHA256SUMS.txt`, and launch upgrades in place; advanced diagnostics, PAT settings, `inventory.json`/`inbox/` context paths, and `.skyduet` hot-reload live cleanly in Developer Mode, while normal users get one-click redacted diagnostic reports and GitHub Issue submission.
 
 ## Security & Privacy
 
@@ -29,6 +29,7 @@ sky-duet/
 ├── docs/                  # Research notes, data dictionary, PRD V1.0, UI spec, architecture & verification reports
 ├── THIRD_PARTY_NOTICES.md # Third-party asset attributions and license notices (including bundled instrument icons)
 ├── data/instruments.json  # 37 built-in playable Sky instrument profiles (extensible at runtime with custom instruments and local icons)
+├── skills/skyduet-arranger/ # External AI Agent arrangement skill suite, Sky acoustics references, and Python unit tests
 ├── crates/
 │   ├── skyduet-core/      # OS-agnostic pure Rust engine (arrangement, transposition, highlights, DSP, offline WAV synth)
 │   └── skyduet-platform/  # Cross-platform scheduler, SafeKeyGuard, Auto-Sampler, and Windows SendInput/WASAPI drivers
@@ -37,10 +38,11 @@ sky-duet/
 
 ## Development & Running Locally
 
-### 1. Run Core & Platform Tests (macOS / Windows)
+### 1. Run Core, Platform & Arranger Skill Tests (macOS / Windows)
 
 ```bash
 cargo test --workspace
+python3 -m unittest discover -s skills/skyduet-arranger/tests -v
 ```
 
 ### 2. Test Any MIDI / Sky JSON via CLI and Render Offline Audition WAV
@@ -66,4 +68,4 @@ Run `cd apps/desktop && pnpm tauri build` on Windows 10/11, or push a `v*` tag /
 ## Collaboration & GitHub Issue Workflow
 
 - All features and bug fixes start from a GitHub Issue: post a diagnosis plan for maintainer confirmation before implementation, and link commits or PRs with `Closes #<N>`.
-- Before opening a PR, run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cd apps/desktop && pnpm build`. See [CONTRIBUTING.en.md](CONTRIBUTING.en.md) for full guidelines.
+- Before opening a PR, run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `python3 -m unittest discover -s skills/skyduet-arranger/tests -v`, and `cd apps/desktop && pnpm build`. See [CONTRIBUTING.en.md](CONTRIBUTING.en.md) for full guidelines.

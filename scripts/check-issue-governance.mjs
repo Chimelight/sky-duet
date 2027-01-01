@@ -51,10 +51,10 @@ const FORBIDDEN_H2_RE = /^[ \t]*##(?!#)[ \t]+\S/m;
 const FORBIDDEN_NUMBERED_H3_RE = /^[ \t]*###[ \t]+\d+[.、)）][ \t]*\S/m;
 
 const GITHUB_BLOB_SOURCE_LINE_RE =
-  /https?:\/\/github\.com\/[^/\s]+\/[^/\s]+\/blob\/[^/\s]+\/(?:crates|apps|plugins|scripts)\/[^\s)#]+#L\d+(?:-L?\d+)?/gi;
+  /https?:\/\/github\.com\/[^/\s]+\/[^/\s]+\/blob\/[^/\s]+\/(?:crates|apps|skills|scripts)\/[^\s)#]+#L\d+(?:-L?\d+)?/gi;
 
 const REPO_SOURCE_LINE_RE =
-  /(?<![A-Za-z0-9_./\\-])(?:crates\/(?:skyduet-core|skyduet-platform)\/src\/|apps\/desktop\/src(?:-tauri\/src)?\/|plugins\/audio-transcriber\/|scripts\/)[A-Za-z0-9_./-]+\.(?:rs|ts|tsx|js|mjs|py)(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)/g;
+  /(?<![A-Za-z0-9_./\\-])(?:crates\/(?:skyduet-core|skyduet-platform)\/src\/|apps\/desktop\/src(?:-tauri\/src)?\/|skills\/|scripts\/)[A-Za-z0-9_./-]+\.(?:rs|ts|tsx|js|mjs|py)(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)/g;
 
 const STACK_TRACE_LINE_RE =
   /^\s*(?:at\s+[A-Za-z0-9_$<>.\[\]]+\s+\(|File\s+"|panicked\s+at\b|stack\s+backtrace:|thread\s+'.+'\s+panicked\s+at\b|\d+:\s+0x[0-9a-f]+)/;
@@ -620,6 +620,11 @@ function runSelfTest() {
           body: `${validIssueBody}\n\n参考 https://github.com/Chimelight/sky-duet/blob/6e51070/apps/desktop/src-tauri/src/lib.rs#L2597-L2648`,
           labels: ['bug'],
         });
+        const bugSpoilerSkill = validateIssueGovernance({
+          title: '编曲导出脚本报错',
+          body: `${validIssueBody}\n\n问题疑似出在 skills/skyduet-arranger/scripts/render_and_compile.py:42 与 https://github.com/Chimelight/sky-duet/blob/3f16f4f/skills/skyduet-arranger/scripts/inspect_score.py#L18-L25`,
+          labels: ['bug'],
+        });
         const bugUnfencedStackTrace = validateIssueGovernance({
           title: '运行时报错日志粘贴',
           body: `${validIssueBody}\n\n    at launchAndConnect (apps/desktop/scripts/win-desktop-audit.mjs:1451:11)\npanicked at crates/skyduet-core/src/mapper.rs:210:9`,
@@ -627,7 +632,7 @@ function runSelfTest() {
         });
         const enhancementRef = validateIssueGovernance({
           title: '重构脚本门禁',
-          body: `${validIssueBody}\n\n计划调整 scripts/check-pr-governance.mjs:48`,
+          body: `${validIssueBody}\n\n计划调整 scripts/check-pr-governance.mjs:48 与 skills/skyduet-arranger/scripts/render_and_compile.py:42`,
           labels: ['enhancement'],
         });
         return (
@@ -635,6 +640,9 @@ function runSelfTest() {
           bugSpoilerRel.formatErrors.some((e) => e.includes('mapper.rs:210')) &&
           bugSpoilerBlob.ok === false &&
           bugSpoilerBlob.formatErrors.some((e) => e.includes('#L2597-L2648')) &&
+          bugSpoilerSkill.ok === false &&
+          bugSpoilerSkill.formatErrors.some((e) => e.includes('render_and_compile.py:42')) &&
+          bugSpoilerSkill.formatErrors.some((e) => e.includes('#L18-L25')) &&
           bugUnfencedStackTrace.ok === true &&
           enhancementRef.ok === true
         );

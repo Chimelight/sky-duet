@@ -5,7 +5,7 @@ description: Standardized GitHub Issue workflow for SkyDuet covering complexity 
 
 # SkyDuet GitHub Issue 生命周期与标准开发规范
 
-更新：2026-12-31
+更新：2027-01-01
 
 范围：适用于 `Chimelight/sky-duet` 仓库中所有缺陷反馈（`bug`）、功能需求（`enhancement`）、文档治理与测试建设任务的建单、分级流转、诊断、实现、独立审校与关单全流程。
 
@@ -76,7 +76,7 @@ description: Standardized GitHub Issue workflow for SkyDuet covering complexity 
 1. **权威所有者根治**：对照 `docs/ARCHITECTURE.md` 的 8 模块归属定位单一权威层，从根源修复契约或状态问题，严禁以“改动小”为由在下游消费端糊补丁（`NG-5`）。
 2. **横向扫描同类路径（显式划定 In Scope / Not in Scope）**：必须使用实际代码搜索（如 `git grep`）摸清全仓同类路径与调用面，并在方案中显式列出 **In Scope** 与 **Not in Scope**：
    - 若同类问题能在同一权威底层或公共抽象层一并根治，就在本单修完；
-   - 若涉及多处分散页面或高风险大范围改动，本单保持聚焦，把扫出的其余同类隐患收拢为 **1 条独立的 Follow-up Tracking Issue** 另单推进，严禁把小 Bug PR 扩成全仓大重构。
+   - 若涉及多处分散页面或高风险大范围改动，本单保持聚焦，把扫出的真实 `Not in Scope` 遗留项统一登记入**唯一长期 Open 的 Follow-up Tracking Issue（`#115`）**另单统筹（发版前由「发版前核查路由」统一清点），严禁把小 Bug PR 扩成全仓大重构，也禁止只留在零散评论中跨会话遗忘。
 3. **全局副作用与维护债评估**：逐项评估改动对启动耗时、常驻内存、旧配置/工程文件平滑兼容（`NG-6`）、普通模式与开发者模式分界（`NG-4`）、双语词典维护成本的影响，并检查新增红线能否同步沉淀为脚本/单测/CI 机器门禁（`INV-7`）。
 
 ### 4. 固定三级标题初诊模板
@@ -105,7 +105,7 @@ description: Standardized GitHub Issue workflow for SkyDuet covering complexity 
 - **权威落点与方案边界**：
   - **推荐方案与权威根治点**：...
   - **In Scope**：...
-  - **Not in Scope（含是否另建 1 条 Follow-up Tracking Issue）**：...
+  - **Not in Scope（真实遗留项统一登记入 `#115` Follow-up Tracking Issue）**：...
   - **全局副作用与维护债评估**：启动耗时 / 内存 / 旧配置兼容 / 模式分界 / 双语成本 / 可否沉淀机器门禁
 - **给用户的建议与置信度**：高 / 中 / 低（说明临时绕过方式、升级建议或所缺证据）
 
@@ -146,7 +146,7 @@ description: Standardized GitHub Issue workflow for SkyDuet covering complexity 
    - **Author 署名与 Hook**：统一使用 GitHub noreply 邮箱（`<id>+<username>@users.noreply.github.com`），不另造 AI 专用假邮箱；AI 协助参与统一附标准 trailer：`Co-authored-by: <模型名>[-<档位>]@<工具名> <noreply@<提供方域名>>`（如 `Co-authored-by: Gemini-Neon-High@Antigravity <noreply@google.com>`，据实填写不编造）；严禁泄露本机绝对用户路径。`cd apps/desktop && pnpm install` 会通过 `prepare` 运行 `scripts/setup-githooks.mjs` 自动配置 `core.hooksPath .githooks`；日常优先走「分支 + PR Squash Merge」，云端 CI 在 PR 校验 `--title`、合入 `main` 校验最终提交。
 3. **干净上下文独立审校（Gemini Helium）**：凡涉及面向用户的双语文案（`zh-CN.json` / `en-US.json`）、仓库文档（含 `README*`、`CONTRIBUTING*`、`AGENTS.md`、`CHANGELOG.md` 与 Skill）或关键 UX / 回归测试变更，提交前必须启动干净上下文的只读 **Gemini Helium** Reviewer，仅喂入「原 Issue + PR Diff + 测试结果」，整改复验通过后再提交。
 4. **多层自动化测试与云端 CI**：按改动范围执行对应校验（全量交付全跑）：
-   - `node scripts/check-commit-msg.mjs --self-test && node scripts/check-pr-governance.mjs --self-test && node scripts/check-issue-governance.mjs --self-test`
+   - `node scripts/check-commit-msg.mjs --self-test && node scripts/check-pr-governance.mjs --self-test && node scripts/check-issue-governance.mjs --self-test && python3 -m unittest discover -s skills/skyduet-arranger/tests -v`
    - `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
    - `cd apps/desktop && pnpm build && pnpm test:coverage && pnpm test:e2e`
    - 涉及桌面窗口/持久化边界时加跑 `pnpm test:desktop:win:self-test` 与必要 Windows 实机巡检；推送后等待云端 CI（含 `governance-check`）全绿。
