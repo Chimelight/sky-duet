@@ -28,15 +28,16 @@ from skyduet_common import (  # noqa: E402
     DEFAULT_MAX_SHARED_MEMORY_TRACKS,
     KEY_NAMES,
     MAJOR_PITCH_CLASSES,
+    SUPPORTED_SCHEMA_VERSIONS,
     VALID_ACCIDENTAL_POLICIES,
     VALID_MAPPING_MODES,
-    VALID_PLAY_MODES,
     VALID_ROLES,
+    VALID_SCENE_MODES,
     VALID_SOURCE_KINDS,
     atomic_write_json,
     choose_best_octave_shift,
     load_instrument_catalog,
-    load_inventory_ids,
+    load_inventory,
     normalize_score_input,
 )
 
@@ -53,11 +54,12 @@ def inspect_score_dict(
     raw: Dict[str, Any],
     catalog: Dict[str, Dict[str, Any]],
     inventory_ids: Optional[set[str]] = None,
+    inventory: Optional[Dict[str, Any]] = None,
     max_limit_sec: float = 120.0,
     max_tracks: int = DEFAULT_MAX_SHARED_MEMORY_TRACKS,
 ) -> Dict[str, Any]:
-    """Run hard-floor verification and soft acoustic radar on an arrangement or `.skyduet` dict."""
-    norm = normalize_score_input(raw, catalog)
+    """Run hard-floor verification and soft acoustic radar on an arrangement or `.skyduet` v1.2 dict."""
+    norm = normalize_score_input(raw, catalog, inventory=inventory)
     tracks = norm["tracks"]
     active_tracks = [t for t in tracks if not t["muted"]]
 
@@ -65,13 +67,27 @@ def inspect_score_dict(
     duration_sec = round(max((ev["time_sec"] + ev["duration_sec"] for ev in all_events), default=0.0), 3)
 
     # ------------------------------------------------------------------
-    # 1. Hard Floor Checks (engineering & physical validity)
+    # 1. Hard Floor Checks (engineering & physical validity, Schema v1.2)
     # ------------------------------------------------------------------
     schema_issues: List[str] = []
-    if norm["play_mode"] not in VALID_PLAY_MODES:
-        schema_issues.append(f"Invalid playMode '{norm['play_mode']}'.")
+    if norm["is_skyduet_input"] and norm["schema_version"] not in SUPPORTED_SCHEMA_VERSIONS:
+        schema_issues.append(
+            f"Unsupported schemaVersion '{norm['schema_version']}' (supported: 1.0 / 1.1 / 1.2)."
+        )
+    if norm["scene_mode"] not in VALID_SCENE_MODES:
+        schema_issues.append(f"Invalid duetClip.sceneMode '{norm['scene_mode']}'.")
     if norm["accidental_policy"] not in VALID_ACCIDENTAL_POLICIES:
         schema_issues.append(f"Invalid accidentalPolicy '{norm['accidental_policy']}'.")
+    for slot_name in ("shared_memory_clip", "harmony_hall_clip"):
+        slot = norm.get(slot_name)
+        if isinstance(slot, dict) and slot["endMs"] < slot["startMs"]:
+            schema_issues.append(f"Invalid {slot_name} range: startMs ({slot['startMs']}) > endMs ({slot['endMs']}).")
+    if norm.get("song_id"):
+        sid = str(norm["song_id"])
+        if len(sid) > 128 or not all(ch.isascii() and (ch.isalnum() or ch in ("_", "-")) for ch in sid):
+            schema_issues.append(
+                f"Invalid meta.songId '{sid}': expected ASCII alphanumeric, '_' or '-' (<= 128 chars)."
+            )
     if not tracks:
         schema_issues.append("Score contains zero tracks.")
     for tr in tracks:
@@ -83,6 +99,13 @@ def inspect_score_dict(
             schema_issues.append(f"Track '{tr['id']}' has invalid role '{tr['role']}'.")
         if tr["record_order"] < 1:
             schema_issues.append(f"Track '{tr['id']}' has invalid recordOrder={tr['record_order']} (expected >= 1).")
+        if tr.get("drum_map"):
+            for gm_k, pad_v in tr["drum_map"].items():
+                if not (0 <= int(gm_k) <= 127) or not (0 <= int(pad_v) <= 7):
+                    schema_issues.append(
+                        f"Track '{tr['id']}' has out-of-range drumMap entry ({gm_k} -> {pad_v})."
+                    )
+                    break
         max_key = 7 if (tr["is_drum"] or tr["is_pitched_8"]) else 14
         for ev in tr["events"]:
             if not (0 <= ev["key_index"] <= max_key):
@@ -96,10 +119,13 @@ def inspect_score_dict(
                 )
                 break
 
+    effective_inv_ids = inventory_ids if inventory_ids is not None else (
+        set(inventory["sampledIds"]) if inventory is not None else None
+    )
     missing_from_inventory: List[str] = []
-    if inventory_ids is not None:
+    if effective_inv_ids is not None:
         for tr in active_tracks:
-            if tr["instrument_id"] not in inventory_ids:
+            if tr["instrument_id"] not in effective_inv_ids:
                 missing_from_inventory.append(tr["instrument_id"])
 
     active_window_sec = max(10.0, max_limit_sec - (norm["lead_buffer_ms"] + norm["tail_buffer_ms"]) / 1000.0)
@@ -406,10 +432,10 @@ def inspect_score_dict(
     dens_vals = [v["notesPerSec"] for v in density_buckets.values() if v["notes"] > 0]
     density_contrast = round(max(dens_vals) / max(0.1, min(dens_vals)), 2) if len(dens_vals) >= 2 else 1.0
 
-    # 2F. Octave-hijack risk (pre-#74 mapper.rs `octaveShift == 0` auto-centering check)
+    # 2F. Octave-hijack risk (tracks with octaveShift == 0 and lockOctaveShift == false)
     octave_hijack_risks: List[Dict[str, Any]] = []
     for tr in pitched_tracks:
-        if tr["is_pitched_8"] or tr["octave_shift"] != 0:
+        if tr["is_pitched_8"] or tr["octave_shift"] != 0 or tr["lock_octave_shift"]:
             continue
         midis = [ev["midi"] for ev in tr["events"] if ev.get("midi") is not None]
         if not midis:
@@ -424,14 +450,33 @@ def inspect_score_dict(
                 {
                     "trackId": tr["id"],
                     "instrumentId": tr["instrument_id"],
-                    "lockOctaveShiftSet": tr["lock_octave_shift"],
+                    "lockOctaveShiftSet": False,
                     "currentMapperAutoShift": auto_shift,
                     "advisory": (
-                        "Current skyduet-core auto-centers octaveShift=0 tracks by "
-                        f"{auto_shift:+d} octave(s). Keep `lockOctaveShift: true` (for #74) or export with `--legacy-octave-lock` for immediate playback."
+                        "skyduet-core auto-centers unlocked octaveShift=0 tracks by "
+                        f"{auto_shift:+d} octave(s). Set `lockOctaveShift: true` to lock the intended octave natively in Schema v1.2."
                     ),
                 }
             )
+
+    # 2F-2. Observational acousticProfile summary from inventory.json (if supplied)
+    acoustic_summaries: Dict[str, Dict[str, Any]] = {}
+    acoustic_profiles = (inventory or {}).get("acousticProfiles") or {}
+    for tr in active_tracks:
+        ac = acoustic_profiles.get(tr["instrument_id"])
+        if not isinstance(ac, dict):
+            continue
+        keys_list = ac.get("keys") if isinstance(ac.get("keys"), list) else []
+        attacks = [float(k["attackMs"]) for k in keys_list if isinstance(k, dict) and k.get("attackMs") is not None]
+        decays = [float(k["decay20dbMs"]) for k in keys_list if isinstance(k, dict) and k.get("decay20dbMs") is not None]
+        dips = [float(k["sustainMidDipDb"]) for k in keys_list if isinstance(k, dict) and k.get("sustainMidDipDb") is not None]
+        acoustic_summaries[tr["id"]] = {
+            "instrumentId": tr["instrument_id"],
+            "referencePeakDb": ac.get("referencePeakDb"),
+            "medianAttackMs": round(statistics.median(attacks), 1) if attacks else None,
+            "medianDecay20dbMs": round(statistics.median(decays), 1) if decays else None,
+            "medianSustainMidDipDb": round(statistics.median(dips), 1) if dips else None,
+        }
 
     # 2G. Legacy polish diagnostics (short <80ms fragments, +-12 octave spikes, out-of-key ratio)
     polish_diag: Dict[str, Any] = {}
@@ -463,14 +508,25 @@ def inspect_score_dict(
             "accidentalRatio": round(acc_cnt / max(1, len(evs)), 4),
         }
 
+    input_fmt = (
+        f"skyduet_v{norm['schema_version']}"
+        if norm["is_skyduet_input"]
+        else "arranger_json"
+    )
     return {
         "meta": {
             "title": norm["title"],
+            "songId": norm.get("song_id"),
+            "songTitle": norm.get("song_title"),
+            "arrangementLabel": norm.get("arrangement_label"),
             "bpm": norm["bpm"],
             "targetKey": target_key,
             "targetKeyName": KEY_NAMES[target_key],
-            "playMode": norm["play_mode"],
-            "inputFormat": "skyduet_v1.1" if norm["is_skyduet_input"] else "arranger_json",
+            "sceneMode": norm["scene_mode"],
+            "sharedMemoryClip": norm.get("shared_memory_clip"),
+            "harmonyHallClip": norm.get("harmony_hall_clip"),
+            "legacyPlayModePresent": bool(norm.get("had_legacy_play_mode")),
+            "inputFormat": input_fmt,
         },
         "hardFloorChecks": hard_floor,
         "softHotspots": {
@@ -486,16 +542,17 @@ def inspect_score_dict(
             "sectionDensityCurve": density_buckets,
             "densityContrastRatio": density_contrast,
             "octaveHijackRisks": octave_hijack_risks,
+            "inventoryAcousticSummary": acoustic_summaries,
             "polishDiagnostics": polish_diag,
         },
     }
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Run soft acoustic & structural inspection on a SkyDuet score.")
-    parser.add_argument("--input", required=True, help="Path to arranger JSON or .skyduet v1.1 file.")
+    parser = argparse.ArgumentParser(description="Run soft acoustic & structural inspection on a SkyDuet v1.2 score.")
+    parser.add_argument("--input", required=True, help="Path to arranger JSON or .skyduet file.")
     parser.add_argument("--instruments", help="Optional path to data/instruments.json.")
-    parser.add_argument("--inventory", help="Optional path to user inventory.json to check owned instruments.")
+    parser.add_argument("--inventory", help="Optional path to user inventory.json (checks sampled pool, acousticProfile, and drumProfiles).")
     parser.add_argument("--max-limit-sec", type=float, default=120.0, help="Target Shared Memory limit in seconds (default: 120).")
     parser.add_argument("--max-tracks", type=int, default=DEFAULT_MAX_SHARED_MEMORY_TRACKS, help="Target Shared Memory track limit (default: 3).")
     parser.add_argument("--output", help="Optional output JSON report path (written atomically via .tmp).")
@@ -503,13 +560,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     raw = json.loads(Path(args.input).read_text(encoding="utf-8"))
-    catalog = load_instrument_catalog(Path(args.instruments) if args.instruments else None)
-    inventory_ids = load_inventory_ids(Path(args.inventory) if args.inventory else None)
+    inv_path = Path(args.inventory) if args.inventory else None
+    inventory = load_inventory(inv_path)
+    catalog = load_instrument_catalog(
+        Path(args.instruments) if args.instruments else None,
+        inventory_path=inv_path,
+    )
 
     report = inspect_score_dict(
         raw,
         catalog=catalog,
-        inventory_ids=inventory_ids,
+        inventory=inventory,
         max_limit_sec=args.max_limit_sec,
         max_tracks=args.max_tracks,
     )

@@ -145,10 +145,13 @@ class RenderAndCompileTests(unittest.TestCase):
         }
         norm = normalize_score_input(raw, self.catalog)
 
-        # Standard forward-compatible export (preserves true MIDI 32/36 + lockOctaveShift: true)
+        # Standard v1.2 export (preserves true MIDI 32/36 + lockOctaveShift: true, zero playMode)
         proj_std = rc_mod.compile_skyduet_project(norm, legacy_octave_lock=False)
-        self.assertEqual(proj_std["schemaVersion"], "1.1")
+        self.assertEqual(proj_std["schemaVersion"], "1.2")
+        self.assertNotIn("playMode", proj_std)
         self.assertEqual(proj_std["duetClip"]["maxLimitMs"], 120_000)
+        self.assertEqual(proj_std["duetClip"]["sceneMode"], "shared_memory")
+        self.assertIn("sharedMemoryClip", proj_std["duetClip"])
         # Non-ASCII track ID sanitized to ASCII
         self.assertTrue(proj_std["tracks"][0]["id"].isascii())
         bass_std = proj_std["tracks"][1]
@@ -276,9 +279,11 @@ class RenderAndCompileTests(unittest.TestCase):
             # Zero leftover .tmp files
             self.assertEqual(list(out_dir.glob("*.tmp*")), [])
 
-            # Verify exported .skyduet has legato-extended violin note (0.5s span + 0.095s = 595ms)
+            # Verify exported .skyduet is pure v1.2 with legato-extended violin note (0.5s span + 0.095s = 595ms)
             exported = json.loads(sky_path.read_text(encoding="utf-8"))
-            self.assertEqual(exported["schemaVersion"], "1.1")
+            self.assertEqual(exported["schemaVersion"], "1.2")
+            self.assertNotIn("playMode", exported)
+            self.assertEqual(exported["duetClip"]["sceneMode"], "shared_memory")
             self.assertEqual(exported["duetClip"]["maxLimitMs"], 120_000)
             self.assertEqual(exported["tracks"][1]["sourceNotes"][0]["durationMs"], 595)
 
@@ -333,13 +338,179 @@ class RenderAndCompileTests(unittest.TestCase):
         norm = normalize_score_input(existing, self.catalog)
         rebuilt = rc_mod.compile_skyduet_project(norm)
 
-        self.assertEqual(rebuilt["songId"], "song_ruantang_01")
+        self.assertEqual(rebuilt["schemaVersion"], "1.2")
+        self.assertNotIn("playMode", rebuilt)
+        self.assertEqual(rebuilt["meta"]["songId"], "song_ruantang_01")
+        self.assertEqual(rebuilt["duetClip"]["sceneMode"], "full_song")
         self.assertEqual(rebuilt["customTopFlag"], {"version": 2})
         self.assertEqual(rebuilt["meta"]["arrangementVariant"], "sustain_solo")
         self.assertEqual(rebuilt["tuning"]["calibrationNote"], "Db scene")
         self.assertEqual(rebuilt["duetClip"]["scenePreset"], "shared_memory_120s")
         self.assertEqual(rebuilt["tracks"][0]["customTrackTag"], "keep_me")
         self.assertEqual(rebuilt["tracks"][0]["mapping"]["futureMappingHint"], "preserve")
+
+    def test_v12_pure_export_inventory_acoustics_drums_and_atomic_inbox_delivery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            inv_path = tmp_dir / "inventory.json"
+            out_dir = tmp_dir / "out"
+            inbox_dir = tmp_dir / "inbox"
+
+            inventory_payload = {
+                "schemaVersion": "1.0",
+                "exportedAtMs": 1_700_000_000_000,
+                "sampledCount": 2,
+                "instruments": [
+                    {
+                        "id": "piano_standard",
+                        "name": "常规钢琴",
+                        "nameZh": "常规钢琴",
+                        "nameEn": "Piano Keyboard",
+                        "archetype": "melody_15key_nonsustain",
+                        "keyCount": 15,
+                        "supportsSustain": False,
+                        "baseOctave": 4,
+                        "minMidiC": 60,
+                        "maxMidiC": 84,
+                        "isCustom": False,
+                        "sampled": True,
+                        "acousticProfile": {
+                            "referencePeakDb": -8.0,
+                            "keys": [{"keyIndex": 0, "rawPeakDb": -8.0, "attackMs": 10.0}],
+                        },
+                    },
+                    {
+                        "id": "drum_standard",
+                        "name": "常规手鼓",
+                        "nameZh": "常规手鼓",
+                        "nameEn": "Drum",
+                        "archetype": "unpitched_8key_percussion",
+                        "keyCount": 8,
+                        "supportsSustain": False,
+                        "baseOctave": 0,
+                        "minMidiC": 0,
+                        "maxMidiC": 0,
+                        "isCustom": False,
+                        "sampled": True,
+                        "acousticProfile": None,
+                    },
+                ],
+                "drumProfiles": {
+                    "drum_standard": {
+                        "instrumentId": "drum_standard",
+                        "padLabels": ["底鼓", "通鼓", "高通", "军鼓", "敲击", "闭镲", "开镲", "重镲"],
+                        "gmDrumMap": {"36": 0, "38": 2, "42": 5},
+                    }
+                },
+            }
+            atomic_write_json(inv_path, inventory_payload)
+
+            raw = {
+                "title": "软糖",
+                "songId": "song_ruantang",
+                "songTitle": "软糖",
+                "artist": "Sky",
+                "arrangementLabel": "动态合奏版",
+                "bpm": 88.0,
+                "targetKey": 8,
+                "sceneMode": "shared_memory",
+                "sharedMemoryClip": {"startMs": 0, "endMs": 115000},
+                "harmonyHallClip": {"startMs": 32000, "endMs": 87000},
+                "tracks": [
+                    {
+                        "id": "piano",
+                        "name": "常规钢琴",
+                        "instrumentId": "piano_standard",
+                        "role": "melody",
+                        "isAnchorTrack": True,
+                        "lockOctaveShift": True,
+                        "events": [
+                            {"timeSec": 0.2, "durationSec": 0.6, "keyIndex": 0, "role": "melody"},
+                            {"timeSec": 0.8, "durationSec": 0.6, "keyIndex": 4, "role": "melody"},
+                        ],
+                    },
+                    {
+                        "id": "drum",
+                        "name": "常规手鼓",
+                        "instrumentId": "drum_standard",
+                        "role": "percussion",
+                        "events": [
+                            {"timeSec": 0.2, "durationSec": 0.15, "gmDrum": 36},
+                            {"timeSec": 0.8, "durationSec": 0.15, "gmDrum": 38},
+                        ],
+                    },
+                ],
+            }
+
+            res = rc_mod.render_and_compile(
+                raw=raw,
+                out_dir=out_dir,
+                prefix="ruantang_duet",
+                inventory_path=inv_path,
+                inbox_dir=inbox_dir,
+                sr=8000,
+            )
+
+            self.assertEqual(res["schemaVersion"], "1.2")
+            self.assertTrue(res["usedInventory"])
+            self.assertIsNotNone(res["inboxPath"])
+            inbox_file = Path(res["inboxPath"])
+            self.assertTrue(inbox_file.is_file())
+            self.assertEqual(list(inbox_dir.glob("*.tmp*")), [])
+
+            # Acoustic profile from inventory.json applied to render stem
+            piano_stem = res["audio"]["stems"]["piano"]
+            self.assertAlmostEqual(piano_stem["acousticProfileRefDb"], -8.0, places=2)
+            self.assertGreater(piano_stem["appliedGain"], 0.42)
+
+            exported = json.loads(inbox_file.read_text(encoding="utf-8"))
+            self.assertEqual(exported["schemaVersion"], "1.2")
+            self.assertNotIn("playMode", exported)
+            self.assertEqual(exported["meta"]["songId"], "song_ruantang")
+            self.assertEqual(exported["meta"]["songTitle"], "软糖")
+            self.assertEqual(exported["meta"]["arrangementLabel"], "动态合奏版")
+            self.assertEqual(exported["duetClip"]["sceneMode"], "shared_memory")
+            self.assertEqual(exported["duetClip"]["sharedMemoryClip"], {"startMs": 0, "endMs": 115000})
+            self.assertEqual(exported["duetClip"]["harmonyHallClip"], {"startMs": 32000, "endMs": 87000})
+            self.assertTrue(exported["tracks"][0]["mapping"]["lockOctaveShift"])
+            # User's custom drumProfiles mapping from inventory.json was honored (GM 38 -> pad 2)
+            self.assertEqual(exported["tracks"][1]["mapping"]["drumMap"]["38"], 2)
+
+    def test_chinese_song_id_hashes_deterministically_without_colliding(self) -> None:
+        def _compile_with_song_id(song_id: str) -> str:
+            raw = {
+                "title": song_id,
+                "songId": song_id,
+                "bpm": 90.0,
+                "targetKey": 0,
+                "tracks": [
+                    {
+                        "id": "p1",
+                        "name": "Piano",
+                        "instrumentId": "piano_standard",
+                        "events": [{"timeSec": 0.2, "durationSec": 0.5, "keyIndex": 0}],
+                    }
+                ],
+            }
+            norm = normalize_score_input(raw, self.catalog)
+            return rc_mod.compile_skyduet_project(norm)["meta"]["songId"]
+
+        id_qingtian_1 = _compile_with_song_id("周杰伦 晴天")
+        id_qingtian_2 = _compile_with_song_id("周杰伦 晴天")
+        id_jiangnan = _compile_with_song_id("林俊杰 江南")
+        id_ascii = _compile_with_song_id("My_Song-01")
+        id_reserved = _compile_with_song_id("CON")
+
+        self.assertEqual(id_qingtian_1, id_qingtian_2)
+        self.assertNotEqual(id_qingtian_1, id_jiangnan)
+        self.assertNotEqual(id_qingtian_1, "song")
+        self.assertTrue(id_qingtian_1.isascii())
+        self.assertTrue(id_jiangnan.isascii())
+        # Valid ASCII ID preserved verbatim (case-sensitive match with Rust validate_song_id)
+        self.assertEqual(id_ascii, "My_Song-01")
+        # Windows reserved device name is hashed safely rather than kept raw
+        self.assertNotEqual(id_reserved, "CON")
+        self.assertTrue(id_reserved.startswith("song_"))
 
     def test_transcode_preview_mp3_timeout_and_oversize_warning(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

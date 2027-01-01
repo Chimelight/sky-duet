@@ -9,6 +9,7 @@ import {
   Music2,
   Pencil,
   Play,
+  RefreshCw,
   Search,
   ShieldAlert,
   Sparkles,
@@ -32,7 +33,9 @@ interface LibraryPageProps {
   instruments?: InstrumentProfile[];
   customInstrumentIcons?: Record<string, string>;
   loading: boolean;
+  refreshing?: boolean;
   isRunningAsAdmin?: boolean;
+  onRefreshLibrary?: () => Promise<void>;
   onImportFile: (file: File) => Promise<void>;
   onImportNative?: () => Promise<void>;
   onLoadDemo: () => Promise<void>;
@@ -81,7 +84,9 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   instruments = EMPTY_INSTRUMENTS,
   customInstrumentIcons = EMPTY_CUSTOM_ICONS,
   loading,
+  refreshing = false,
   isRunningAsAdmin = false,
+  onRefreshLibrary,
   onImportFile,
   onImportNative,
   onLoadDemo,
@@ -320,6 +325,24 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
+          {onRefreshLibrary && (
+            <button
+              type="button"
+              data-testid="library-refresh-btn"
+              onClick={() => void onRefreshLibrary()}
+              disabled={loading || refreshing}
+              title={t("library.refreshTooltip")}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] px-3 py-1.5 text-sm font-medium hover:bg-[var(--bg-muted)] transition cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`w-4 h-4 text-[var(--accent-primary)] ${
+                  refreshing ? "animate-spin" : ""
+                }`}
+              />
+              {t("library.refreshButton")}
+            </button>
+          )}
+
           <button
             onClick={() => void onLoadDemo()}
             disabled={loading}

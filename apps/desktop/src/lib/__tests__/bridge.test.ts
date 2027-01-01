@@ -29,6 +29,7 @@ import {
   getActiveAnalysis,
   getActiveProjectPath,
   getAppVersion,
+  getArrangerContextPaths,
   getCustomRealmSpots,
   getDataDirPath,
   getDrumProfiles,
@@ -73,6 +74,7 @@ import {
   readRecentLogs,
   readSampleWavBase64,
   recoverOverlayWindow,
+  refreshInstrumentInventory,
   registerCustomInstrument,
   reloadActiveProjectFromDisk,
   renameSavedProject,
@@ -83,6 +85,7 @@ import {
   saveDrumProfile,
   saveGithubToken,
   saveSettings,
+  scanInboxProjects,
   setIpcTimeoutOverrideForTest,
   setOverlayClickThrough,
   setOverlayVisibility,
@@ -592,6 +595,9 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
     await exportActiveProjectJson();
     await getActiveProjectPath();
     await reloadActiveProjectFromDisk();
+    await refreshInstrumentInventory();
+    await getArrangerContextPaths();
+    await scanInboxProjects();
     await getGithubTokenStatus();
     await saveGithubToken("ghp_dummy");
     await submitDiagnosticIssue({
@@ -677,6 +683,9 @@ describe("bridge invokeWithTimeout (Issues #29 & #33)", () => {
       "export_active_project_json",
       "get_active_project_path",
       "reload_active_project_from_disk",
+      "refresh_instrument_inventory",
+      "get_arranger_context_paths",
+      "scan_inbox_projects",
       "get_github_token_status",
       "save_github_token_cmd",
       "submit_diagnostic_issue",
