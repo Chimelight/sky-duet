@@ -1792,6 +1792,12 @@ pub fn validate_skyduet_project(project: &SkyDuetProject) -> Result<(), String> 
             project.meta.bpm
         ));
     }
+    if project.meta.duration_ms > MAX_INBOX_TIME_MS {
+        return Err(format!(
+            "invalid meta.durationMs {} (exceeds max {})",
+            project.meta.duration_ms, MAX_INBOX_TIME_MS
+        ));
+    }
     if project.tuning.target_key > 11 {
         return Err(format!(
             "invalid tuning.targetKey {} (expected 0..=11)",
@@ -1812,16 +1818,22 @@ pub fn validate_skyduet_project(project: &SkyDuetProject) -> Result<(), String> 
             project.duet_clip.lead_buffer_ms, project.duet_clip.tail_buffer_ms, MAX_INBOX_TIME_MS
         ));
     }
-    if project.duet_clip.end_ms > 0 && project.duet_clip.start_ms > project.duet_clip.end_ms {
+    if project.duet_clip.start_ms > MAX_INBOX_TIME_MS {
         return Err(format!(
-            "invalid duetClip range: startMs ({}) > endMs ({})",
-            project.duet_clip.start_ms, project.duet_clip.end_ms
+            "invalid duetClip.startMs {} (exceeds max {})",
+            project.duet_clip.start_ms, MAX_INBOX_TIME_MS
         ));
     }
     if project.duet_clip.end_ms > MAX_INBOX_TIME_MS {
         return Err(format!(
             "invalid duetClip.endMs {} (exceeds max {})",
             project.duet_clip.end_ms, MAX_INBOX_TIME_MS
+        ));
+    }
+    if project.duet_clip.start_ms > project.duet_clip.end_ms {
+        return Err(format!(
+            "invalid duetClip range: startMs ({}) > endMs ({})",
+            project.duet_clip.start_ms, project.duet_clip.end_ms
         ));
     }
     for (slot_name, slot_opt) in [
@@ -4244,5 +4256,50 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_issue_112_validate_skyduet_project_rejects_oversized_duration_and_inverted_zero_end() {
+        // 1. Oversized meta.durationMs (e.g. u64::MAX or MAX_INBOX_TIME_MS + 1) must be rejected
+        let mut huge_duration = make_valid_inbox_project("Huge Duration", None, None, None);
+        huge_duration.meta.duration_ms = MAX_INBOX_TIME_MS + 1;
+        let err = validate_skyduet_project(&huge_duration)
+            .expect_err("meta.durationMs exceeding MAX_INBOX_TIME_MS must be rejected");
+        assert!(err.contains("meta.durationMs"), "unexpected error: {}", err);
+
+        huge_duration.meta.duration_ms = u64::MAX;
+        assert!(validate_skyduet_project(&huge_duration).is_err());
+
+        // 2. Oversized duetClip.startMs must be rejected even when endMs == 0
+        let mut huge_start = make_valid_inbox_project("Huge Start", None, None, None);
+        huge_start.duet_clip.start_ms = MAX_INBOX_TIME_MS + 1;
+        huge_start.duet_clip.end_ms = 0;
+        let err = validate_skyduet_project(&huge_start)
+            .expect_err("duetClip.startMs exceeding MAX_INBOX_TIME_MS must be rejected");
+        assert!(
+            err.contains("duetClip.startMs"),
+            "unexpected error: {}",
+            err
+        );
+
+        // 3. endMs == 0 && startMs > 0 (within MAX_INBOX_TIME_MS) must be rejected
+        let mut inverted_zero_end = make_valid_inbox_project("Inverted Zero End", None, None, None);
+        inverted_zero_end.duet_clip.start_ms = 12_000;
+        inverted_zero_end.duet_clip.end_ms = 0;
+        let err = validate_skyduet_project(&inverted_zero_end)
+            .expect_err("endMs == 0 with startMs > 0 must be rejected");
+        assert!(err.contains("duetClip range"), "unexpected error: {}", err);
+
+        // 4. Valid boundary cases remain accepted: (0, 0) uninitialized clip and exact MAX_INBOX_TIME_MS
+        let mut zero_clip = make_valid_inbox_project("Zero Clip", None, None, None);
+        zero_clip.duet_clip.start_ms = 0;
+        zero_clip.duet_clip.end_ms = 0;
+        assert!(validate_skyduet_project(&zero_clip).is_ok());
+
+        let mut max_valid = make_valid_inbox_project("Max Valid", None, None, None);
+        max_valid.meta.duration_ms = MAX_INBOX_TIME_MS;
+        max_valid.duet_clip.start_ms = 0;
+        max_valid.duet_clip.end_ms = MAX_INBOX_TIME_MS;
+        assert!(validate_skyduet_project(&max_valid).is_ok());
     }
 }

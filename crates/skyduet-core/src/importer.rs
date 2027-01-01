@@ -39,6 +39,30 @@ pub trait ScoreImporter {
 
 pub struct MidiImporter;
 
+const DEFAULT_BPM: f64 = 120.0;
+const MIN_VALID_BPM: f64 = 1.0;
+const MAX_VALID_BPM: f64 = 999.0;
+const DEFAULT_US_PER_BEAT: u32 = 500_000; // 120 BPM
+
+#[derive(Debug, Clone, Copy)]
+enum MidiTimingMode {
+    Metrical { ticks_per_beat: f64 },
+    Timecode { ticks_per_second: f64 },
+}
+
+fn sanitize_bpm(raw_bpm: f64) -> f64 {
+    if !raw_bpm.is_finite() || raw_bpm <= 0.0 {
+        return DEFAULT_BPM;
+    }
+    let clamped = raw_bpm.clamp(MIN_VALID_BPM, MAX_VALID_BPM);
+    let rounded = (clamped * 10.0).round() / 10.0;
+    if rounded.is_finite() {
+        rounded.clamp(MIN_VALID_BPM, MAX_VALID_BPM)
+    } else {
+        DEFAULT_BPM
+    }
+}
+
 #[derive(Debug, Clone)]
 struct TempoPoint {
     tick: u64,
@@ -50,25 +74,56 @@ impl ScoreImporter for MidiImporter {
     fn import_bytes(&self, title_hint: &str, bytes: &[u8]) -> Result<SkyDuetProject, ImportError> {
         let smf = Smf::parse(bytes).map_err(|e| ImportError::MidiParse(e.to_string()))?;
 
-        let ticks_per_beat = match smf.header.timing {
-            Timing::Metrical(tpb) => tpb.as_int() as f64,
-            Timing::Timecode(fps, sub) => (fps.as_f32() as f64) * (sub as f64),
+        let timing_mode = match smf.header.timing {
+            Timing::Metrical(tpb) => {
+                let tpb_int = tpb.as_int();
+                if tpb_int == 0 {
+                    return Err(ImportError::MidiParse(
+                        "MIDI header has invalid ticks-per-beat (0)".to_string(),
+                    ));
+                }
+                MidiTimingMode::Metrical {
+                    ticks_per_beat: tpb_int as f64,
+                }
+            }
+            Timing::Timecode(fps, sub) => {
+                let ticks_per_second = (fps.as_f32() as f64) * (sub as f64);
+                if sub == 0 || !ticks_per_second.is_finite() || ticks_per_second <= 0.0 {
+                    return Err(ImportError::MidiParse(
+                        "MIDI header has invalid SMPTE timecode ticks-per-frame (0)".to_string(),
+                    ));
+                }
+                MidiTimingMode::Timecode { ticks_per_second }
+            }
         };
 
-        // 1. Collect tempo changes across all tracks to build an accurate tick -> ms map.
+        // 1. Collect valid (non-zero) tempo changes across all tracks to build an accurate tick -> ms map.
         let mut raw_tempos: Vec<(u64, u32)> = Vec::new();
         for track in &smf.tracks {
             let mut abs_tick: u64 = 0;
             for ev in track {
-                abs_tick += ev.delta.as_int() as u64;
+                abs_tick = abs_tick.saturating_add(ev.delta.as_int() as u64);
                 if let TrackEventKind::Meta(MetaMessage::Tempo(us)) = ev.kind {
-                    raw_tempos.push((abs_tick, us.as_int()));
+                    let us_int = us.as_int();
+                    if us_int > 0 {
+                        raw_tempos.push((abs_tick, us_int));
+                    }
                 }
             }
         }
         raw_tempos.sort_by_key(|(tick, _)| *tick);
-        let tempo_map = build_tempo_map(&raw_tempos, ticks_per_beat);
-        let initial_bpm = 60_000_000.0 / (tempo_map[0].us_per_beat as f64);
+        let tempo_map = match timing_mode {
+            MidiTimingMode::Metrical { ticks_per_beat } => {
+                build_tempo_map(&raw_tempos, ticks_per_beat)
+            }
+            MidiTimingMode::Timecode { .. } => build_tempo_map(&raw_tempos, 480.0),
+        };
+        let initial_us = tempo_map
+            .first()
+            .map(|p| p.us_per_beat)
+            .filter(|&us| us > 0)
+            .unwrap_or(DEFAULT_US_PER_BEAT);
+        let initial_bpm = sanitize_bpm(60_000_000.0 / (initial_us as f64));
 
         // 2. Parse each MIDI track into channel-separated note buckets (so Type 0 MIDI also splits Ch 10!).
         let mut parsed_tracks: Vec<Track> = Vec::new();
@@ -83,7 +138,7 @@ impl ScoreImporter for MidiImporter {
             let mut program_by_channel: HashMap<u8, u8> = HashMap::new();
 
             for ev in raw_track {
-                abs_tick += ev.delta.as_int() as u64;
+                abs_tick = abs_tick.saturating_add(ev.delta.as_int() as u64);
                 match ev.kind {
                     TrackEventKind::Meta(MetaMessage::TrackName(name_bytes)) => {
                         if let Ok(s) = std::str::from_utf8(name_bytes) {
@@ -109,9 +164,8 @@ impl ScoreImporter for MidiImporter {
                                 if let Some(stack) = active_notes.get_mut(&(ch, key.as_int())) {
                                     if let Some((start_tick, vel)) = stack.pop() {
                                         let start_ms =
-                                            tick_to_ms(start_tick, &tempo_map, ticks_per_beat);
-                                        let end_ms =
-                                            tick_to_ms(abs_tick, &tempo_map, ticks_per_beat);
+                                            tick_to_ms(start_tick, &tempo_map, timing_mode);
+                                        let end_ms = tick_to_ms(abs_tick, &tempo_map, timing_mode);
                                         let duration_ms = end_ms.saturating_sub(start_ms).max(40);
                                         if ch == 9 {
                                             drum_notes.push(SourceNote {
@@ -207,7 +261,7 @@ impl ScoreImporter for MidiImporter {
         let duration_ms = parsed_tracks
             .iter()
             .flat_map(|t| t.source_notes.iter())
-            .map(|n| n.time_ms + n.duration_ms)
+            .map(|n| n.time_ms.saturating_add(n.duration_ms))
             .max()
             .unwrap_or(0);
 
@@ -217,7 +271,7 @@ impl ScoreImporter for MidiImporter {
             meta: ProjectMeta {
                 title: title_hint.to_string(),
                 source_type: "midi".to_string(),
-                bpm: (initial_bpm * 10.0).round() / 10.0,
+                bpm: initial_bpm,
                 duration_ms,
                 song_id: None,
                 song_title: None,
@@ -240,13 +294,11 @@ impl ScoreImporter for MidiImporter {
 fn build_tempo_map(raw_tempos: &[(u64, u32)], ticks_per_beat: f64) -> Vec<TempoPoint> {
     let mut map = Vec::new();
     let mut cur_tick: u64 = 0;
-    let mut cur_us: u32 = 500_000; // default 120 BPM
+    let mut cur_us: u32 = DEFAULT_US_PER_BEAT;
     let mut cur_ms: f64 = 0.0;
 
-    if let Some(&(first_tick, first_us)) = raw_tempos.first() {
-        if first_tick == 0 {
-            cur_us = first_us;
-        }
+    if let Some(&(_, first_us)) = raw_tempos.iter().find(|&&(tick, us)| tick == 0 && us > 0) {
+        cur_us = first_us;
     }
     map.push(TempoPoint {
         tick: 0,
@@ -255,11 +307,14 @@ fn build_tempo_map(raw_tempos: &[(u64, u32)], ticks_per_beat: f64) -> Vec<TempoP
     });
 
     for &(tick, us) in raw_tempos {
-        if tick == 0 {
+        if tick == 0 || us == 0 {
             continue;
         }
-        let dt_ticks = (tick - cur_tick) as f64;
-        cur_ms += (dt_ticks / ticks_per_beat) * (cur_us as f64) / 1000.0;
+        let dt_ticks = tick.saturating_sub(cur_tick) as f64;
+        let delta_ms = (dt_ticks / ticks_per_beat) * (cur_us as f64) / 1000.0;
+        if delta_ms.is_finite() && delta_ms >= 0.0 {
+            cur_ms += delta_ms;
+        }
         cur_tick = tick;
         cur_us = us;
         map.push(TempoPoint {
@@ -271,15 +326,26 @@ fn build_tempo_map(raw_tempos: &[(u64, u32)], ticks_per_beat: f64) -> Vec<TempoP
     map
 }
 
-fn tick_to_ms(tick: u64, tempo_map: &[TempoPoint], ticks_per_beat: f64) -> u64 {
-    let idx = match tempo_map.binary_search_by_key(&tick, |p| p.tick) {
-        Ok(i) => i,
-        Err(i) => i.saturating_sub(1),
+fn tick_to_ms(tick: u64, tempo_map: &[TempoPoint], timing_mode: MidiTimingMode) -> u64 {
+    let ms = match timing_mode {
+        MidiTimingMode::Metrical { ticks_per_beat } => {
+            let idx = match tempo_map.binary_search_by_key(&tick, |p| p.tick) {
+                Ok(i) => i,
+                Err(i) => i.saturating_sub(1),
+            };
+            let tp = &tempo_map[idx];
+            let dt_ticks = tick.saturating_sub(tp.tick) as f64;
+            tp.time_ms + (dt_ticks / ticks_per_beat) * (tp.us_per_beat as f64) / 1000.0
+        }
+        MidiTimingMode::Timecode { ticks_per_second } => (tick as f64) * 1_000.0 / ticks_per_second,
     };
-    let tp = &tempo_map[idx];
-    let dt_ticks = (tick - tp.tick) as f64;
-    let ms = tp.time_ms + (dt_ticks / ticks_per_beat) * (tp.us_per_beat as f64) / 1000.0;
-    ms.round().max(0.0) as u64
+    if !ms.is_finite() || ms <= 0.0 {
+        0
+    } else if ms >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        ms.round() as u64
+    }
 }
 
 fn classify_pitched_track(notes: &[SourceNote], program: Option<u8>) -> (TrackRole, &'static str) {
@@ -428,7 +494,7 @@ impl ScoreImporter for SkyJsonImporter {
         notes.sort_by_key(|n| (n.time_ms, n.midi.unwrap_or(0)));
         let duration_ms = notes
             .iter()
-            .map(|n| n.time_ms + n.duration_ms)
+            .map(|n| n.time_ms.saturating_add(n.duration_ms))
             .max()
             .unwrap_or(0);
 
@@ -437,7 +503,7 @@ impl ScoreImporter for SkyJsonImporter {
             meta: ProjectMeta {
                 title: song.name.unwrap_or_else(|| title_hint.to_string()),
                 source_type: "sky_json".to_string(),
-                bpm: song.bpm.unwrap_or(120.0),
+                bpm: sanitize_bpm(song.bpm.unwrap_or(DEFAULT_BPM)),
                 duration_ms,
                 song_id: None,
                 song_title: None,
@@ -478,4 +544,129 @@ fn parse_sky_key(key: &str) -> Option<u8> {
     // Supports "1Key0".."1Key14" or "2Key0".."2Key14"
     let pos = key.find("Key")?;
     key[pos + 3..].parse::<u8>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use midly::{Format, Fps, Header, TrackEvent};
+
+    fn build_single_note_midi(timing: Timing, tempo_us: Option<u32>) -> Vec<u8> {
+        let mut track: Vec<TrackEvent> = Vec::new();
+        if let Some(us) = tempo_us {
+            track.push(TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Meta(MetaMessage::Tempo(us.into())),
+            });
+        }
+        track.push(TrackEvent {
+            delta: 0.into(),
+            kind: TrackEventKind::Midi {
+                channel: 0.into(),
+                message: MidiMessage::NoteOn {
+                    key: 60.into(),
+                    vel: 96.into(),
+                },
+            },
+        });
+        track.push(TrackEvent {
+            delta: 480.into(),
+            kind: TrackEventKind::Midi {
+                channel: 0.into(),
+                message: MidiMessage::NoteOff {
+                    key: 60.into(),
+                    vel: 0.into(),
+                },
+            },
+        });
+        track.push(TrackEvent {
+            delta: 0.into(),
+            kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+        });
+
+        let smf = Smf {
+            header: Header {
+                format: Format::SingleTrack,
+                timing,
+            },
+            tracks: vec![track],
+        };
+        let mut bytes = Vec::new();
+        smf.write(&mut bytes).expect("write test midi");
+        bytes
+    }
+
+    #[test]
+    fn test_issue_112_midi_tempo_zero_and_invalid_timing_guards() {
+        // 1. MetaMessage::Tempo(0) must NOT produce Infinite BPM or serialize "bpm":null
+        let tempo_zero_midi = build_single_note_midi(Timing::Metrical(480.into()), Some(0));
+        let proj = MidiImporter
+            .import_bytes("Tempo Zero", &tempo_zero_midi)
+            .expect("Tempo(0) should fall back cleanly to default BPM");
+        assert!(proj.meta.bpm.is_finite());
+        assert_eq!(proj.meta.bpm, 120.0);
+        let serialized = serde_json::to_string(&proj).expect("serialize project");
+        assert!(
+            !serialized.contains("\"bpm\":null"),
+            "serialized project must never contain bpm:null"
+        );
+        let roundtrip: SkyDuetProject =
+            serde_json::from_str(&serialized).expect("roundtrip deserialize");
+        assert_eq!(roundtrip.meta.bpm, 120.0);
+
+        // 2. Extreme Tempo(1) (= 60,000,000 BPM) must be clamped into 1.0..=999.0
+        let extreme_tempo_midi = build_single_note_midi(Timing::Metrical(480.into()), Some(1));
+        let clamped = MidiImporter
+            .import_bytes("Extreme Tempo", &extreme_tempo_midi)
+            .expect("extreme tempo should clamp safely");
+        assert!(clamped.meta.bpm.is_finite());
+        assert!((1.0..=999.0).contains(&clamped.meta.bpm));
+        assert_eq!(clamped.meta.bpm, 999.0);
+
+        // 3. Timing::Metrical(0) (tpb == 0) must be rejected safely
+        let tpb_zero_midi = build_single_note_midi(Timing::Metrical(0.into()), Some(500_000));
+        let err = MidiImporter
+            .import_bytes("Zero TPB", &tpb_zero_midi)
+            .expect_err("tpb == 0 must be rejected");
+        assert!(matches!(err, ImportError::MidiParse(_)));
+
+        // 4. Timing::Timecode with sub == 0 must be rejected safely
+        let bad_timecode_midi =
+            build_single_note_midi(Timing::Timecode(Fps::Fps25, 0), Some(500_000));
+        let err = MidiImporter
+            .import_bytes("Bad Timecode", &bad_timecode_midi)
+            .expect_err("Timecode with sub == 0 must be rejected");
+        assert!(matches!(err, ImportError::MidiParse(_)));
+
+        // 5. Valid Timing::Timecode (25 fps * 4 sub = 100 ticks/s -> 480 ticks = 4800ms)
+        let ok_timecode_midi = build_single_note_midi(Timing::Timecode(Fps::Fps25, 4), Some(0));
+        let tc_proj = MidiImporter
+            .import_bytes("Valid Timecode", &ok_timecode_midi)
+            .expect("valid SMPTE timecode MIDI should import cleanly");
+        assert_eq!(tc_proj.meta.bpm, 120.0);
+        assert_eq!(tc_proj.tracks[0].source_notes[0].duration_ms, 4_800);
+    }
+
+    #[test]
+    fn test_issue_112_sky_json_invalid_bpm_is_sanitized() {
+        for (raw_bpm, expected_bpm) in [
+            ("0", 120.0),
+            ("-45", 120.0),
+            ("0.2", 1.0),
+            ("999999", 999.0),
+            ("1e308", 999.0),
+        ] {
+            let json = format!(
+                r#"[{{"name":"Bad BPM","bpm":{},"pitchLevel":0,"isEncrypted":false,"songNotes":[{{"time":0,"key":"1Key0"}}]}}]"#,
+                raw_bpm
+            );
+            let proj = SkyJsonImporter
+                .import_bytes("Bad BPM", json.as_bytes())
+                .expect("SkyJSON with abnormal BPM should sanitize cleanly");
+            assert!(proj.meta.bpm.is_finite());
+            assert_eq!(proj.meta.bpm, expected_bpm);
+            let serialized = serde_json::to_string(&proj).expect("serialize SkyJSON project");
+            assert!(!serialized.contains("\"bpm\":null"));
+        }
+    }
 }
